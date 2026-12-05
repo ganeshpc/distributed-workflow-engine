@@ -20,15 +20,20 @@ import java.time.Instant;
 import java.util.UUID;
 
 /**
- * JPA mapping of {@code workflow_step}. Order is {@code position}, unique per
- * instance together with {@code name}.
+ * JPA mapping of {@code workflow_step}: the projection of one activity, plus
+ * the pending-activity state for its current attempt. Order is
+ * {@code position}, unique per instance together with {@code name}.
  *
- * <p>{@code input_json} stays SQL {@code NULL}. {@code started_at} and
- * {@code completed_at} are stamped with PostgreSQL {@code now()}.
+ * <p>Admission lays out the definition's forward activities as {@code PENDING}
+ * rows. An {@code ACTIVITY_SCHEDULED} event moves the matching row to
+ * {@code RUNNING}, or inserts a new row at the next position for an activity
+ * the layout does not name (compensations). {@code input_json} stays SQL
+ * {@code NULL}. {@code started_at} and {@code completed_at} come from
+ * PostgreSQL {@code now()} for the appending transaction.
  * {@code next_attempt_at} and {@code deadline_at} are instants from the engine
- * clock. A leftover {@code RUNNING} row inside its deadline is resumed by the
- * recovery scanner (attempt++). A due deadline is failed with error
- * {@code TIMED_OUT}. {@code FAILED} is not retried.
+ * clock. A {@code RUNNING} row inside its deadline is republished at the same
+ * attempt by the recovery scanner. A due deadline records
+ * {@code ACTIVITY_TIMED_OUT}. {@code FAILED} is not retried.
  *
  * <p>Not thread-safe. Lombok generates getters, setters, and the JPA constructor.
  */
@@ -63,7 +68,7 @@ public class WorkflowStepEntity {
     @Column(name = "status", nullable = false, length = 32)
     private StepStatus status;
 
-    /** Incremented on each step-start transaction; 0 while {@code PENDING}. */
+    /** Set to 1 when {@code ACTIVITY_SCHEDULED} is applied; 0 while {@code PENDING}. */
     @Column(name = "attempt", nullable = false)
     private int attempt;
 
@@ -81,27 +86,33 @@ public class WorkflowStepEntity {
     @Column(name = "error", columnDefinition = "text")
     private String error;
 
-    /** Database clock at step-start. */
+    /** Database clock of the transaction that scheduled the activity. */
     @Column(name = "started_at")
     private Instant startedAt;
 
-    /** Database clock at complete or fail. */
+    /** Database clock of the transaction that recorded the result or timeout. */
     @Column(name = "completed_at")
     private Instant completedAt;
 
     /**
-     * When a leftover {@code RUNNING} step is due for resume. Null means due
-     * now (crash leftover or zero backoff). {@code FAILED} rows ignore this.
+     * Earliest instant the recovery scanner may republish this {@code RUNNING}
+     * attempt. Null means due now. {@code FAILED} rows ignore this.
      */
     @Column(name = "next_attempt_at")
     private Instant nextAttemptAt;
 
     /**
-     * Engine-clock end of the current attempt. Null means the definition has
-     * no timeout, including rows written before the column existed. The
-     * Phase 3 poller fails a {@code RUNNING} step when this instant is due.
-     * Refreshed on running-resume so each attempt gets a full window.
+     * Engine-clock end of the current attempt: schedule time plus the
+     * command's start-to-close timeout. Null means no timeout. The timeout
+     * poller records {@code ACTIVITY_TIMED_OUT} when this instant is due.
      */
     @Column(name = "deadline_at")
     private Instant deadlineAt;
+
+    /**
+     * Id of the {@code ACTIVITY_SCHEDULED} event that started the current
+     * attempt. Result events reference it. Null while {@code PENDING}.
+     */
+    @Column(name = "scheduled_event_id")
+    private Long scheduledEventId;
 }

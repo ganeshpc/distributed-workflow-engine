@@ -1,64 +1,148 @@
 package com.workflowengine.history;
 
-import com.workflowengine.api.StepStatus;
-import com.workflowengine.api.WorkflowStatus;
+import com.workflowengine.api.workflow.HistoryEvent;
+import com.workflowengine.api.workflow.HistoryEventType;
 import com.workflowengine.persistence.WorkflowInstanceEntity;
 import com.workflowengine.persistence.WorkflowStepEntity;
+import jakarta.persistence.EntityManager;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZonedDateTime;
 import java.util.List;
 import java.util.UUID;
 
 /**
- * Writes and reads the Phase 13 history log.
+ * Appends to and reads the execution history in {@code workflow_event}.
  *
- * <p>{@link #append} must run inside the transaction that updates the
- * projection. It assigns the next {@code event_id} for that execution and
- * flushes so a later append in the same transaction sees it. {@link #read}
- * returns that log in order. Recovery reads it before it uses the projection.
- * This type does not replay workflow code and does not decide the next step.
+ * <p>Since Phase 14 the history is the source of truth. {@link #append} is the
+ * only way an event is written: it assigns the next {@code event_id} from
+ * {@code workflow_instance.last_event_id}, applies the event to the projection
+ * through {@link WorkflowProjection}, and persists the row, all inside the
+ * caller's transaction. The instance row is therefore dirty in every append
+ * transaction, which is what makes JPA {@code @Version} increase by exactly one
+ * per append transaction. Rows are never updated or deleted.
  *
- * <p>The component is a Spring singleton. Append is confined to the caller's
- * transaction. A missing transaction fails the append rather than opening a
- * second one.
+ * <p>{@link #read} returns the log oldest first, and {@link #toApi} turns a row
+ * into the {@link HistoryEvent} a worker replays.
+ *
+ * <p>Concurrency: callers lock the instance row before appending, so ids are
+ * assigned by one thread at a time per execution; the primary key
+ * {@code (workflow_instance_id, event_id)} rejects a second writer that skipped
+ * the lock. Spring singleton. Append fails without a surrounding transaction
+ * rather than opening its own.
  */
 @Component
 public class WorkflowHistory {
 
     private final WorkflowEventRepository events;
+    private final WorkflowProjection projection;
+    private final EntityManager entityManager;
 
     /**
+     * Builds the history writer and reader.
+     *
      * @param events history table
+     * @param projection applies each appended event to the projection rows
+     * @param entityManager persists event rows and reads the database clock
      */
-    public WorkflowHistory(WorkflowEventRepository events) {
+    public WorkflowHistory(WorkflowEventRepository events, WorkflowProjection projection, EntityManager entityManager) {
         this.events = events;
+        this.projection = projection;
+        this.entityManager = entityManager;
     }
 
     /**
-     * Appends one event for a transition that does not name a step.
+     * Appends one event to a managed execution and applies it to the projection.
      *
-     * @param instance projection row already updated in this transaction
-     * @param type event kind
-     * @param detail extra fact, or null
+     * <p>Must run inside the transaction that holds the instance row lock.
+     *
+     * @param instance managed, locked projection row
+     * @param event draft to append; not null
+     * @param databaseNow PostgreSQL {@code now()} for this transaction, from
+     * {@link #databaseNow()}; may be null for events that stamp no timestamp
+     * @return the persisted event row
      */
     @Transactional(propagation = Propagation.MANDATORY)
-    public void append(WorkflowInstanceEntity instance, HistoryEventType type, String detail) {
-        append(instance, type, null, null, detail);
+    public WorkflowEventEntity append(WorkflowInstanceEntity instance, NewHistoryEvent event, Instant databaseNow) {
+        WorkflowEventEntity row = prepare(instance, event, databaseNow);
+        entityManager.persist(row);
+        return row;
     }
 
     /**
-     * Appends one event for a transition that names a step.
+     * Assigns an id and applies {@code event} to {@code instance} without
+     * persisting the row.
      *
-     * @param instance projection row already updated in this transaction
-     * @param type event kind
-     * @param step step the transition touched; its status is the step status stored
-     * @param detail extra fact, or null
+     * <p>Admission uses this so the new instance row is inserted once, already
+     * carrying {@code last_event_id} and the first workflow task, before its
+     * events are inserted with {@link #persist}.
+     *
+     * @param instance projection row, new or managed
+     * @param event draft; not null
+     * @param databaseNow transaction time, or null when the event stamps none
+     * @return the unsaved event row
+     */
+    public WorkflowEventEntity prepare(WorkflowInstanceEntity instance, NewHistoryEvent event, Instant databaseNow) {
+        long id = instance.getLastEventId() + 1;
+        instance.setLastEventId(id);
+        WorkflowStepEntity step = projection.apply(instance, event, id, databaseNow);
+
+        WorkflowEventEntity row = new WorkflowEventEntity();
+        row.setWorkflowInstanceId(instance.getId());
+        row.setEventId(id);
+        row.setEventType(event.type());
+        row.setInstanceStatus(instance.getStatus());
+        row.setScheduledEventId(event.scheduledEventId());
+        row.setPayloadJson(event.payloadJson());
+        row.setError(event.error());
+        row.setDetail(event.detail());
+        row.setTimeoutMs(event.timeoutMillis());
+        if (step != null) {
+            row.setStepName(step.getName());
+            row.setStepPosition(step.getPosition());
+            row.setAttempt(step.getAttempt());
+            row.setStepStatus(step.getStatus());
+        } else {
+            row.setStepName(event.activityName());
+            row.setAttempt(event.attempt());
+        }
+        return row;
+    }
+
+    /**
+     * Persists rows built by {@link #prepare}, in order.
+     *
+     * @param rows unsaved event rows; the instance row must already be persisted
      */
     @Transactional(propagation = Propagation.MANDATORY)
-    public void append(WorkflowInstanceEntity instance, HistoryEventType type, WorkflowStepEntity step, String detail) {
-        append(instance, type, step, step == null ? null : step.getStatus(), detail);
+    public void persist(List<WorkflowEventEntity> rows) {
+        rows.forEach(entityManager::persist);
+    }
+
+    /**
+     * Reads PostgreSQL {@code now()} for the current transaction.
+     *
+     * <p>Call before changing any entity so the query does not flush a
+     * half-applied change. {@code started_at} and {@code completed_at} use this
+     * value, so they stay database-assigned.
+     *
+     * @return the transaction timestamp
+     */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public Instant databaseNow() {
+        Object value = entityManager.createNativeQuery("select now()").getSingleResult();
+        return switch (value) {
+            case Instant instant -> instant;
+            case OffsetDateTime offset -> offset.toInstant();
+            case ZonedDateTime zoned -> zoned.toInstant();
+            case Timestamp timestamp -> timestamp.toInstant();
+            default -> throw new IllegalStateException("unexpected now() type " + value.getClass().getName());
+        };
     }
 
     /**
@@ -73,37 +157,37 @@ public class WorkflowHistory {
     }
 
     /**
-     * Assigns {@code max(event_id)+1} and flushes. Step status may differ from
-     * the step row when the event describes a different row than {@code step},
-     * which is how a forward step is recorded as {@code COMPENSATED}.
+     * Reads the execution's history as replay events, oldest first.
      *
-     * @param instance projection, not null
-     * @param type event kind
-     * @param step named step, or null
-     * @param stepStatus status stored on the event; ignored when {@code step} is null
-     * @param detail extra fact, or null
+     * @param workflowId execution id
+     * @return empty when nothing has been appended
      */
-    private void append(
-            WorkflowInstanceEntity instance,
-            HistoryEventType type,
-            WorkflowStepEntity step,
-            StepStatus stepStatus,
-            String detail
-    ) {
-        long next = events.maxEventId(instance.getId()) + 1;
-        WorkflowEventEntity event = new WorkflowEventEntity();
-        event.setWorkflowInstanceId(instance.getId());
-        event.setEventId(next);
-        event.setEventType(type);
-        event.setInstanceStatus(instance.getStatus() == null ? WorkflowStatus.PENDING : instance.getStatus());
-        event.setDetail(detail);
-        event.setError(instance.getError());
-        if (step != null) {
-            event.setStepName(step.getName());
-            event.setStepPosition(step.getPosition());
-            event.setAttempt(step.getAttempt());
-            event.setStepStatus(stepStatus);
-        }
-        events.saveAndFlush(event);
+    @Transactional(readOnly = true)
+    public List<HistoryEvent> readApi(UUID workflowId) {
+        return read(workflowId).stream().map(WorkflowHistory::toApi).toList();
+    }
+
+    /**
+     * Copies the replayable fields of one row into the worker-facing record.
+     * Projection statuses and {@code detail} are not copied.
+     *
+     * @param row stored event
+     * @return replay event
+     */
+    public static HistoryEvent toApi(WorkflowEventEntity row) {
+        boolean activity = row.getEventType() == HistoryEventType.ACTIVITY_SCHEDULED
+                || row.getEventType() == HistoryEventType.ACTIVITY_COMPLETED
+                || row.getEventType() == HistoryEventType.ACTIVITY_FAILED
+                || row.getEventType() == HistoryEventType.ACTIVITY_TIMED_OUT;
+        return new HistoryEvent(
+                row.getEventId(),
+                row.getEventType(),
+                activity ? row.getStepName() : null,
+                row.getScheduledEventId(),
+                row.getAttempt(),
+                row.getPayloadJson(),
+                row.getError(),
+                row.getTimeoutMs()
+        );
     }
 }

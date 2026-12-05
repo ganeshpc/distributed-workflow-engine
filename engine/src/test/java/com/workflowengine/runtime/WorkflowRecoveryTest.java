@@ -5,13 +5,14 @@ import com.workflowengine.support.KafkaWorkers;
 import com.workflowengine.worker.activity.CreateOrderActivity;
 import com.workflowengine.worker.activity.StubInvocationCounters;
 import com.workflowengine.api.StartWorkflowCommand;
-import com.workflowengine.api.StepStatus;
 import com.workflowengine.api.WorkflowStatus;
 import com.workflowengine.application.AdmissionResult;
 import com.workflowengine.application.StartWorkflowService;
+import com.workflowengine.api.workflow.HistoryEventType;
+import com.workflowengine.history.WorkflowEventEntity;
+import com.workflowengine.history.WorkflowHistory;
 import com.workflowengine.persistence.WorkflowInstanceEntity;
 import com.workflowengine.persistence.WorkflowInstanceRepository;
-import com.workflowengine.persistence.WorkflowStepEntity;
 import com.workflowengine.support.WorkflowAwait;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
@@ -33,18 +34,16 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Phase 2 scanner: never-started {@code PENDING} resumes to {@code COMPLETED};
- * terminal {@code FAILED} is left alone across restart.
+ * Recovery of outstanding tasks after a restart, read from history.
+ *
+ * <p>A workflow task lost between its commit and its publish (simulated by a
+ * first engine that publishes workflow tasks to a topic no worker reads) is
+ * republished by the next engine's startup scan, and the saga completes. A
+ * terminal {@code FAILED} execution is left alone across restart.
  */
 class WorkflowRecoveryTest {
 
-    private static final List<String> ORDER_STEPS = List.of(
-            "CREATE_ORDER",
-            "RESERVE_INVENTORY",
-            "PROCESS_PAYMENT",
-            "CREATE_SHIPMENT",
-            "SEND_NOTIFICATION"
-    );
+    private static final String LOST_TOPIC = "lost.workflow.tasks";
 
     private static PostgreSQLContainer postgres;
     private static KafkaContainer kafka;
@@ -85,26 +84,41 @@ class WorkflowRecoveryTest {
     }
 
     @Test
-    void neverStartedPendingIsResumedOnStartup() {
+    void lostWorkflowTaskIsRepublishedFromHistoryAfterRestart() {
         UUID workflowId;
-        ConfigurableApplicationContext setup = startContext(false);
+        ConfigurableApplicationContext first = startContext(false, LOST_TOPIC);
         try {
-            WorkflowInstanceRepository instances = setup.getBean(WorkflowInstanceRepository.class);
-            workflowId = persistPendingOrder(instances, "pending-" + UUID.randomUUID()).getId();
+            StartWorkflowService start = first.getBean(StartWorkflowService.class);
+            WorkflowInstanceRepository instances = first.getBean(WorkflowInstanceRepository.class);
+            AdmissionResult admission = start.start(new StartWorkflowCommand(
+                    "ORDER", "lost-task-" + UUID.randomUUID(), "{\"customerId\":\"cust-9\"}"));
+            workflowId = admission.snapshot().id();
+            assertThat(admission.created()).isTrue();
+
+            WorkflowInstanceEntity pending = instances.findById(workflowId).orElseThrow();
+            assertThat(pending.getStatus()).isEqualTo(WorkflowStatus.PENDING);
+            assertThat(pending.getWorkflowTaskScheduledEventId()).isEqualTo(2L);
+            assertThat(pending.getVersion()).isZero();
+            assertThat(CreateOrderActivity.invocationCount()).isZero();
         } finally {
-            setup.close();
+            first.close();
         }
 
-        // setup used recovery.enabled=false so this row stays PENDING until recovered.
-
-        ConfigurableApplicationContext recovered = startContext(true);
+        ConfigurableApplicationContext recovered = startContext(true, "workflow.tasks");
         try {
             WorkflowInstanceRepository instances = recovered.getBean(WorkflowInstanceRepository.class);
+            WorkflowHistory history = recovered.getBean(WorkflowHistory.class);
             WorkflowInstanceEntity done = WorkflowAwait.awaitTerminal(
-                    instances, workflowId, Duration.ofSeconds(5));
+                    instances, workflowId, Duration.ofSeconds(10));
             assertThat(done.getStatus()).isEqualTo(WorkflowStatus.COMPLETED);
-            assertThat(done.getVersion()).isEqualTo(10);
+            assertThat(done.getVersion()).isEqualTo(11);
             assertThat(CreateOrderActivity.invocationCount()).isEqualTo(1);
+            List<WorkflowEventEntity> events = history.read(workflowId);
+            assertThat(events.get(2).getEventType()).isEqualTo(HistoryEventType.WORKFLOW_TASK_COMPLETED);
+            assertThat(events.get(2).getScheduledEventId()).isEqualTo(2L);
+            assertThat(events.get(2).getAttempt()).isEqualTo(1);
+            assertThat(events).extracting(WorkflowEventEntity::getEventType)
+                    .doesNotContain(HistoryEventType.WORKFLOW_TASK_TIMED_OUT, HistoryEventType.WORKFLOW_TASK_FAILED);
         } finally {
             recovered.close();
         }
@@ -115,7 +129,7 @@ class WorkflowRecoveryTest {
         UUID workflowId;
         int invocations;
 
-        ConfigurableApplicationContext first = startContext(true);
+        ConfigurableApplicationContext first = startContext(true, "workflow.tasks");
         try {
             StartWorkflowService start = first.getBean(StartWorkflowService.class);
             WorkflowInstanceRepository instances = first.getBean(WorkflowInstanceRepository.class);
@@ -134,7 +148,7 @@ class WorkflowRecoveryTest {
             first.close();
         }
 
-        ConfigurableApplicationContext second = startContext(true);
+        ConfigurableApplicationContext second = startContext(true, "workflow.tasks");
         try {
             WorkflowInstanceRepository instances = second.getBean(WorkflowInstanceRepository.class);
             try {
@@ -151,30 +165,15 @@ class WorkflowRecoveryTest {
         }
     }
 
-    private static WorkflowInstanceEntity persistPendingOrder(
-            WorkflowInstanceRepository instances,
-            String idempotencyKey
-    ) {
-        WorkflowInstanceEntity instance = new WorkflowInstanceEntity();
-        instance.setId(UUID.randomUUID());
-        instance.setType("ORDER");
-        instance.setDefinitionVersion(1);
-        instance.setStatus(WorkflowStatus.PENDING);
-        instance.setInputJson("{\"customerId\":\"cust-9\"}");
-        instance.setIdempotencyKey(idempotencyKey);
-        for (int i = 0; i < ORDER_STEPS.size(); i++) {
-            WorkflowStepEntity step = new WorkflowStepEntity();
-            step.setId(UUID.randomUUID());
-            step.setName(ORDER_STEPS.get(i));
-            step.setPosition(i);
-            step.setStatus(StepStatus.PENDING);
-            step.setAttempt(0);
-            instance.addStep(step);
-        }
-        return instances.saveAndFlush(instance);
-    }
-
-    private static ConfigurableApplicationContext startContext(boolean recoveryEnabled) {
+    /**
+     * Starts an engine against the shared Postgres and Kafka.
+     *
+     * @param recoveryEnabled whether the recovery scanner runs
+     * @param workflowTasksTopic topic workflow tasks are published to; a topic no
+     * worker reads simulates a lost publish
+     * @return running context; the caller closes it
+     */
+    private static ConfigurableApplicationContext startContext(boolean recoveryEnabled, String workflowTasksTopic) {
         return new SpringApplicationBuilder(WorkflowEngineApplication.class)
                 .web(WebApplicationType.NONE)
                 .run(
@@ -186,6 +185,7 @@ class WorkflowRecoveryTest {
                         "--spring.flyway.enabled=true",
                         "--workflow.recovery.enabled=" + recoveryEnabled,
                         "--workflow.recovery.interval-ms=200",
+                        "--workflow.dispatch.workflow-tasks-topic=" + workflowTasksTopic,
                         KafkaWorkers.bootstrapArg(kafka)
                 );
     }

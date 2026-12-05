@@ -129,7 +129,7 @@ class WorkflowApiTest {
 
         JsonNode done = pollUntilTerminal(id);
         assertThat(done.path("status").asString()).isEqualTo("COMPLETED");
-        assertThat(done.path("version").asInt()).isEqualTo(10);
+        assertThat(done.path("version").asInt()).isEqualTo(11);
         assertThat(done.path("definitionVersion").asInt()).isEqualTo(1);
         assertThat(done.path("currentStep").asString()).isEqualTo("SEND_NOTIFICATION");
         assertThat(done.path("output")).isEqualTo(done.path("steps").get(4).path("output"));
@@ -164,7 +164,7 @@ class WorkflowApiTest {
         ActivityBlockHook.release(CreateOrderActivity.NAME);
         JsonNode done = pollUntilTerminal(id);
         assertThat(done.path("status").asString()).isEqualTo("COMPLETED");
-        assertThat(done.path("version").asInt()).isEqualTo(10);
+        assertThat(done.path("version").asInt()).isEqualTo(11);
     }
 
     @Test
@@ -239,7 +239,7 @@ class WorkflowApiTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.id").value(id.toString()))
                 .andExpect(jsonPath("$.status").value("COMPLETED"))
-                .andExpect(jsonPath("$.version").value(10));
+                .andExpect(jsonPath("$.version").value(11));
 
         assertThat(CreateOrderActivity.invocationCount()).isEqualTo(createCount);
     }
@@ -257,7 +257,7 @@ class WorkflowApiTest {
         JsonNode done = pollUntilTerminal(id);
         assertThat(done.path("status").asString()).isEqualTo("COMPENSATED");
         assertThat(done.path("currentStep").asString()).isEqualTo("COMPENSATE_CREATE_ORDER");
-        assertThat(done.path("version").asInt()).isEqualTo(10);
+        assertThat(done.path("version").asInt()).isEqualTo(11);
         assertThat(done.path("output").isNull()).isTrue();
         assertThat(done.path("error").asString()).isEqualTo("STUB_FORCED_FAILURE");
 
@@ -285,7 +285,7 @@ class WorkflowApiTest {
         JsonNode done = pollUntilTerminal(id);
         assertThat(done.path("status").asString()).isEqualTo("FAILED");
         assertThat(done.path("currentStep").asString()).isEqualTo("CREATE_ORDER");
-        assertThat(done.path("version").asInt()).isEqualTo(2);
+        assertThat(done.path("version").asInt()).isEqualTo(3);
 
         JsonNode steps = done.path("steps");
         assertThat(steps.get(0).path("status").asString()).isEqualTo("FAILED");
@@ -309,7 +309,7 @@ class WorkflowApiTest {
 
         JsonNode done = pollUntilTerminal(id);
         assertThat(done.path("status").asString()).isEqualTo("COMPLETED");
-        assertThat(done.path("version").asInt()).isEqualTo(10);
+        assertThat(done.path("version").asInt()).isEqualTo(11);
         assertCompletedSteps(done);
     }
 

@@ -25,10 +25,22 @@ import java.util.List;
 import java.util.UUID;
 
 /**
- * JPA mapping of {@code workflow_instance}, the source of truth for one saga.
+ * JPA mapping of {@code workflow_instance}: the projection of one execution's
+ * history plus that execution's mutable state.
+ *
+ * <p>Since Phase 14 the source of truth is {@code workflow_event}. The status,
+ * current step, output, and error columns are a projection that
+ * {@link com.workflowengine.history.WorkflowProjection} updates in the same
+ * transaction as each append. The mutable-state columns ({@code last_event_id}
+ * and the outstanding workflow task) are bookkeeping for that history: the next
+ * event id, and which workflow task is outstanding, when it may be published,
+ * and when it times out. At most one workflow task is outstanding.
  *
  * <p>{@code version} is JPA {@code @Version} only. Do not increment it in SQL.
- * Happy-path terminal value is 10. Identity is the UUID, not {@code equals}.
+ * Every transaction that appends history changes {@code last_event_id}, so the
+ * row is always dirty and {@code @Version} increases by exactly one per append
+ * transaction. The happy-path terminal value is 11. Identity is the UUID, not
+ * {@code equals}.
  *
  * <p>Timestamps come from PostgreSQL. JSON is stored as text with a jsonb
  * cast. Unique {@code idempotency_key} is required (1..128). This entity is
@@ -67,12 +79,12 @@ public class WorkflowInstanceEntity {
     @ColumnTransformer(write = "?::jsonb")
     private String inputJson;
 
-    /** Last-step output on {@code COMPLETED}; otherwise null. */
+    /** Result from the {@code COMPLETE_WORKFLOW} command on {@code COMPLETED}; otherwise null. */
     @Column(name = "output_json", columnDefinition = "jsonb")
     @ColumnTransformer(write = "?::jsonb")
     private String outputJson;
 
-    /** Running, last, or failed step name; null if never started. */
+    /** Name of the most recently scheduled activity; null until the first is scheduled. */
     @Column(name = "current_step", length = 64)
     private String currentStep;
 
@@ -88,9 +100,46 @@ public class WorkflowInstanceEntity {
     @Column(name = "version", nullable = false)
     private Integer version;
 
-    /** Copy of the failed step error; otherwise null. */
+    /** Error from the {@code FAIL_WORKFLOW} command once the execution closed failed; otherwise null. */
     @Column(name = "error", columnDefinition = "text")
     private String error;
+
+    /**
+     * Id of the newest {@code workflow_event} row for this execution, or 0
+     * before admission appends. The next append uses this plus one.
+     */
+    @Column(name = "last_event_id", nullable = false)
+    private long lastEventId;
+
+    /**
+     * {@code WORKFLOW_TASK_SCHEDULED} event id of the outstanding workflow task,
+     * or null when none is outstanding. A completion that names any other id is
+     * stale and is discarded.
+     */
+    @Column(name = "workflow_task_scheduled_event_id")
+    private Long workflowTaskScheduledEventId;
+
+    /**
+     * Attempt of the outstanding workflow task: 1 for a new task, plus one per
+     * failure or timeout retry. Kept after the task closes so the next retry can
+     * count from it; reset to 1 when a new task follows a completed one.
+     */
+    @Column(name = "workflow_task_attempt", nullable = false)
+    private int workflowTaskAttempt;
+
+    /**
+     * Engine-clock instant at or after which the outstanding workflow task may be
+     * published. Later than the schedule time only for a retry with backoff.
+     */
+    @Column(name = "workflow_task_dispatch_at")
+    private Instant workflowTaskDispatchAt;
+
+    /**
+     * Engine-clock instant at which the outstanding workflow task times out:
+     * {@code workflow_task_dispatch_at} plus the workflow-task timeout.
+     */
+    @Column(name = "workflow_task_deadline_at")
+    private Instant workflowTaskDeadlineAt;
 
     /** Insert-time database clock. */
     @Setter(AccessLevel.NONE)
@@ -104,7 +153,11 @@ public class WorkflowInstanceEntity {
     @Column(name = "updated_at", nullable = false, insertable = false, updatable = false)
     private Instant updatedAt;
 
-    /** Steps in {@code position} order; cascade persist on admit. */
+    /**
+     * Steps in {@code position} order; cascade persist on admit. A step row also
+     * holds the pending-activity state for its current attempt
+     * ({@code next_attempt_at}, {@code deadline_at}, {@code scheduled_event_id}).
+     */
     @OneToMany(mappedBy = "workflowInstance", cascade = CascadeType.PERSIST)
     @OrderBy("position ASC")
     private List<WorkflowStepEntity> steps = new ArrayList<>();

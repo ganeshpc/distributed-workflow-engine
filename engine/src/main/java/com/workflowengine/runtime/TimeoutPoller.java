@@ -17,28 +17,32 @@ import java.time.Instant;
 import java.util.List;
 
 /**
- * Phase 3 step-timeout poller. Marks a {@code RUNNING} step {@code FAILED}
- * when {@code deadline_at} is due, with error {@code TIMED_OUT}.
+ * Applies the two engine-clock deadlines: an activity attempt's
+ * {@code deadline_at} and the outstanding workflow task's deadline.
  *
- * <p>Depends on {@link WorkflowExecutor#timeoutIfDue} for the step-fail
- * transaction and on {@link WorkflowInstanceRepository} for the scan. It does
- * not call {@link WorkflowDispatcher}. The dispatcher's inflight set would
- * hide a workflow whose activity is still running on a {@code workflow-*}
- * thread, which is the case this poller exists to close. The invoke is not
- * interrupted. A completion that arrives afterward is discarded because the
- * step is no longer {@code RUNNING}.
+ * <p>A due activity deadline makes {@link WorkflowExecutor#timeoutIfDue}
+ * append {@code ACTIVITY_TIMED_OUT} with error {@code TIMED_OUT} and schedule a
+ * workflow task, so the worker's decision code decides what the failure means
+ * (fail the workflow, or compensate). The activity is not interrupted, its
+ * {@code attempt} is not incremented, and a late result is discarded because
+ * the attempt is no longer {@code RUNNING}.
  *
- * <p>Runs on the scheduler thread and once at {@link ApplicationReadyEvent}.
- * One process. Singleton, no per-workflow state. {@code FAILED} and
- * {@code COMPLETED} are never selected. A null {@code deadline_at} is not due.
- * This is not a timer step; it only expires an attempt that is already
- * {@code RUNNING}.
+ * <p>A due <strong>workflow-task timeout</strong> means a worker received the
+ * task and did not answer in time (crashed, hung, or the publish was lost).
+ * The executor appends {@code WORKFLOW_TASK_TIMED_OUT} and a new
+ * {@code WORKFLOW_TASK_SCHEDULED} with the next attempt; a late completion for
+ * the timed-out task is discarded. This keeps a crashed decision from stalling
+ * the execution.
+ *
+ * <p>Depends on {@link WorkflowInstanceRepository} for the scan. It does not
+ * call {@link WorkflowDispatcher}. Runs on the scheduler thread and once at
+ * {@link ApplicationReadyEvent}. Spring singleton. Terminal executions are
+ * never selected. A null deadline is never due. This is not a durable timer;
+ * timers are history events in Phase 17.
  *
  * <p>Failure handling: {@link WorkflowExecutor#timeoutIfDue} logs
- * infrastructure failures and does not invent a second terminal status.
- * Disabling {@code workflow.timeout.enabled} stops this scan only. A later
- * running-resume of an already-due leftover still writes {@code TIMED_OUT}
- * instead of invoking.
+ * infrastructure failures and the next poll retries. Disabling
+ * {@code workflow.timeout.enabled} stops this scan only.
  */
 @Slf4j
 @Component
@@ -50,9 +54,9 @@ public class TimeoutPoller {
     private final boolean enabled;
 
     /**
-     * @param instances {@code RUNNING} instance query with steps loaded
-     * @param executor writer of the timeout step-fail transaction
-     * @param clock same clock that stamped {@code deadline_at}
+     * @param instances open-execution query with steps loaded
+     * @param executor writer of the timeout transaction
+     * @param clock same clock that stamped the deadlines
      * @param enabled when false, scans are no-ops
      */
     public TimeoutPoller(
@@ -73,16 +77,15 @@ public class TimeoutPoller {
         scan();
     }
 
-    /** Periodic pass. The delay is {@code workflow.timeout.interval-ms}, not the step timeout itself. */
+    /** Periodic pass. The delay is {@code workflow.timeout.interval-ms}, not a timeout itself. */
     @Scheduled(fixedDelayString = "${workflow.timeout.interval-ms:2000}")
     public void scheduled() {
         scan();
     }
 
     /**
-     * Loads {@code RUNNING} instances and times out each one whose current
-     * attempt is due. Does not invoke an activity and does not increment
-     * {@code attempt}.
+     * Loads open executions and asks the executor to time out each one with a
+     * due activity or workflow-task deadline.
      */
     public void scan() {
         if (!enabled) {
@@ -90,7 +93,7 @@ public class TimeoutPoller {
         }
         Instant now = clock.instant();
         List<WorkflowInstanceEntity> running = instances.findByStatusIn(
-                List.of(WorkflowStatus.RUNNING, WorkflowStatus.COMPENSATING));
+                List.of(WorkflowStatus.PENDING, WorkflowStatus.RUNNING, WorkflowStatus.COMPENSATING));
         for (WorkflowInstanceEntity instance : running) {
             if (expired(instance, now)) {
                 log.info("timeout due workflowId={} type={} status={} version={}",
@@ -101,14 +104,16 @@ public class TimeoutPoller {
     }
 
     /**
-     * True when the linear walk has a {@code RUNNING} step whose deadline is due.
+     * True when a {@code RUNNING} activity or the outstanding workflow task is past its deadline.
      *
      * @param instance aggregate with steps loaded
      * @param now engine clock instant for this pass
-     * @return false when every running step has a null or future deadline
+     * @return false when every deadline is null or in the future
      */
     private static boolean expired(WorkflowInstanceEntity instance, Instant now) {
-        return instance.getSteps().stream()
+        boolean workflowTaskDue = instance.getWorkflowTaskScheduledEventId() != null
+                && WorkflowExecutor.deadlineDue(instance.getWorkflowTaskDeadlineAt(), now);
+        return workflowTaskDue || instance.getSteps().stream()
                 .filter(step -> step.getStatus() == StepStatus.RUNNING)
                 .map(WorkflowStepEntity::getDeadlineAt)
                 .anyMatch(deadline -> WorkflowExecutor.deadlineDue(deadline, now));

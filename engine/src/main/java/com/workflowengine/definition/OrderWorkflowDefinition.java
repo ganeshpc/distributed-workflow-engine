@@ -1,36 +1,29 @@
 package com.workflowengine.definition;
 
-import com.workflowengine.domain.RetryPolicy;
 import com.workflowengine.domain.StepDefinition;
 import com.workflowengine.domain.WorkflowDefinition;
 import org.springframework.stereotype.Component;
 
-import java.time.Duration;
 import java.util.List;
 
 /**
- * Linear {@code ORDER} saga: create order, reserve inventory, pay, ship, notify.
+ * Engine registration of the {@code ORDER} type: create order, reserve
+ * inventory, pay, ship, notify, each with a compensation activity.
  *
- * <p>Version is 1. Each forward step names a compensation activity. A later
- * forward failure walks the completed steps backward through those names.
- * Each step uses {@link RetryPolicy#defaults()} and {@link #STEP_TIMEOUT}.
- * The graph is immutable and a Spring singleton.
+ * <p>Version is 1. Since Phase 14 the saga's decisions (run the five activities
+ * in order; after a failure, compensate the completed ones newest first) are
+ * made by the worker's {@code OrderWorkflowDecider}, which replays history.
+ * This class only lays out the five {@code PENDING} projection rows at admission
+ * and tells the projection which activities are compensations. The activity
+ * timeout is on each schedule-activity command.
  *
- * <p>No failure handling of its own. The executor and the timeout poller
- * read this list; they do not modify it.
+ * <p>Immutable Spring singleton. No failure handling of its own.
  */
 @Component
 public final class OrderWorkflowDefinition implements WorkflowDefinition {
 
-    /** Client {@code type} value for this graph. */
+    /** Client {@code type} value for this workflow. */
     public static final String TYPE = "ORDER";
-
-    /**
-     * Per-attempt deadline for every ORDER step. Long enough that an in-process
-     * stub finishes; tests that need an earlier deadline move the engine
-     * {@code Clock} instead of shrinking this constant.
-     */
-    public static final Duration STEP_TIMEOUT = Duration.ofMinutes(5);
 
     /** {@inheritDoc} */
     @Override
@@ -48,22 +41,11 @@ public final class OrderWorkflowDefinition implements WorkflowDefinition {
     @Override
     public List<StepDefinition> steps() {
         return List.of(
-                step("CREATE_ORDER", "COMPENSATE_CREATE_ORDER"),
-                step("RESERVE_INVENTORY", "COMPENSATE_RESERVE_INVENTORY"),
-                step("PROCESS_PAYMENT", "COMPENSATE_PROCESS_PAYMENT"),
-                step("CREATE_SHIPMENT", "COMPENSATE_CREATE_SHIPMENT"),
-                step("SEND_NOTIFICATION", "COMPENSATE_SEND_NOTIFICATION")
+                new StepDefinition("CREATE_ORDER", "COMPENSATE_CREATE_ORDER"),
+                new StepDefinition("RESERVE_INVENTORY", "COMPENSATE_RESERVE_INVENTORY"),
+                new StepDefinition("PROCESS_PAYMENT", "COMPENSATE_PROCESS_PAYMENT"),
+                new StepDefinition("CREATE_SHIPMENT", "COMPENSATE_CREATE_SHIPMENT"),
+                new StepDefinition("SEND_NOTIFICATION", "COMPENSATE_SEND_NOTIFICATION")
         );
-    }
-
-    /**
-     * ORDER step with the shared retry policy, {@link #STEP_TIMEOUT}, and a compensator.
-     *
-     * @param name forward activity name
-     * @param compensationName activity that undoes {@code name}; not null
-     * @return immutable step definition
-     */
-    private static StepDefinition step(String name, String compensationName) {
-        return new StepDefinition(name, RetryPolicy.defaults(), STEP_TIMEOUT, compensationName);
     }
 }

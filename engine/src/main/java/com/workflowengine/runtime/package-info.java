@@ -1,19 +1,26 @@
 /**
- * The linear state machine: commit a step transition, then invoke, never the
- * reverse.
+ * The engine side of the Phase 14 decision loop: append history, accept or
+ * reject worker decisions, and publish tasks.
  *
- * <p><strong>Commit-before-invoke</strong> means each unit of work is its own
- * committed transaction ({@code PENDING→RUNNING}, mid-step {@code COMPLETED},
- * last-step instance {@code COMPLETED}, or {@code FAILED}).
- * {@link com.workflowengine.api.activity.Activity#execute} runs with no open
- * workflow transaction.
+ * <p>A <strong>workflow task</strong> asks a worker to replay the history and
+ * return commands. An <strong>activity task</strong> asks a worker to run one
+ * activity attempt. {@link com.workflowengine.runtime.WorkflowExecutor} owns
+ * every transaction that appends history; {@link
+ * com.workflowengine.runtime.CommandMatcher} decides whether commands match or
+ * extend history (a mismatch is non-determinism and fails the workflow task
+ * without appending any command).
  *
- * <p>A <strong>leftover</strong> is committed state left after a crash:
- * never-started {@code PENDING}, or a {@code RUNNING} step mid-invoke. Phase 2
- * {@link com.workflowengine.runtime.RecoveryScanner} resumes those when the
- * step's deadline is still in the future. Phase 3
- * {@link com.workflowengine.runtime.TimeoutPoller} marks a due
- * {@code RUNNING} step {@code FAILED} with error {@code TIMED_OUT}.
- * {@code FAILED} stays terminal.
+ * <p><strong>Commit-before-publish</strong> means each unit of work is its own
+ * committed transaction, and tasks are published only after it commits. No
+ * engine transaction waits for a worker, and no activity runs in the engine.
+ *
+ * <p>A <strong>leftover</strong> is a committed task that may not have reached a
+ * worker. {@link com.workflowengine.runtime.RecoveryScanner} reads history and
+ * republishes the outstanding workflow task, and republishes a due
+ * {@code RUNNING} activity at the same attempt. {@link
+ * com.workflowengine.runtime.TimeoutPoller} times out a due activity attempt
+ * ({@code TIMED_OUT}) and a due workflow task (rescheduled with the next
+ * attempt). {@code FAILED}, {@code COMPLETED}, and {@code COMPENSATED} stay
+ * terminal.
  */
 package com.workflowengine.runtime;

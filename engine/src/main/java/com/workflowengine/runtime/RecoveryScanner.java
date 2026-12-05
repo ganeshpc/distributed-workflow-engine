@@ -1,12 +1,11 @@
 package com.workflowengine.runtime;
 
-import com.workflowengine.api.StepStatus;
 import com.workflowengine.api.WorkflowStatus;
+import com.workflowengine.api.workflow.HistoryEventType;
 import com.workflowengine.history.WorkflowEventEntity;
 import com.workflowengine.history.WorkflowHistory;
 import com.workflowengine.persistence.WorkflowInstanceEntity;
 import com.workflowengine.persistence.WorkflowInstanceRepository;
-import com.workflowengine.persistence.WorkflowStepEntity;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
@@ -16,24 +15,39 @@ import org.springframework.stereotype.Component;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
+import java.util.Set;
 
 /**
- * Phase 2 leftover scanner. Resumes never-started {@code PENDING} admissions
- * and due {@code RUNNING} steps. Does not touch {@code FAILED} or
- * {@code COMPLETED}.
+ * Republishes tasks that history records as outstanding but that may never
+ * have reached a worker.
  *
- * <p>Uses {@code idx_workflow_instance_status}. Idempotent POST still must
- * not submit the executor; this scanner is what continues a leftover after
- * crash. Same-process duplicates are filtered by {@link WorkflowDispatcher}.
+ * <p>For each open execution ({@code PENDING}, {@code RUNNING},
+ * {@code COMPENSATING}) the scanner reads the history and derives the
+ * outstanding workflow task: the newest {@code WORKFLOW_TASK_SCHEDULED} that no
+ * {@code WORKFLOW_TASK_COMPLETED}, {@code _FAILED}, or {@code _TIMED_OUT}
+ * answers. It submits the execution to {@link WorkflowDispatcher} when that
+ * task's dispatch time has come and this process has not published it, or when
+ * a {@code RUNNING} activity's {@code next_attempt_at} is due inside its
+ * deadline. {@link WorkflowExecutor#run} then publishes; it appends nothing.
  *
- * <p>Runs on the scheduler thread (and once at {@link ApplicationReadyEvent}).
- * Submit is asynchronous. {@link WorkflowExecutor} publishes a task; it does
- * not call the activity. A {@code RUNNING} step is republished at the same
- * attempt once {@code next_attempt_at} is due. A due {@code deadline_at} is
- * not submitted; {@link TimeoutPoller} fails it. An instance {@code RUNNING}
- * with no {@code RUNNING} step and a later {@code PENDING} step is submitted
- * so a crash between complete and the next step-start can continue.
+ * <p>After a crash the executor's record of published workflow tasks is empty,
+ * so the startup pass republishes every outstanding workflow task. That is how
+ * a workflow task lost between its commit and its publish is recovered. A due
+ * activity deadline is not submitted; {@link TimeoutPoller} records the
+ * timeout. Terminal executions are never selected, and idempotent
+ * {@code POST} never submits.
+ *
+ * <p>An open execution whose history has no workflow-task event was admitted
+ * by Phase 13 code. Phase 14 does not resume it; the scanner logs a warning and
+ * skips it. A disagreement between the history and the mutable-state columns is
+ * logged as an error and skipped.
+ *
+ * <p>Runs on the scheduler thread and once at {@link ApplicationReadyEvent}.
+ * Spring singleton. A failure on one execution is logged and does not stop the
+ * pass.
  */
 @Slf4j
 @Component
@@ -42,105 +56,120 @@ public class RecoveryScanner {
     private final WorkflowInstanceRepository instances;
     private final WorkflowHistory history;
     private final WorkflowDispatcher dispatcher;
+    private final WorkflowExecutor executor;
     private final Clock clock;
     private final boolean enabled;
 
     /**
-     * @param instances leftover query
-     * @param history execution log read before the projection is used
+     * Builds the scanner.
+     *
+     * @param instances open-execution query with steps loaded
+     * @param history read before any decision
      * @param dispatcher submit-once per inflight id
-     * @param clock backoff due-time
-     * @param enabled when false, scans are no-ops (tests that plant leftovers)
+     * @param executor answers whether this process already published a workflow task
+     * @param clock dispatch and republish due-time clock
+     * @param enabled when false, scans are no-ops
      */
     public RecoveryScanner(
             WorkflowInstanceRepository instances,
             WorkflowHistory history,
             WorkflowDispatcher dispatcher,
+            WorkflowExecutor executor,
             Clock clock,
             @Value("${workflow.recovery.enabled:true}") boolean enabled
     ) {
         this.instances = instances;
         this.history = history;
         this.dispatcher = dispatcher;
+        this.executor = executor;
         this.clock = clock;
         this.enabled = enabled;
     }
 
-    /** Startup pass so crash leftovers resume without waiting for the interval. */
+    /** Startup pass so outstanding tasks are republished without waiting for the interval. */
     @EventListener(ApplicationReadyEvent.class)
     public void onReady() {
         scan();
     }
 
-    /** Periodic pass for backoff due times and lost submits in a live process. */
+    /** Periodic pass for retry backoff, failed publishes, and activity republish times. */
     @Scheduled(fixedDelayString = "${workflow.recovery.interval-ms:2000}")
     public void scheduled() {
         scan();
     }
 
     /**
-     * Loads {@code PENDING} and {@code RUNNING} instances and submits those
-     * that are due. {@code FAILED} is never in this query.
+     * Loads open executions and submits those with something due.
      */
     public void scan() {
         if (!enabled) {
             return;
         }
         Instant now = clock.instant();
-        List<WorkflowInstanceEntity> leftovers = instances.findByStatusIn(
+        List<WorkflowInstanceEntity> open = instances.findByStatusIn(
                 List.of(WorkflowStatus.PENDING, WorkflowStatus.RUNNING, WorkflowStatus.COMPENSATING));
-        for (WorkflowInstanceEntity instance : leftovers) {
-            List<WorkflowEventEntity> recorded = history.read(instance.getId());
-            if (recorded.isEmpty()) {
-                log.warn("recovery history empty workflowId={} status={} version={}",
-                        instance.getId(), instance.getStatus(), instance.getVersion());
-            }
-            if (due(instance, now)) {
-                log.info("recovery submit workflowId={} status={} version={}",
-                        instance.getId(), instance.getStatus(), instance.getVersion());
-                dispatcher.submit(instance.getId());
+        for (WorkflowInstanceEntity instance : open) {
+            try {
+                if (due(instance, now)) {
+                    log.info("recovery submit workflowId={} type={} status={} version={}",
+                            instance.getId(), instance.getType(), instance.getStatus(), instance.getVersion());
+                    dispatcher.submit(instance.getId());
+                }
+            } catch (RuntimeException ex) {
+                log.error("recovery failure workflowId={}", instance.getId(), ex);
             }
         }
     }
 
     /**
-     * Whether this leftover should be submitted. A due {@code deadline_at}
-     * is excluded so the timeout poller is the writer for that row.
+     * Whether this execution has a task to republish.
      *
-     * @param instance aggregate with steps loaded
+     * @param instance open execution with steps loaded
      * @param now engine clock instant for this pass
-     * @return true when the scanner should submit
+     * @return true when the scanner should submit it
      */
-    private static boolean due(WorkflowInstanceEntity instance, Instant now) {
-        if (instance.getStatus() == WorkflowStatus.PENDING) {
-            return instance.getSteps().stream().allMatch(step -> step.getStatus() == StepStatus.PENDING);
-        }
-        if (instance.getStatus() != WorkflowStatus.RUNNING
-                && instance.getStatus() != WorkflowStatus.COMPENSATING) {
+    private boolean due(WorkflowInstanceEntity instance, Instant now) {
+        List<WorkflowEventEntity> recorded = history.read(instance.getId());
+        if (recorded.stream().noneMatch(event -> event.getEventType() == HistoryEventType.WORKFLOW_TASK_SCHEDULED)) {
+            log.warn("recovery skipped workflowId={} type={} status={} version={} reason=no_workflow_task_history",
+                    instance.getId(), instance.getType(), instance.getStatus(), instance.getVersion());
             return false;
         }
-        boolean anyRunning = instance.getSteps().stream()
-                .anyMatch(step -> step.getStatus() == StepStatus.RUNNING);
-        if (!anyRunning) {
-            return instance.getSteps().stream().anyMatch(step -> step.getStatus() == StepStatus.PENDING);
+        Long outstanding = outstandingWorkflowTask(recorded);
+        if (!Objects.equals(outstanding, instance.getWorkflowTaskScheduledEventId())) {
+            log.error("recovery skipped workflowId={} type={} status={} version={} historyTask={} rowTask={} "
+                            + "reason=history_row_mismatch",
+                    instance.getId(), instance.getType(), instance.getStatus(), instance.getVersion(),
+                    outstanding, instance.getWorkflowTaskScheduledEventId());
+            return false;
         }
-        return instance.getSteps().stream()
-                .filter(step -> step.getStatus() == StepStatus.RUNNING)
-                .anyMatch(step -> isDue(step, now));
+        boolean workflowTaskDue = outstanding != null
+                && !executor.workflowTaskPublished(instance.getId(), outstanding)
+                && (instance.getWorkflowTaskDispatchAt() == null || !instance.getWorkflowTaskDispatchAt().isAfter(now));
+        boolean activityDue = instance.getSteps().stream()
+                .anyMatch(step -> WorkflowExecutor.activityRepublishDue(step, now));
+        return workflowTaskDue || activityDue;
     }
 
     /**
-     * Resume is due when the attempt has not timed out and backoff has elapsed.
+     * Newest {@code WORKFLOW_TASK_SCHEDULED} id that no workflow-task result or
+     * timeout references.
      *
-     * @param step a {@code RUNNING} step
-     * @param now engine clock instant for this pass
-     * @return false when {@code deadline_at} is due or {@code next_attempt_at} is still in the future
+     * @param recorded history, oldest first
+     * @return outstanding task id, or null when none is outstanding
      */
-    private static boolean isDue(WorkflowStepEntity step, Instant now) {
-        if (WorkflowExecutor.deadlineDue(step.getDeadlineAt(), now)) {
-            return false;
+    static Long outstandingWorkflowTask(List<WorkflowEventEntity> recorded) {
+        Set<Long> answered = new HashSet<>();
+        Long newest = null;
+        for (WorkflowEventEntity event : recorded) {
+            switch (event.getEventType()) {
+                case WORKFLOW_TASK_SCHEDULED -> newest = event.getEventId();
+                case WORKFLOW_TASK_COMPLETED, WORKFLOW_TASK_FAILED, WORKFLOW_TASK_TIMED_OUT ->
+                        answered.add(event.getScheduledEventId());
+                default -> {
+                }
+            }
         }
-        Instant next = step.getNextAttemptAt();
-        return next == null || !next.isAfter(now);
+        return newest == null || answered.contains(newest) ? null : newest;
     }
 }

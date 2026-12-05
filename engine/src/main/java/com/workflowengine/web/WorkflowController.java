@@ -33,8 +33,8 @@ import java.util.UUID;
  *
  * <p>POST returns the admit snapshot ({@code PENDING}, {@code version = 0}) with
  * {@code 201} and {@code Location}, or {@code 200} for an idempotent retry.
- * The request thread does not run the executor. GET is how clients wait for
- * {@code COMPLETED} or {@code FAILED}.
+ * The request thread does not publish tasks or wait for a worker. GET is how
+ * clients wait for {@code COMPLETED}, {@code FAILED}, or {@code COMPENSATED}.
  *
  * <p>Request-thread singleton. Validation failures become 400; missing ids
  * 404. Executor leftovers remain 200 on GET.
@@ -59,8 +59,9 @@ public class WorkflowController {
     @PostMapping
     @Operation(
             summary = "Admit an ORDER workflow",
-            description = "Commits instance PENDING plus five PENDING steps, then submits "
-                    + "the executor on another thread. The 201 body is that admit snapshot "
+            description = "Commits instance PENDING plus five PENDING steps and schedules the "
+                    + "first workflow task; a worker then decides each step by replaying history. "
+                    + "The 201 body is that admit snapshot "
                     + "(version 0), not a terminal status. Poll GET for COMPLETED or FAILED. "
                     + "The same idempotencyKey returns 200 and does not start a second run."
     )

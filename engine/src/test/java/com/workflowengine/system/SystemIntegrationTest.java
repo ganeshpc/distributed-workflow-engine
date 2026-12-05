@@ -1,7 +1,6 @@
 package com.workflowengine.system;
 
 import com.workflowengine.WorkflowEngineApplication;
-import com.workflowengine.definition.OrderWorkflowDefinition;
 import com.workflowengine.runtime.TimeoutPoller;
 import com.workflowengine.support.AdjustableClock;
 import com.workflowengine.support.KafkaWorkers;
@@ -9,6 +8,7 @@ import com.workflowengine.worker.activity.ActivityBlockHook;
 import com.workflowengine.worker.activity.CreateOrderActivity;
 import com.workflowengine.worker.activity.ReserveInventoryActivity;
 import com.workflowengine.worker.activity.StubInvocationCounters;
+import com.workflowengine.worker.workflow.OrderWorkflowDecider;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -37,7 +37,8 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * End-to-end checks for the behavior implemented through Phase 7.
+ * End-to-end checks for the behavior implemented through Phase 14: every
+ * ORDER decision is a workflow task the worker answers by replaying history.
  *
  * <p>The client is {@link HttpClient}. The engine is a real web process.
  * Postgres and Kafka are Testcontainers. The worker is the production
@@ -120,7 +121,7 @@ class SystemIntegrationTest {
 
         JsonNode done = poll(id);
         assertThat(done.path("status").asString()).isEqualTo("COMPLETED");
-        assertThat(done.path("version").asInt()).isEqualTo(10);
+        assertThat(done.path("version").asInt()).isEqualTo(11);
         assertThat(done.path("currentStep").asString()).isEqualTo("SEND_NOTIFICATION");
         assertThat(done.path("output").path("activity").asString()).isEqualTo("SEND_NOTIFICATION");
         assertThat(done.path("error").isNull()).isTrue();
@@ -154,7 +155,7 @@ class SystemIntegrationTest {
         ActivityBlockHook.release(CreateOrderActivity.NAME);
         JsonNode done = poll(id);
         assertThat(done.path("status").asString()).isEqualTo("COMPLETED");
-        assertThat(done.path("version").asInt()).isEqualTo(10);
+        assertThat(done.path("version").asInt()).isEqualTo(11);
         assertThat(CreateOrderActivity.invocationCount()).isEqualTo(1);
     }
 
@@ -173,7 +174,7 @@ class SystemIntegrationTest {
         JsonNode existing = JSON.readTree(again.body());
         assertThat(existing.path("id").asString()).isEqualTo(id.toString());
         assertThat(existing.path("status").asString()).isEqualTo("COMPLETED");
-        assertThat(existing.path("version").asInt()).isEqualTo(10);
+        assertThat(existing.path("version").asInt()).isEqualTo(11);
         assertThat(CreateOrderActivity.invocationCount()).isEqualTo(1);
     }
 
@@ -187,7 +188,7 @@ class SystemIntegrationTest {
         JsonNode done = poll(id);
         assertThat(done.path("status").asString()).isEqualTo("FAILED");
         assertThat(done.path("currentStep").asString()).isEqualTo("CREATE_ORDER");
-        assertThat(done.path("version").asInt()).isEqualTo(2);
+        assertThat(done.path("version").asInt()).isEqualTo(3);
         assertThat(done.path("error").asString()).isEqualTo("STUB_FORCED_FAILURE");
         assertThat(done.path("output").isNull()).isTrue();
         assertThat(done.path("steps").size()).isEqualTo(5);
@@ -207,7 +208,7 @@ class SystemIntegrationTest {
         JsonNode done = poll(id);
         assertThat(done.path("status").asString()).isEqualTo("COMPENSATED");
         assertThat(done.path("currentStep").asString()).isEqualTo("COMPENSATE_CREATE_ORDER");
-        assertThat(done.path("version").asInt()).isEqualTo(10);
+        assertThat(done.path("version").asInt()).isEqualTo(11);
         assertThat(done.path("error").asString()).isEqualTo("STUB_FORCED_FAILURE");
         assertThat(done.path("output").isNull()).isTrue();
         JsonNode steps = done.path("steps");
@@ -234,7 +235,7 @@ class SystemIntegrationTest {
         UUID id = UUID.fromString(JSON.readTree(created.body()).path("id").asString());
         assertThat(ActivityBlockHook.awaitBlocked(ReserveInventoryActivity.NAME, Duration.ofSeconds(5))).isTrue();
 
-        clock.advance(OrderWorkflowDefinition.STEP_TIMEOUT.plusMinutes(1));
+        clock.advance(OrderWorkflowDecider.ACTIVITY_TIMEOUT.plusMinutes(1));
         engine.getBean(TimeoutPoller.class).scan();
         ActivityBlockHook.release(ReserveInventoryActivity.NAME);
 
@@ -261,7 +262,7 @@ class SystemIntegrationTest {
         UUID id = UUID.fromString(JSON.readTree(created.body()).path("id").asString());
         JsonNode done = poll(id);
         assertThat(done.path("status").asString()).isEqualTo("COMPLETED");
-        assertThat(done.path("version").asInt()).isEqualTo(10);
+        assertThat(done.path("version").asInt()).isEqualTo(11);
     }
 
     @Test
@@ -303,7 +304,7 @@ class SystemIntegrationTest {
         ActivityBlockHook.release(CreateOrderActivity.NAME);
         JsonNode done = poll(id);
         assertThat(done.path("status").asString()).isEqualTo("COMPLETED");
-        assertThat(done.path("version").asInt()).isEqualTo(10);
+        assertThat(done.path("version").asInt()).isEqualTo(11);
         assertThat(done.path("steps").get(0).path("attempt").asInt()).isEqualTo(1);
         assertThat(CreateOrderActivity.invocationCount()).isEqualTo(invocations);
     }
@@ -318,10 +319,10 @@ class SystemIntegrationTest {
         assertThat(ActivityBlockHook.awaitBlocked(CreateOrderActivity.NAME, Duration.ofSeconds(5))).isTrue();
         assertThat(get(id).path("status").asString()).isEqualTo("RUNNING");
 
-        clock.advance(OrderWorkflowDefinition.STEP_TIMEOUT.plusMinutes(1));
+        clock.advance(OrderWorkflowDecider.ACTIVITY_TIMEOUT.plusMinutes(1));
         engine.getBean(TimeoutPoller.class).scan();
 
-        JsonNode failed = get(id);
+        JsonNode failed = poll(id);
         assertThat(failed.path("status").asString()).isEqualTo("FAILED");
         assertThat(failed.path("error").asString()).isEqualTo("TIMED_OUT");
         assertThat(failed.path("currentStep").asString()).isEqualTo("CREATE_ORDER");

@@ -1,0 +1,92 @@
+package com.workflowengine.api.workflow;
+
+/**
+ * Kind of one append-only history event for a workflow execution.
+ *
+ * <p>Since Phase 14 the history is the source of truth for every execution:
+ * the engine decides nothing from the projection rows, and a worker replays
+ * these events to decide. The name is stored on {@code workflow_event.event_type}
+ * and sent to workers inside {@link HistoryEvent}.
+ *
+ * <p>Three groups exist. Command events ({@link #ACTIVITY_SCHEDULED},
+ * {@link #WORKFLOW_COMPLETED}, {@link #WORKFLOW_FAILED}) are written only when
+ * the engine accepts a {@link WorkflowCommand}; non-determinism checks compare
+ * commands against exactly these. Workflow-task events record the decision
+ * loop itself. External events ({@link #ACTIVITY_COMPLETED},
+ * {@link #ACTIVITY_FAILED}, {@link #ACTIVITY_TIMED_OUT}) record something the
+ * workflow did not decide and therefore cause a new workflow task.
+ *
+ * <p>Immutable and safe to share across threads.
+ */
+public enum HistoryEventType {
+
+    /**
+     * The admit transaction created the execution. Always event 1. The payload
+     * is the workflow input JSON.
+     */
+    WORKFLOW_ADMITTED,
+
+    /**
+     * A workflow task was scheduled with the given attempt. The event id is the
+     * workflow task's identity until Phase 15 adds task tokens.
+     */
+    WORKFLOW_TASK_SCHEDULED,
+
+    /**
+     * The worker's commands for the referenced workflow task were accepted.
+     * Accepted new commands follow this event in the same transaction.
+     */
+    WORKFLOW_TASK_COMPLETED,
+
+    /**
+     * The referenced workflow task failed: a command disagreed with recorded
+     * history ({@code NON_DETERMINISTIC}), a new command was invalid
+     * ({@code BAD_COMMAND}), or the worker reported a failure
+     * ({@code WORKER_FAILURE}). None of its commands were appended.
+     */
+    WORKFLOW_TASK_FAILED,
+
+    /**
+     * The referenced workflow task did not complete before its deadline. A
+     * completion that arrives later for it is discarded.
+     */
+    WORKFLOW_TASK_TIMED_OUT,
+
+    /**
+     * Command event: an activity was scheduled. Carries the activity name and
+     * the per-attempt start-to-close timeout from the command.
+     */
+    ACTIVITY_SCHEDULED,
+
+    /**
+     * External event: the scheduled activity returned success. The payload is
+     * its output JSON.
+     */
+    ACTIVITY_COMPLETED,
+
+    /**
+     * External event: the scheduled activity returned a failure. The error is
+     * the worker's failure text.
+     */
+    ACTIVITY_FAILED,
+
+    /**
+     * External event: the scheduled activity's attempt passed its deadline.
+     * The error is {@code TIMED_OUT}. A late result is discarded.
+     */
+    ACTIVITY_TIMED_OUT,
+
+    /**
+     * Command event: the workflow completed. The payload is the result JSON.
+     * The execution is closed.
+     */
+    WORKFLOW_COMPLETED,
+
+    /**
+     * Command event: the workflow failed with the given error. The execution
+     * is closed. The projection shows {@code COMPENSATED} instead of
+     * {@code FAILED} when every compensation activity the execution scheduled
+     * completed.
+     */
+    WORKFLOW_FAILED
+}

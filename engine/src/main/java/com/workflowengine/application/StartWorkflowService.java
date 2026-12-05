@@ -4,7 +4,8 @@ import com.workflowengine.api.StartWorkflowCommand;
 import com.workflowengine.api.StepStatus;
 import com.workflowengine.api.WorkflowStatus;
 import com.workflowengine.domain.StepDefinition;
-import com.workflowengine.history.HistoryEventType;
+import com.workflowengine.history.NewHistoryEvent;
+import com.workflowengine.history.WorkflowEventEntity;
 import com.workflowengine.history.WorkflowHistory;
 import com.workflowengine.domain.WorkflowDefinition;
 import com.workflowengine.domain.WorkflowDefinitionRegistry;
@@ -22,17 +23,23 @@ import java.util.List;
 import java.util.UUID;
 
 /**
- * Persists a new ORDER instance and submits in-process execution after commit.
+ * Admits a new execution and, after commit, hands its first workflow task to
+ * the dispatcher.
  *
- * <p>This is the Phase 1 admission service: it is the only writer that creates
- * rows. It submits via {@link WorkflowDispatcher} only for the INSERT winner. HTTP
- * adapters in {@code com.workflowengine.web} call this type; they do not talk
- * to the executor or repositories directly.
+ * <p>This is the admission service: it is the only writer that creates
+ * executions. It submits via {@link WorkflowDispatcher} only for the INSERT
+ * winner. HTTP adapters in {@code com.workflowengine.web} call this type; they
+ * do not talk to the executor or repositories directly.
  *
  * <p><strong>Admit-then-run</strong> and <strong>idempotent admission</strong>:
  * the admit transaction inserts the instance as {@code PENDING}, {@code version = 0},
- * {@code current_step} null, and every step {@code PENDING}. The returned
- * snapshot is that admit aggregate. Callers must not reload it after submit.
+ * {@code current_step} null, and one {@code PENDING} step per forward activity of
+ * the definition, and appends the first two history events:
+ * {@code WORKFLOW_ADMITTED} (with the input) and {@code WORKFLOW_TASK_SCHEDULED}
+ * (attempt 1). The instance row is inserted once, already carrying that
+ * outstanding workflow task, so {@code version} stays 0. The returned snapshot is
+ * that admit aggregate. Callers must not reload it after submit. The worker's
+ * decision code, not this class, decides what runs first.
  * Concurrent posts with the same key serialize on
  * {@code uq_workflow_instance_idempotency_key}. Only the INSERT winner
  * submits the executor. The unique-violation path returns the existing
@@ -63,7 +70,7 @@ public class StartWorkflowService {
      * @param instances instance repository
      * @param definitions type registry
      * @param dispatcher submit-once runner after the admit transaction
-     * @param history appends {@code WORKFLOW_ADMITTED} in the admit transaction
+     * @param history prepares {@code WORKFLOW_ADMITTED} and the first {@code WORKFLOW_TASK_SCHEDULED}
      * @param transactionManager used only for admit insert
      */
     public StartWorkflowService(
@@ -141,10 +148,13 @@ public class StartWorkflowService {
 
     /**
      * Admit transaction: insert instance {@code PENDING} plus one {@code PENDING} step per
-     * definition position. Flushes so unique-key races surface here.
+     * forward activity, then the {@code WORKFLOW_ADMITTED} and first
+     * {@code WORKFLOW_TASK_SCHEDULED} events. The events are applied to the new
+     * row before it is inserted, so the row is written once at version 0. Flushes
+     * so unique-key races surface here.
      *
      * @param command admit command
-     * @param definition graph whose version and steps are copied
+     * @param definition registration whose version and forward activities are copied
      * @return persisted aggregate still at version 0
      */
     private WorkflowInstanceEntity insert(StartWorkflowCommand command, WorkflowDefinition definition) {
@@ -166,8 +176,11 @@ public class StartWorkflowService {
             step.setAttempt(0);
             instance.addStep(step);
         }
+        List<WorkflowEventEntity> events = List.of(
+                history.prepare(instance, NewHistoryEvent.admitted(command.inputJson()), null),
+                history.prepare(instance, NewHistoryEvent.workflowTaskScheduled(1), null));
         WorkflowInstanceEntity saved = instances.saveAndFlush(instance);
-        history.append(saved, HistoryEventType.WORKFLOW_ADMITTED, null);
+        history.persist(events);
         return saved;
     }
 

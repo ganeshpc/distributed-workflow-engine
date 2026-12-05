@@ -10,13 +10,15 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Single place that may submit {@link WorkflowExecutor}. Admission and the
- * Phase 2 scanner both call {@link #submit(UUID)}.
+ * Single place that submits {@link WorkflowExecutor#run} to the
+ * {@code workflow-*} pool. Admission calls {@link #submit(UUID)} so the first
+ * workflow task is published off the request thread; the recovery scanner
+ * calls it to republish outstanding tasks.
  *
  * <p>An in-memory inflight set prevents the periodic scanner from starting a
- * second run for a workflow this process is already executing. After a crash
- * the set is empty, so leftovers are submitted again. Idempotent POST must
- * not call this method.
+ * second run for an execution this process is already dispatching. After a
+ * crash the set is empty, so leftovers are submitted again. Idempotent POST
+ * must not call this method.
  *
  * <p>Process-wide singleton. {@code submit} is safe from request and scheduler
  * threads. The executor still runs on {@code workflow-*} threads.
@@ -30,7 +32,7 @@ public class WorkflowDispatcher {
     private final Set<UUID> inflight = ConcurrentHashMap.newKeySet();
 
     /**
-     * @param workflowExecutor saga runner
+     * @param workflowExecutor publishes the outstanding tasks of one execution
      * @param workflowTaskExecutor pool that must not be the request thread
      */
     public WorkflowDispatcher(
@@ -44,7 +46,7 @@ public class WorkflowDispatcher {
     /**
      * Submits {@code workflowId} unless this process already has a run in flight.
      *
-     * @param workflowId instance to run or resume
+     * @param workflowId execution whose outstanding tasks should be published
      */
     public void submit(UUID workflowId) {
         if (!inflight.add(workflowId)) {

@@ -1,8 +1,10 @@
 /**
- * Concrete workflow graphs registered with the engine.
+ * Workflow types registered with the engine.
  *
- * <p>Phase 1 ships a linear {@code ORDER} saga. New types belong here as
- * Spring components implementing
- * {@link com.workflowengine.domain.WorkflowDefinition}.
+ * <p>{@code ORDER} is the only type. Since Phase 14 a registration names the
+ * type, its version, and the projection layout; the decisions live in the
+ * worker's decider for that type. New types belong here as Spring components
+ * implementing {@link com.workflowengine.domain.WorkflowDefinition}, paired with
+ * a decider in the worker.
  */
 package com.workflowengine.definition;

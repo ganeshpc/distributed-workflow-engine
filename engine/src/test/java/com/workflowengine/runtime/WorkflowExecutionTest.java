@@ -12,9 +12,13 @@ import com.workflowengine.api.WorkflowStatus;
 import com.workflowengine.application.AdmissionResult;
 import com.workflowengine.application.InvalidStartWorkflowException;
 import com.workflowengine.application.StartWorkflowService;
-import com.workflowengine.history.HistoryEventType;
+import com.workflowengine.api.workflow.HistoryEvent;
+import com.workflowengine.api.workflow.HistoryEventType;
+import com.workflowengine.api.workflow.WorkflowCommand;
+import com.workflowengine.api.workflow.WorkflowTask;
 import com.workflowengine.history.WorkflowEventEntity;
 import com.workflowengine.history.WorkflowHistory;
+import com.workflowengine.worker.workflow.OrderWorkflowDecider;
 import com.workflowengine.persistence.WorkflowInstanceEntity;
 import com.workflowengine.persistence.WorkflowInstanceRepository;
 import com.workflowengine.persistence.WorkflowStepEntity;
@@ -38,6 +42,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.kafka.KafkaContainer;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -50,10 +55,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * State-machine tests without HTTP: happy path {@code version == 10},
- * {@code failAt}, concurrent admit, unknown type, and blocked-stub admit snapshot.
+ * Workflow-task tests without HTTP: the ORDER saga runs through workflow tasks
+ * decided by the real worker. Happy path ends at {@code version == 11},
+ * {@code failAt} drives failure and compensation, concurrent admit submits once,
+ * and the recorded history replays deterministically through the decider.
  *
- * <p>Uses Testcontainers Postgres. Does not mock the database.
+ * <p>Uses Testcontainers Postgres and Kafka. Does not mock the database.
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE)
 @Testcontainers
@@ -120,7 +127,7 @@ class WorkflowExecutionTest {
     }
 
     @Test
-    void happyPathCompletesAllStepsAtVersion10() {
+    void happyPathCompletesAllStepsAtVersion11() {
         AdmissionResult admission = startWorkflowService.start(command(
                 "happy-" + UUID.randomUUID(),
                 "{\"customerId\":\"cust-9\",\"amountCents\":4999}"
@@ -132,7 +139,7 @@ class WorkflowExecutionTest {
                 instances, admission.snapshot().id(), TERMINAL_TIMEOUT);
 
         assertThat(done.getStatus()).isEqualTo(WorkflowStatus.COMPLETED);
-        assertThat(done.getVersion()).isEqualTo(10);
+        assertThat(done.getVersion()).isEqualTo(11);
         assertThat(done.getDefinitionVersion()).isEqualTo(1);
         assertThat(done.getCurrentStep()).isEqualTo("SEND_NOTIFICATION");
         assertThat(done.getError()).isNull();
@@ -161,16 +168,24 @@ class WorkflowExecutionTest {
         WorkflowStepEntity last = done.getSteps().get(4);
         assertThat(done.getOutputJson()).isEqualTo(last.getOutputJson());
         assertThat(done.getOutputJson()).contains("SEND_NOTIFICATION");
+        List<HistoryEventType> expected = new ArrayList<>(List.of(
+                HistoryEventType.WORKFLOW_ADMITTED, HistoryEventType.WORKFLOW_TASK_SCHEDULED));
+        for (int i = 0; i < ORDER_STEPS.size(); i++) {
+            expected.addAll(activityRound(HistoryEventType.ACTIVITY_COMPLETED));
+        }
+        expected.add(HistoryEventType.WORKFLOW_TASK_COMPLETED);
+        expected.add(HistoryEventType.WORKFLOW_COMPLETED);
         assertThat(history.read(done.getId()))
                 .extracting(WorkflowEventEntity::getEventType)
-                .containsExactly(
-                        HistoryEventType.WORKFLOW_ADMITTED,
-                        HistoryEventType.STEP_STARTED, HistoryEventType.STEP_COMPLETED,
-                        HistoryEventType.STEP_STARTED, HistoryEventType.STEP_COMPLETED,
-                        HistoryEventType.STEP_STARTED, HistoryEventType.STEP_COMPLETED,
-                        HistoryEventType.STEP_STARTED, HistoryEventType.STEP_COMPLETED,
-                        HistoryEventType.STEP_STARTED, HistoryEventType.STEP_COMPLETED,
-                        HistoryEventType.WORKFLOW_COMPLETED);
+                .containsExactlyElementsOf(expected);
+        assertThat(history.read(done.getId()))
+                .filteredOn(event -> event.getEventType() == HistoryEventType.ACTIVITY_SCHEDULED)
+                .extracting(WorkflowEventEntity::getStepName)
+                .containsExactlyElementsOf(ORDER_STEPS);
+        assertThat(history.read(done.getId()).getFirst().getPayloadJson()).contains("cust-9");
+        assertThat(history.read(done.getId()).getLast().getPayloadJson()).isEqualTo(done.getOutputJson());
+        assertThat(done.getWorkflowTaskScheduledEventId()).isNull();
+        assertThat(done.getLastEventId()).isEqualTo(expected.size());
         assertMonotonicHistory(done.getId(), WorkflowStatus.COMPLETED);
     }
 
@@ -187,7 +202,7 @@ class WorkflowExecutionTest {
 
         assertThat(done.getStatus()).isEqualTo(WorkflowStatus.COMPENSATED);
         assertThat(done.getCurrentStep()).isEqualTo("COMPENSATE_CREATE_ORDER");
-        assertThat(done.getVersion()).isEqualTo(10);
+        assertThat(done.getVersion()).isEqualTo(11);
         assertThat(done.getOutputJson()).isNull();
         assertThat(done.getError()).isEqualTo("STUB_FORCED_FAILURE");
 
@@ -207,19 +222,26 @@ class WorkflowExecutionTest {
         assertThat(steps.get(6).getName()).isEqualTo("COMPENSATE_CREATE_ORDER");
         assertThat(steps.get(6).getStatus()).isEqualTo(StepStatus.COMPLETED);
         assertThat(steps.get(6).getAttempt()).isEqualTo(1);
+        List<HistoryEventType> expected = new ArrayList<>(List.of(
+                HistoryEventType.WORKFLOW_ADMITTED, HistoryEventType.WORKFLOW_TASK_SCHEDULED));
+        expected.addAll(activityRound(HistoryEventType.ACTIVITY_COMPLETED));
+        expected.addAll(activityRound(HistoryEventType.ACTIVITY_COMPLETED));
+        expected.addAll(activityRound(HistoryEventType.ACTIVITY_FAILED));
+        expected.addAll(activityRound(HistoryEventType.ACTIVITY_COMPLETED));
+        expected.addAll(activityRound(HistoryEventType.ACTIVITY_COMPLETED));
+        expected.add(HistoryEventType.WORKFLOW_TASK_COMPLETED);
+        expected.add(HistoryEventType.WORKFLOW_FAILED);
         assertThat(history.read(done.getId()))
                 .extracting(WorkflowEventEntity::getEventType)
-                .containsExactly(
-                        HistoryEventType.WORKFLOW_ADMITTED,
-                        HistoryEventType.STEP_STARTED, HistoryEventType.STEP_COMPLETED,
-                        HistoryEventType.STEP_STARTED, HistoryEventType.STEP_COMPLETED,
-                        HistoryEventType.STEP_STARTED, HistoryEventType.STEP_FAILED,
-                        HistoryEventType.COMPENSATION_PLANNED, HistoryEventType.COMPENSATION_PLANNED,
-                        HistoryEventType.WORKFLOW_COMPENSATING,
-                        HistoryEventType.STEP_STARTED, HistoryEventType.STEP_COMPLETED,
-                        HistoryEventType.FORWARD_COMPENSATED,
-                        HistoryEventType.STEP_STARTED, HistoryEventType.STEP_COMPLETED,
-                        HistoryEventType.FORWARD_COMPENSATED, HistoryEventType.WORKFLOW_COMPENSATED);
+                .containsExactlyElementsOf(expected);
+        assertThat(history.read(done.getId()))
+                .filteredOn(event -> event.getEventType() == HistoryEventType.ACTIVITY_SCHEDULED)
+                .extracting(WorkflowEventEntity::getStepName)
+                .containsExactly("CREATE_ORDER", "RESERVE_INVENTORY", "PROCESS_PAYMENT",
+                        "COMPENSATE_RESERVE_INVENTORY", "COMPENSATE_CREATE_ORDER");
+        assertThat(history.read(done.getId()).getLast().getInstanceStatus())
+                .isEqualTo(WorkflowStatus.COMPENSATED);
+        assertReplaysDeterministically(done.getId());
     }
 
     @Test
@@ -234,7 +256,7 @@ class WorkflowExecutionTest {
 
         assertThat(done.getStatus()).isEqualTo(WorkflowStatus.FAILED);
         assertThat(done.getCurrentStep()).isEqualTo("CREATE_ORDER");
-        assertThat(done.getVersion()).isEqualTo(2);
+        assertThat(done.getVersion()).isEqualTo(3);
         assertThat(done.getError()).isEqualTo("STUB_FORCED_FAILURE");
 
         List<WorkflowStepEntity> steps = done.getSteps();
@@ -250,8 +272,12 @@ class WorkflowExecutionTest {
                 .extracting(WorkflowEventEntity::getEventType)
                 .containsExactly(
                         HistoryEventType.WORKFLOW_ADMITTED,
-                        HistoryEventType.STEP_STARTED,
-                        HistoryEventType.STEP_FAILED,
+                        HistoryEventType.WORKFLOW_TASK_SCHEDULED,
+                        HistoryEventType.WORKFLOW_TASK_COMPLETED,
+                        HistoryEventType.ACTIVITY_SCHEDULED,
+                        HistoryEventType.ACTIVITY_FAILED,
+                        HistoryEventType.WORKFLOW_TASK_SCHEDULED,
+                        HistoryEventType.WORKFLOW_TASK_COMPLETED,
                         HistoryEventType.WORKFLOW_FAILED);
     }
 
@@ -266,10 +292,28 @@ class WorkflowExecutionTest {
                 instances, admission.snapshot().id(), TERMINAL_TIMEOUT);
 
         assertThat(done.getStatus()).isEqualTo(WorkflowStatus.COMPLETED);
-        assertThat(done.getVersion()).isEqualTo(10);
+        assertThat(done.getVersion()).isEqualTo(11);
         assertThat(done.getSteps())
                 .extracting(WorkflowStepEntity::getStatus)
                 .containsOnly(StepStatus.COMPLETED);
+    }
+
+    /**
+     * Replay determinism: every workflow task that was accepted is decided again
+     * from the recorded history prefix it carried. The decider reproduces the
+     * recorded commands and returns exactly the commands the engine appended
+     * after that task's completion.
+     */
+    @Test
+    void recordedHistoryReplaysToTheSameCommands() {
+        AdmissionResult admission = startWorkflowService.start(command(
+                "replay-" + UUID.randomUUID(), "{\"customerId\":\"cust-9\"}"));
+        WorkflowInstanceEntity done = WorkflowAwait.awaitTerminal(
+                instances, admission.snapshot().id(), TERMINAL_TIMEOUT);
+        assertThat(done.getStatus()).isEqualTo(WorkflowStatus.COMPLETED);
+
+        int accepted = assertReplaysDeterministically(done.getId());
+        assertThat(accepted).isEqualTo(6);
     }
 
     @Test
@@ -342,6 +386,57 @@ class WorkflowExecutionTest {
         assertThat(snapshot.steps())
                 .extracting(StepSnapshot::attempt)
                 .containsOnly(0);
+    }
+
+    /**
+     * Decides every accepted workflow task again from its recorded prefix.
+     *
+     * @param workflowId closed execution
+     * @return number of accepted workflow tasks checked
+     */
+    private int assertReplaysDeterministically(UUID workflowId) {
+        List<HistoryEvent> events = history.readApi(workflowId);
+        WorkflowInstanceEntity instance = instances.findById(workflowId).orElseThrow();
+        OrderWorkflowDecider decider = new OrderWorkflowDecider();
+        int accepted = 0;
+        for (int i = 0; i < events.size(); i++) {
+            HistoryEvent completed = events.get(i);
+            if (completed.eventType() != HistoryEventType.WORKFLOW_TASK_COMPLETED) {
+                continue;
+            }
+            long scheduled = completed.scheduledEventId();
+            List<HistoryEvent> prefix = events.stream().filter(event -> event.eventId() <= scheduled).toList();
+            List<WorkflowCommand> commands = decider.decide(new WorkflowTask(workflowId, "ORDER", 1, scheduled,
+                    completed.attempt(), instance.getInputJson(), prefix));
+
+            List<WorkflowCommand> appended = new ArrayList<>();
+            for (int j = i + 1; j < events.size() && CommandMatcher.commandTypeOf(events.get(j).eventType()) != null;
+                    j++) {
+                appended.add(asCommand(events.get(j)));
+            }
+            assertThat(CommandMatcher.match(prefix, commands))
+                    .as("workflow task %d", scheduled)
+                    .isEqualTo(new CommandMatcher.Accepted(appended));
+            accepted++;
+        }
+        List<WorkflowCommand> full = decider.decide(new WorkflowTask(workflowId, "ORDER", 1, events.size(), 1,
+                instance.getInputJson(), events));
+        assertThat(CommandMatcher.match(events, full)).isEqualTo(new CommandMatcher.Accepted(List.of()));
+        return accepted;
+    }
+
+    private static WorkflowCommand asCommand(HistoryEvent event) {
+        return switch (event.eventType()) {
+            case ACTIVITY_SCHEDULED -> WorkflowCommand.scheduleActivity(event.activityName(), event.timeoutMillis());
+            case WORKFLOW_COMPLETED -> WorkflowCommand.completeWorkflow(event.payloadJson());
+            case WORKFLOW_FAILED -> WorkflowCommand.failWorkflow(event.error());
+            default -> throw new IllegalArgumentException("not a command event: " + event.eventType());
+        };
+    }
+
+    private static List<HistoryEventType> activityRound(HistoryEventType result) {
+        return List.of(HistoryEventType.WORKFLOW_TASK_COMPLETED, HistoryEventType.ACTIVITY_SCHEDULED,
+                result, HistoryEventType.WORKFLOW_TASK_SCHEDULED);
     }
 
     private void assertMonotonicHistory(UUID workflowId, WorkflowStatus terminal) {

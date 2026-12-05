@@ -1,9 +1,12 @@
 /**
- * Out-of-process activity worker. One JVM runs all five ORDER stubs.
+ * Out-of-process worker. One JVM decides ORDER workflow tasks and runs all ORDER
+ * activity stubs.
  *
- * <p>Kafka is transport. This process does not own workflow rows. Phase 6
- * stores a finished attempt in this process's own database, keyed by
- * {@code (workflowId, stepName, attempt)}. A redelivery publishes that result
- * and does not execute again. The stubs still return canned JSON.
+ * <p>Kafka is transport. This process does not own workflow history or rows.
+ * Workflow decisions live in {@code com.workflowengine.worker.workflow} and are
+ * pure replays of history. Phase 6 stores a finished activity attempt in this
+ * process's own database, keyed by {@code (workflowId, stepName, attempt)}. A
+ * redelivery publishes that result and does not execute again. The stubs still
+ * return canned JSON.
  */
 package com.workflowengine.worker;

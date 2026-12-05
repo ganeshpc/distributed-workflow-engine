@@ -120,7 +120,7 @@ class WorkflowDurabilityTest {
             WorkflowInstanceEntity done = WorkflowAwait.awaitTerminal(
                     instances, workflowId, Duration.ofSeconds(10));
             assertThat(done.getStatus()).isEqualTo(WorkflowStatus.COMPLETED);
-            assertThat(done.getVersion()).isEqualTo(10);
+            assertThat(done.getVersion()).isEqualTo(11);
             assertThat(done.getSteps().getFirst().getAttempt()).isEqualTo(1);
             assertThat(CreateOrderActivity.invocationCount()).isEqualTo(invocationsAfterBlock);
         } finally {

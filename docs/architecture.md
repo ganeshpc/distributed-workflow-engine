@@ -4,7 +4,7 @@
 |---|---|
 | **Author** | Engineering |
 | **Date** | 2026-09-13 |
-| **Status** | Draft. Phases 1–3, 5–7, and 13 are implemented. Phase 4 was skipped. The product aim is a production-ready Temporal clone. Phase 13 is the history log. The next clone phase is Phase 14. Phases 8 and 9 are optional current-state work and are not that path. Phases 10 and 12 are withdrawn. Where an early section still says Phase 1 is the next slice, [Incremental Roadmap](#incremental-roadmap) is the status to follow. |
+| **Status** | Draft. Phases 1–3, 5–7, and 13 are implemented. Phase 4 was skipped. Phases 8 and 9 are not planned. Phase 23 (cancellation, termination, heartbeats, and activity retry policy) was added after the original roadmap. The product aim is a production-ready Temporal clone. Phase 13 is the history log. The next clone phase is Phase 14. Phases 10 and 12 are withdrawn. Where an early section still says Phase 1 is the next slice, [Incremental Roadmap](#incremental-roadmap) is the status to follow. |
 | **Type** | Architecture + incremental implementation plan |
 | **Code in this revision** | Phases 1–3, 5–7, and 13. The history log is written. Deterministic replay, task-queue matching, and worker SDKs are not in this revision. |
 
@@ -1095,7 +1095,9 @@ Concepts: durable time as rows plus a clock.
 
 Phase 5 result application keeps the discard rule: a late result for a step that is no longer `RUNNING` does not overwrite `FAILED`.
 
-### Phase 4 — Harden the worker port (**Planned**)
+### Phase 4 — Harden the worker port (**Skipped**)
+
+Skipped. Review of Phase 1 found the seam already clean: `Activity` lives in `engine-api`, and `WorkflowExecutorPackageTest` keeps stub imports out of the executor. Phase 5 then replaced the in-process invoker with Kafka dispatch. The original scope is kept below for the record.
 
 Phase 1 already has `Activity` in `engine-api` and a sync `ActivityInvoker` in `engine`. Phase 4 exists only if that seam is sloppy:
 
@@ -1166,11 +1168,15 @@ The source of truth for the clone is an ordered history of events for each workf
 
 Kafka may keep carrying tasks until Phase 15 replaces that transport. A lost task is recovered by reading history, which is the role the recovery scanner has for the current rows.
 
-### Phase 8 — Split workers (**Planned**, optional, not on the clone path)
+### Phase 8 — Split workers (**Not planned**, optional, not on the clone path)
+
+Not scheduled. Phase 15 task queues let any number of worker processes poll their own queues, which is the clone's way to split workers. Build this only if a worker must own its own service data before then.
 
 Only when a worker must own its own service data. Same Kafka protocol. Engine unchanged. Skip a split that adds processes without an ownership boundary.
 
-### Phase 9 — Current-state multi-instance (**Planned**, optional, not the clone's scale story)
+### Phase 9 — Current-state multi-instance (**Not planned**, superseded by Phase 21)
+
+Not scheduled. Phase 21 shard ownership is the clone's multi-instance design and replaces this phase.
 
 Prerequisites: Phase 5 (no in-process activities on the engine) and Phase 6 (idempotent activities) if anything with side effects can run.
 
@@ -1272,6 +1278,16 @@ Depends on Phase 15 and Phase 21.
 - History retention and archival.
 - More than one replica of a shard owner, with the ownership rule from Phase 21.
 - CI. Real side effects go through the Phase 6 activity completion row.
+
+### Phase 23 — Cancellation, termination, heartbeats, and activity retry policy (**Planned**)
+
+Depends on Phase 14, Phase 16, and Phase 17. This phase was added after the original roadmap. Without it the clone cannot stop a running execution or notice a hung long-running activity before its whole deadline passes.
+
+- `POST /api/v1/workflows/{id}/cancel` appends `WORKFLOW_CANCEL_REQUESTED` and schedules a workflow task. Workflow code sees the request, can run cleanup such as compensation, and then completes as canceled. The instance status is `CANCELED` (one L).
+- `POST /api/v1/workflows/{id}/terminate` appends `WORKFLOW_TERMINATED` and closes the execution at once. Workflow code does not run. The instance status is `TERMINATED`. Activity results that arrive after that are discarded.
+- An activity can heartbeat with progress details. A schedule-activity command can set a heartbeat timeout. A missed heartbeat fails that attempt with `HEARTBEAT_TIMEOUT`. The heartbeat response tells the activity that cancellation was requested.
+- A schedule-activity command carries its own retry policy: initial interval, backoff coefficient, maximum interval, maximum attempts, and non-retryable error types. The server schedules retries from that policy and records only the final outcome in history.
+- Canceling or terminating a closed execution returns `409`.
 
 ### Still not the clone
 
@@ -1689,6 +1705,13 @@ gRPC-if-Kafka-is-slow is not this PR. Task queues and task tokens are PR-18.
 - **Files/components:** edge auth and TLS; namespace; history retention; CI
 - **Depends on:** PR-18 and PR-24
 - **Description:** Real side effects still go through the Phase 6 activity completion row.
+
+### PR-26 — Cancellation, termination, and heartbeats (**Phase 23**)
+
+- **Title:** Cancel, terminate, heartbeat, and per-activity retry
+- **Files/components:** cancel and terminate endpoints; `CANCELED` and `TERMINATED` statuses; heartbeat API in the SDK and worker; retry policy on the schedule-activity command
+- **Depends on:** PR-19 and PR-20
+- **Description:** Closes the gap between the original roadmap and Temporal's lifecycle controls.
 
 ---
 

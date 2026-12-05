@@ -623,6 +623,20 @@ Manual leftover checks (SQL plant + restart) are described in the Phase 2 PR dis
 | 5 | Done | Kafka plus one worker. Republish keeps the same attempt. |
 | 6 | Done | Worker stores a finished attempt and skips a second execute. |
 | 7 | Done | Linear compensation after a forward failure. |
-| 8+ | Planned | Optional worker split, multi-instance engine, signals, observability |
+| 8 | Not planned | Optional worker split. Phase 15 task queues are the clone's way to split workers. |
+| 9 | Not planned | Superseded by Phase 21 shard ownership. |
+| 10, 12 | Withdrawn | See `docs/architecture.md`. |
+| 11 | Planned | Observability on the history service. |
+| 13 | Done | Append-only history log in `workflow_event`. |
+| 14 | Planned | Workflow tasks: a worker replays history and returns commands. |
+| 15 | Planned | Matching: task queues, task tokens, sticky workers. |
+| 16 | Planned | Java workflow SDK. ORDER becomes a workflow function. |
+| 17 | Planned | Durable timers, signals, and query handlers. |
+| 18 | Planned | Versioning with patch markers. |
+| 19 | Planned | Child workflows and continue-as-new. |
+| 20 | Planned | Visibility: list and search fed from history. |
+| 21 | Planned | Shard ownership: one history owner per execution. |
+| 22 | Planned | Production platform: auth, TLS, namespaces, retention, CI. |
+| 23 | Planned | Cancellation, termination, activity heartbeats, per-activity retry policy. |
 
 Do not run `replicas > 1` until out-of-process activities (5), idempotent activities (6), and claim/lock (9) exist.

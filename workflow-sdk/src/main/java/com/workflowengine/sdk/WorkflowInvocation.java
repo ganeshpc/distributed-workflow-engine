@@ -15,10 +15,11 @@ import java.lang.reflect.Method;
  * workflow implementation, invokes its {@link WorkflowMethod}, and maps the
  * result: a normal return appends {@code COMPLETE_WORKFLOW}, a
  * {@link WorkflowFailure} or an uncaught {@link ActivityFailure} appends
- * {@code FAIL_WORKFLOW}, and any other exception becomes a workflow-task
- * failure with no commands. {@link DestroyWorkflowThreadError} means replay
- * stopped at an unresolved or mismatched command; the commands already
- * recorded stay, and nothing is closed.
+ * {@code FAIL_WORKFLOW}, {@link UnsupportedWorkflowVersion} fails the workflow
+ * task with its message and no commands, and any other exception becomes a
+ * workflow-task failure with no commands. {@link DestroyWorkflowThreadError}
+ * means replay stopped at an unresolved or mismatched command; the commands
+ * already recorded stay, and nothing is closed.
  *
  * <p>Not thread-safe. One instance runs on one workflow thread and then is
  * discarded. The thread-local session is removed before the thread returns
@@ -81,6 +82,10 @@ final class WorkflowInvocation {
      */
     private void handle(Throwable cause) {
         if (cause instanceof DestroyWorkflowThreadError) {
+            return;
+        }
+        if (cause instanceof UnsupportedWorkflowVersion unsupported) {
+            session.finishFailure(unsupported.getMessage(), unsupported);
             return;
         }
         if (cause instanceof WorkflowFailure failure) {

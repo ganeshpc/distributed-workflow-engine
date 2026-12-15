@@ -14,12 +14,14 @@ package com.workflowengine.api.workflow;
  * @param scheduleActivity attributes when {@code type} is {@code SCHEDULE_ACTIVITY}; otherwise null
  * @param completeWorkflow attributes when {@code type} is {@code COMPLETE_WORKFLOW}; otherwise null
  * @param failWorkflow attributes when {@code type} is {@code FAIL_WORKFLOW}; otherwise null
+ * @param recordMarker attributes when {@code type} is {@code RECORD_MARKER}; otherwise null
  */
 public record WorkflowCommand(
         WorkflowCommandType type,
         ScheduleActivityAttributes scheduleActivity,
         CompleteWorkflowAttributes completeWorkflow,
-        FailWorkflowAttributes failWorkflow
+        FailWorkflowAttributes failWorkflow,
+        MarkerAttributes recordMarker
 ) {
 
     /**
@@ -32,9 +34,14 @@ public record WorkflowCommand(
             throw new IllegalArgumentException("type is required");
         }
         boolean matches = switch (type) {
-            case SCHEDULE_ACTIVITY -> scheduleActivity != null && completeWorkflow == null && failWorkflow == null;
-            case COMPLETE_WORKFLOW -> completeWorkflow != null && scheduleActivity == null && failWorkflow == null;
-            case FAIL_WORKFLOW -> failWorkflow != null && scheduleActivity == null && completeWorkflow == null;
+            case SCHEDULE_ACTIVITY -> scheduleActivity != null && completeWorkflow == null
+                    && failWorkflow == null && recordMarker == null;
+            case COMPLETE_WORKFLOW -> completeWorkflow != null && scheduleActivity == null
+                    && failWorkflow == null && recordMarker == null;
+            case FAIL_WORKFLOW -> failWorkflow != null && scheduleActivity == null
+                    && completeWorkflow == null && recordMarker == null;
+            case RECORD_MARKER -> recordMarker != null && scheduleActivity == null
+                    && completeWorkflow == null && failWorkflow == null;
         };
         if (!matches) {
             throw new IllegalArgumentException("attributes do not match command type " + type);
@@ -50,7 +57,7 @@ public record WorkflowCommand(
      */
     public static WorkflowCommand scheduleActivity(String activityName, Long startToCloseTimeoutMillis) {
         return new WorkflowCommand(WorkflowCommandType.SCHEDULE_ACTIVITY,
-                new ScheduleActivityAttributes(activityName, startToCloseTimeoutMillis), null, null);
+                new ScheduleActivityAttributes(activityName, startToCloseTimeoutMillis), null, null, null);
     }
 
     /**
@@ -61,7 +68,7 @@ public record WorkflowCommand(
      */
     public static WorkflowCommand completeWorkflow(String resultJson) {
         return new WorkflowCommand(WorkflowCommandType.COMPLETE_WORKFLOW,
-                null, new CompleteWorkflowAttributes(resultJson), null);
+                null, new CompleteWorkflowAttributes(resultJson), null, null);
     }
 
     /**
@@ -72,7 +79,22 @@ public record WorkflowCommand(
      */
     public static WorkflowCommand failWorkflow(String error) {
         return new WorkflowCommand(WorkflowCommandType.FAIL_WORKFLOW,
-                null, null, new FailWorkflowAttributes(error));
+                null, null, new FailWorkflowAttributes(error), null);
+    }
+
+    /**
+     * Builds a {@code RECORD_MARKER} command.
+     *
+     * <p>The engine appends this in the same transaction as the rest of the
+     * workflow-task completion. It does not close the execution.
+     *
+     * @param changeId stable name of the code change; 1..64 characters
+     * @param version version the code chose
+     * @return the command
+     */
+    public static WorkflowCommand recordMarker(String changeId, int version) {
+        return new WorkflowCommand(WorkflowCommandType.RECORD_MARKER,
+                null, null, null, new MarkerAttributes(changeId, version));
     }
 
     /**

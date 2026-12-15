@@ -6,9 +6,10 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
 /**
  * One worker process for ORDER decisions and every ORDER activity.
  *
- * <p>Depends on {@code engine-api} only. Since Phase 14 it has two jobs on two
- * listeners. It consumes {@code workflow.tasks}, replays each task's history
- * through the ORDER decider, and publishes the commands on
+ * <p>Depends on {@code engine-api} and {@code workflow-sdk}, never on
+ * {@code engine}. Since Phase 14 it has two jobs on two listeners. It consumes
+ * {@code workflow.tasks}, replays each task's history through the ORDER
+ * workflow function on a workflow-sdk thread, and publishes the commands on
  * {@code workflow.task.results}; that is where the next step is decided. It
  * consumes {@code activity.tasks}, runs the stub, and publishes
  * {@code activity.results}; its own database stores finished attempts so a

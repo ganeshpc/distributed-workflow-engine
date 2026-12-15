@@ -2,40 +2,25 @@ package com.workflowengine.worker.workflow;
 
 import com.workflowengine.api.workflow.WorkflowCommand;
 import com.workflowengine.api.workflow.WorkflowTask;
+import com.workflowengine.sdk.WorkflowRuntime;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.List;
-import java.util.Optional;
 
 /**
- * Decision code for the {@code ORDER} saga, written as a deterministic replay
- * over history.
+ * Adapter from a workflow task to the ORDER workflow function.
  *
- * <p>The workflow, read top to bottom:
- * <ol>
- *   <li>Run {@code CREATE_ORDER}, {@code RESERVE_INVENTORY},
- *   {@code PROCESS_PAYMENT}, {@code CREATE_SHIPMENT}, {@code SEND_NOTIFICATION}
- *   one at a time, each with a {@link #ACTIVITY_TIMEOUT} start-to-close
- *   timeout.</li>
- *   <li>If all succeed, complete the workflow with the last activity's output.</li>
- *   <li>If one fails or times out, run {@code COMPENSATE_<name>} for each
- *   completed activity, newest first. The failed activity is not compensated.
- *   When every compensation succeeds, fail the workflow with the original error;
- *   the engine projects that as {@code COMPENSATED}. When a compensation fails,
- *   fail the workflow with that compensation's error; the engine projects that
- *   as {@code FAILED}. With nothing to compensate, fail with the original error.</li>
- * </ol>
+ * <p>Phase 14 made this class the saga. Phase 16 moved the saga into
+ * {@link OrderWorkflowImpl}. This type only checks the definition version and
+ * asks {@link WorkflowRuntime} to replay that function. The runtime runs the
+ * function on a workflow-sdk thread, not on the Kafka listener thread, and
+ * returns every command the function issued. A worker failure from the
+ * function is rethrown so {@link WorkflowTaskListener} reports it and the
+ * engine retries the task without closing the execution.
  *
- * <p>Each call replays from the beginning: an activity whose result is in
- * history continues with that result, and the first activity without one ends
- * the replay. The returned list is every command issued so far, which the
- * engine matches against history. This replaces the Phase 7 engine-side
- * compensation walk; Phase 16 replaces this class with a workflow function.
- *
- * <p>Stateless Spring singleton; safe for concurrent calls. Rejects a
- * {@code definitionVersion} other than {@link #VERSION} by throwing.
+ * <p>Stateless Spring singleton. Concurrent tasks are safe. The replay itself
+ * rejects a clock, randomness, and I/O inside the function.
  */
 @Component
 public class OrderWorkflowDecider implements WorkflowDecider {
@@ -46,10 +31,10 @@ public class OrderWorkflowDecider implements WorkflowDecider {
     /** Definition version this code replays. */
     public static final int VERSION = 1;
 
-    /** Start-to-close timeout put on every schedule-activity command. */
-    public static final Duration ACTIVITY_TIMEOUT = Duration.ofMinutes(5);
+    /** Start-to-close timeout on every ORDER activity command. */
+    public static final Duration ACTIVITY_TIMEOUT = OrderWorkflow.ACTIVITY_TIMEOUT;
 
-    /** Forward activities in order. */
+    /** Forward activities in the order {@link OrderWorkflowImpl} runs them. */
     public static final List<String> FORWARD_ACTIVITIES = List.of(
             "CREATE_ORDER",
             "RESERVE_INVENTORY",
@@ -68,67 +53,17 @@ public class OrderWorkflowDecider implements WorkflowDecider {
      * {@inheritDoc}
      *
      * @throws IllegalArgumentException when {@code definitionVersion} is not {@link #VERSION}
+     * @throws IllegalStateException when the workflow function fails the task
      */
     @Override
     public List<WorkflowCommand> decide(WorkflowTask task) {
         if (task.definitionVersion() != VERSION) {
             throw new IllegalArgumentException("unsupported ORDER definition version " + task.definitionVersion());
         }
-        HistoryReplay replay = HistoryReplay.of(task.history());
-        List<WorkflowCommand> commands = new ArrayList<>();
-        List<String> completed = new ArrayList<>();
-        String lastOutput = null;
-        String failure = null;
-
-        for (String activity : FORWARD_ACTIVITIES) {
-            commands.add(schedule(activity));
-            Optional<HistoryReplay.ActivityOutcome> outcome = replay.outcome(activity);
-            if (outcome.isEmpty()) {
-                return commands;
-            }
-            if (!outcome.get().succeeded()) {
-                failure = errorOf(activity, outcome.get());
-                break;
-            }
-            completed.add(activity);
-            lastOutput = outcome.get().outputJson();
+        WorkflowRuntime.Decision decision = WorkflowRuntime.decide(OrderWorkflowImpl.class, task);
+        if (decision.failure() != null) {
+            throw new IllegalStateException(decision.failure());
         }
-        if (failure == null) {
-            commands.add(WorkflowCommand.completeWorkflow(lastOutput));
-            return commands;
-        }
-        for (int i = completed.size() - 1; i >= 0; i--) {
-            String compensation = compensationOf(completed.get(i));
-            commands.add(schedule(compensation));
-            Optional<HistoryReplay.ActivityOutcome> outcome = replay.outcome(compensation);
-            if (outcome.isEmpty()) {
-                return commands;
-            }
-            if (!outcome.get().succeeded()) {
-                commands.add(WorkflowCommand.failWorkflow(errorOf(compensation, outcome.get())));
-                return commands;
-            }
-        }
-        commands.add(WorkflowCommand.failWorkflow(failure));
-        return commands;
-    }
-
-    /**
-     * Name of the activity that undoes {@code forwardActivity}.
-     *
-     * @param forwardActivity forward activity name
-     * @return {@code COMPENSATE_} plus that name
-     */
-    public static String compensationOf(String forwardActivity) {
-        return "COMPENSATE_" + forwardActivity;
-    }
-
-    private static WorkflowCommand schedule(String activity) {
-        return WorkflowCommand.scheduleActivity(activity, ACTIVITY_TIMEOUT.toMillis());
-    }
-
-    private static String errorOf(String activity, HistoryReplay.ActivityOutcome outcome) {
-        String error = outcome.error();
-        return error == null || error.isBlank() ? "ACTIVITY_FAILED:" + activity : error;
+        return decision.commands();
     }
 }

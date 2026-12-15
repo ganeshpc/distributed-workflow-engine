@@ -29,9 +29,11 @@ import java.util.concurrent.TimeUnit;
  *
  * <p>Runs on the Kafka listener thread for {@code workflow.tasks}, consumer
  * group {@code workflow-worker-workflow-tasks}, separate from the activity
- * listener so a long activity does not delay decisions. The offset is
- * acknowledged after the result publish returns. A publish failure propagates
- * so the task is redelivered. Spring singleton; the decider map is immutable.
+ * listener so a long activity does not delay decisions. The listener blocks
+ * until the decider returns. The ORDER function itself runs on a
+ * {@code workflow-sdk-} thread, not on this one. The offset is acknowledged
+ * after the result publish returns. A publish failure propagates so the task
+ * is redelivered. Spring singleton; the decider map is immutable.
  */
 @Component
 @Slf4j

@@ -50,6 +50,10 @@ workflow:
     timeout-ms: 10000
     retry-initial-backoff-ms: 1000
     retry-max-backoff-ms: 60000
+  visibility:
+    enabled: true
+    interval-ms: 1000
+    batch-size: 100
 
 springdoc:
   paths-to-match: /api/**

@@ -30,7 +30,7 @@ Honesty labels used in `docs/architecture.md`:
 - **Planned** — later increment. Do not start unless the user asked for that phase.
 - **Theoretical** — discussed, and not part of the Temporal-clone destination unless a later revision promotes it.
 
-Current code is Phase 14: history in `workflow_event` is the source of truth, and `workflow_instance` / `workflow_step` are a projection that `WorkflowProjection` updates in the same transaction as each event. The engine schedules a workflow task (`workflow.tasks`). The worker's `OrderWorkflowDecider` replays the history and returns commands (`workflow.task.results`). `CommandMatcher` appends only commands that match or extend recorded history. A mismatch appends `WORKFLOW_TASK_FAILED` and a retry, and nothing for the commands. Activities still use `activity.tasks` / `activity.results`, and the worker still stores a finished attempt so a redelivery of the same `(workflowId, step, attempt)` publishes the stored result. Compensation is decider code. `FAILED`, `COMPENSATED`, and `COMPLETED` are not retried. `RecoveryScanner` republishes the outstanding workflow task from history, and `TimeoutPoller` times out activities and workflow tasks. The next clone phase is Phase 15 (matching) when that phase is requested. Phases 8 and 9 are not planned (Phase 15 and Phase 21 replace them). Phases 10 and 12 are withdrawn. Phase 23 (cancellation, termination, activity heartbeats, and activity retry policy) was added to the roadmap after Phase 22. Do not scaffold signals, timer steps, a second worker, task queues, task tokens, a workflow SDK, or a designer until the phase that owns them.
+Current code is Phase 20. The decision loop is still Phase 14: history in `workflow_event` is the source of truth, and `workflow_instance` / `workflow_step` are a projection that `WorkflowProjection` updates in the same transaction as each event. The engine schedules a workflow task (`workflow.tasks`). The worker's `OrderWorkflowDecider` replays the history and returns commands (`workflow.task.results`). `CommandMatcher` appends only commands that match or extend recorded history. A mismatch appends `WORKFLOW_TASK_FAILED` and a retry, and nothing for the commands. Activities still use `activity.tasks` / `activity.results`, and the worker still stores a finished attempt so a redelivery of the same `(workflowId, step, attempt)` publishes the stored result. Compensation is decider code. `FAILED`, `COMPENSATED`, and `COMPLETED` are not retried. `RecoveryScanner` republishes the outstanding workflow task from history, and `TimeoutPoller` times out activities and workflow tasks. Phase 20 adds a visibility index (`workflow_visibility`) fed by one `visibility_task` row written in each append transaction. `VisibilityIndexer` drains that queue on a `visibility-` thread and upserts one row per execution. The list can lag history. `GET /api/v1/workflows/{id}` is still a point read of the projection. `GET /api/v1/workflows` lists the index (`type`, `status`, `startTimeFrom` inclusive, `startTimeTo` exclusive, `pageSize` 1..100, opaque `nextPageToken`) and does not return input, output, or the idempotency key. The index does not change `@Version`. There is no high-water mark on the queue: a task that commits later is still applied, and an older `event_id` does not overwrite a newer row. The next clone phase is Phase 15 (matching) when that phase is requested. Phases 8 and 9 are not planned (Phase 15 and Phase 21 replace them). Phases 10 and 12 are withdrawn. Phase 23 (cancellation, termination, activity heartbeats, and activity retry policy) was added to the roadmap after Phase 22. Do not scaffold signals, timer steps, a second worker, task queues, task tokens, a workflow SDK, or a designer until the phase that owns them. `task_queue` on the visibility row stays null until Phase 15.
 
 
 ---
@@ -79,6 +79,7 @@ A worker module depends on `engine-api`, never on `engine`.
 | `com.workflowengine.application` | Admission, get, snapshots, request-thread exceptions |
 | `com.workflowengine.domain` / `definition` | Projection layout (forward and compensation names) and registry. Not a decider. |
 | `com.workflowengine.history` | `WorkflowHistory` (append, read) and `WorkflowProjection` (event → rows) |
+| `com.workflowengine.visibility` | List index and the indexer that feeds it from append transactions. Not history and not the GET projection. |
 | `com.workflowengine.worker` (worker module) | One worker process. Workflow-task listener and deciders (`.workflow`), activity listener and stubs. |
 | `com.workflowengine.runtime` | `WorkflowExecutor`, `CommandMatcher`, `RecoveryScanner`, `TimeoutPoller`, Kafka publisher and listeners |
 | `com.workflowengine.persistence` | Entities, Spring Data, Flyway-aligned mapping |
@@ -156,7 +157,7 @@ Same-process double-submit is prevented by `WorkflowDispatcher`'s inflight set. 
 
 JPA `@Version` on `WorkflowInstanceEntity.version` is the **only** incrementer. Do not write `version = version + 1` in SQL or `@Modifying` queries.
 
-Every append transaction changes `last_event_id`, so `@Version` rises by exactly one per transaction. Happy-path terminal `version == 11`; `failAt=CREATE_ORDER` ends `FAILED` at 3; `failAt=PROCESS_PAYMENT` ends `COMPENSATED` at 11. Tests must assert these.
+Every append transaction changes `last_event_id`, so `@Version` rises by exactly one per transaction. Happy-path terminal `version == 11`; `failAt=CREATE_ORDER` ends `FAILED` at 3; `failAt=PROCESS_PAYMENT` ends `COMPENSATED` at 11. Tests must assert these. The visibility task inserted in that transaction must not add another increment: its id is client-generated and the insert is deferred to `beforeCommit`.
 
 ### Inter-step I/O
 
@@ -195,9 +196,10 @@ Base path `/api/v1`. JSON. No auth. Bind for local use only.
 | Method | Path | Contract |
 |---|---|---|
 | `POST` | `/api/v1/workflows` | Admit. `201` + `Location: /api/v1/workflows/{id}` + admit body, or `200` existing snapshot |
-| `GET` | `/api/v1/workflows/{id}` | Snapshot, steps `ORDER BY position` |
+| `GET` | `/api/v1/workflows/{id}` | Snapshot, steps `ORDER BY position`. Point read of the projection. |
+| `GET` | `/api/v1/workflows` | Visibility list. Filters `type`, `status`, `startTimeFrom` (inclusive), `startTimeTo` (exclusive). `pageSize` 1..100 (default 100). Opaque `nextPageToken`. No input, output, or idempotency key. May lag `GET` by id. |
 
-Do not add list, GET-by-key, cancel, signal, or `?wait=` in Phase 1.
+Phase 1 did not have a list. Phase 20 adds `GET /api/v1/workflows`. Do not add GET-by-key, cancel, signal, or `?wait=` until the phase that owns them. A bad list filter or token is `400` with the generic body.
 
 `201` body: `status=PENDING`, `version=0`, `currentStep=null`, five `PENDING` steps, `output=null`. Tests must not accept an already-advanced `201`.
 
@@ -265,7 +267,7 @@ A new module follows this table on the day it is created. `engine-api` is the ex
 
 - Types: `UpperCamelCase`. Methods/fields: `lowerCamelCase`. Constants: `UPPER_SNAKE`.
 - Packages: `com.workflowengine.{layer}`.
-- HTTP records in `web`: `StartWorkflowRequest`, `WorkflowResponse`, `StepResponse`, `ErrorResponse`.
+- HTTP records in `web`: `StartWorkflowRequest`, `WorkflowResponse`, `StepResponse`, `WorkflowListResponse`, `WorkflowListItem`, `ErrorResponse`.
 - Domain snapshots in `engine-api`: `WorkflowSnapshot`, `StepSnapshot`.
 - Status enums: `PENDING`, `RUNNING`, `COMPLETED`, `FAILED`, plus instance `COMPENSATING` / `COMPENSATED` and forward-step `COMPENSATED`.
 - Step names and workflow type `ORDER` are identifiers; do not rename them without a `definition_version` policy.
@@ -323,6 +325,7 @@ When a type or package introduces a project concept, the Javadoc (type, `package
 | Sync in-process `ActivityInvoker` vs later async dispatch | `ActivityInvoker`, `InProcessActivityInvoker` |
 | `failAt` demo failure injection | stub package / `StubSupport` |
 | Admit snapshot vs polled `GET` | `WorkflowController`, `AdmissionResult` |
+| Visibility index (list that can lag history; not the projection) | `VisibilityTaskWriter`, `VisibilityIndexer`, `package-info` in `com.workflowengine.visibility` |
 | Engine metadata consistency vs business saga eventual consistency | `docs/architecture.md` and engine `package-info` / application types as touched |
 
 When you add a new concept (retry policy, `next_attempt_at`, outbox, compensation, `SKIP LOCKED`, …), define it in Javadoc at the first type that implements it, not only in the design doc.
@@ -408,6 +411,7 @@ No Prometheus, Jaeger, ELK, or Zipkin in Compose until Phase 11.
 - Activity idempotency: after the worker has committed the attempt, a second delivery of the same task does not increment the stub counter and publishes the stored result. Prove it with Testcontainers Kafka, including a new worker process against the same worker database.
 - Timeout: move the engine `Clock` (do not `Thread.sleep` for the deadline). An in-flight step past `deadline_at` becomes `FAILED` with error `TIMED_OUT` and a late success must not overwrite it. A restarted process past `deadline_at` must not invoke again. An unanswered workflow task past its deadline is retried with the next attempt and the late answer appends nothing.
 - Workflow tasks: a non-deterministic command fails the task and appends no command event; replaying each recorded prefix through the decider must reproduce the appended commands; a workflow task lost before publish is recovered by a restarted engine.
+- Visibility: poll the list until it catches up; a redelivered or older visibility task must not duplicate or regress the row; `GET /{id}` stays the projection and `@Version` stays 11 / 3 / 11. The indexer is not on the request thread.
 - Concurrent admit with the same key: one instance, one executor submit. Test the unique-violation path, not only sequential SELECT-then-INSERT.
 - Idempotent `200` must not submit a second executor.
 - HTTP: unknown type / missing key → `400`; unknown id → `404`; body `> 64 KB` → `413`.
@@ -464,7 +468,7 @@ Refuse even if it photographs well. Changing these requires an architecture-doc 
 - One `@Transactional` around admission + all invokes
 - Starting the executor on idempotent `200` (scanner resumes leftovers; POST `200` must not submit)
 - `replicas > 1` on the current-state engine until Phase 5, Phase 6, and optional Phase 9. Clone scale is Phase 21 shard ownership, not Phase 9.
-- Optional idempotency keys before a list or lookup-by-key API exists
+- Optional idempotency keys. Phase 20 lists executions and still has no lookup-by-key; keys stay required
 - Output chaining between steps
 - Query handlers inside the current-state API. `GET` of stored state is the Phase 7 query. History query handlers arrive with replay.
 

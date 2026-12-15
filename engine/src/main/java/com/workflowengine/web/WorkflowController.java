@@ -1,10 +1,12 @@
 package com.workflowengine.web;
 
 import com.workflowengine.api.StartWorkflowCommand;
+import com.workflowengine.api.WorkflowStatus;
 import com.workflowengine.application.AdmissionResult;
 import com.workflowengine.application.GetWorkflowService;
 import com.workflowengine.application.InvalidStartWorkflowException;
 import com.workflowengine.application.StartWorkflowService;
+import com.workflowengine.visibility.VisibilityQuery;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.headers.Header;
@@ -20,11 +22,13 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.ObjectMapper;
 
 import java.net.URI;
+import java.time.Instant;
 import java.util.UUID;
 
 /**
@@ -33,20 +37,22 @@ import java.util.UUID;
  *
  * <p>POST returns the admit snapshot ({@code PENDING}, {@code version = 0}) with
  * {@code 201} and {@code Location}, or {@code 200} for an idempotent retry.
- * The request thread does not publish tasks or wait for a worker. GET is how
- * clients wait for {@code COMPLETED}, {@code FAILED}, or {@code COMPENSATED}.
+ * The request thread does not publish tasks or wait for a worker. GET by id
+ * is how clients wait for {@code COMPLETED}, {@code FAILED}, or {@code COMPENSATED}.
+ * {@code GET /api/v1/workflows} reads the visibility index and can lag that point read.
  *
  * <p>Request-thread singleton. Validation failures become 400; missing ids
- * 404. Executor leftovers remain 200 on GET.
+ * 404. Executor leftovers remain 200 on GET by id.
  */
 @RestController
 @RequiredArgsConstructor
 @RequestMapping("/api/v1/workflows")
-@Tag(name = "Workflows", description = "Admit and query ORDER workflows")
+@Tag(name = "Workflows", description = "Admit, list, and query ORDER workflows")
 public class WorkflowController {
 
     private final StartWorkflowService startWorkflowService;
     private final GetWorkflowService getWorkflowService;
+    private final VisibilityQuery visibilityQuery;
     private final ObjectMapper objectMapper;
 
     /**
@@ -88,6 +94,55 @@ public class WorkflowController {
             return ResponseEntity.created(URI.create("/api/v1/workflows/" + body.id())).body(body);
         }
         return ResponseEntity.ok(body);
+    }
+
+    /**
+     * Lists executions from the visibility index. Not a projection read.
+     *
+     * <p>The page can lag history. {@code pageSize} defaults to 100 and must be
+     * 1..100. {@code startTimeFrom} is inclusive and {@code startTimeTo} is exclusive.
+     *
+     * @param type exact workflow type, or omitted
+     * @param status exact status, or omitted
+     * @param startTimeFrom inclusive lower bound on start time, or omitted
+     * @param startTimeTo exclusive upper bound on start time, or omitted
+     * @param pageSize 1..100, or omitted for 100
+     * @param nextPageToken opaque cursor from a previous page, or omitted
+     * @return one page, with no input, output, or idempotency key
+     * @throws com.workflowengine.visibility.InvalidWorkflowListException mapped to 400
+     */
+    @GetMapping
+    @Operation(
+            summary = "List workflows",
+            description = "Visibility index fed from history. May lag GET by id. "
+                    + "Filters: type, status, startTimeFrom (inclusive), startTimeTo (exclusive). "
+                    + "pageSize is 1..100 (default 100). nextPageToken is opaque. "
+                    + "Results omit input, output, and the idempotency key."
+    )
+    @ApiResponses({
+            @ApiResponse(
+                    responseCode = "200",
+                    description = "One page of the index",
+                    content = @Content(schema = @Schema(implementation = WorkflowListResponse.class))
+            ),
+            @ApiResponse(responseCode = "400", description = "Bad filter or nextPageToken")
+    })
+    public WorkflowListResponse list(
+            @Parameter(description = "Exact workflow type")
+            @RequestParam(value = "type", required = false) String type,
+            @Parameter(description = "Exact status")
+            @RequestParam(value = "status", required = false) WorkflowStatus status,
+            @Parameter(description = "Inclusive start-time lower bound")
+            @RequestParam(value = "startTimeFrom", required = false) Instant startTimeFrom,
+            @Parameter(description = "Exclusive start-time upper bound")
+            @RequestParam(value = "startTimeTo", required = false) Instant startTimeTo,
+            @Parameter(description = "Page size, 1..100, default 100")
+            @RequestParam(value = "pageSize", required = false) Integer pageSize,
+            @Parameter(description = "Opaque cursor from the previous page")
+            @RequestParam(value = "nextPageToken", required = false) String nextPageToken
+    ) {
+        return WorkflowResponses.list(visibilityQuery.list(
+                type, status, startTimeFrom, startTimeTo, pageSize, nextPageToken));
     }
 
     /**

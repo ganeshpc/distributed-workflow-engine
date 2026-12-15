@@ -4,7 +4,7 @@ A Java 21 / Spring Boot 4.1 workflow engine. The product aim is a **production-r
 
 It coordinates a linear e-commerce **ORDER** saga (create order → reserve inventory → process payment → create shipment → send notification). Since Phase 14 the execution's **history** in `workflow_event` is the source of truth, and the decisions are made by a worker that replays that history.
 
-**Current stage: Phase 16 (Java workflow SDK).** The engine schedules a *workflow task* whenever the workflow must decide. The worker replays the ORDER saga as a Java workflow function (`OrderWorkflowImpl`) on a workflow-sdk thread and returns commands: schedule an activity, complete the workflow, or fail it. Compensation is ordinary code in that function. The engine appends a command only if it matches recorded history or extends it. A command that disagrees fails that workflow task and appends nothing for it. The instance and step rows that `GET` reads are a projection updated in the same transaction as each event. The engine and one worker process run beside Postgres, a separate worker Postgres, and Kafka. The worker runs each canned stub once per attempt. A forward failure after completed activities compensates them newest first and ends `COMPENSATED`. A failure with nothing to undo ends `FAILED`. The stubs are still canned JSON.
+**Current stage: Phase 18 (workflow version markers) on the Phase 16 SDK.** The engine schedules a *workflow task* whenever the workflow must decide. The worker replays the ORDER saga as a Java workflow function (`OrderWorkflowImpl`) on a workflow-sdk thread and returns commands: schedule an activity, record a version marker, complete the workflow, or fail it. The deployed ORDER function does not record a marker, so its terminal versions stay 11, 3, and 11. Compensation is ordinary code in that function. The engine appends a command only if it matches recorded history or extends it. A command that disagrees fails that workflow task and appends nothing for it. The instance and step rows that `GET` reads are a projection updated in the same transaction as each event. The engine and one worker process run beside Postgres, a separate worker Postgres, and Kafka. The worker runs each canned stub once per attempt. A forward failure after completed activities compensates them newest first and ends `COMPENSATED`. A failure with nothing to undo ends `FAILED`. The stubs are still canned JSON.
 
 The design contract is [`docs/architecture.md`](docs/architecture.md). Agent rules are in [`AGENTS.md`](AGENTS.md). The class-by-class path from `POST /api/v1/workflows` is in [`engine/code-flow.md`](engine/code-flow.md).
 
@@ -25,11 +25,12 @@ The design contract is [`docs/architecture.md`](docs/architecture.md). Agent rul
 11. [What changed in Phase 3](#what-changed-in-phase-3)
 12. [What changed in Phase 14](#what-changed-in-phase-14)
 13. [What changed in Phase 16](#what-changed-in-phase-16)
-14. [Current code vs the end goal](#current-code-vs-the-end-goal)
-15. [HTTP contract](#http-contract)
-16. [Configuration](#configuration)
-17. [Tests](#tests)
-18. [Roadmap](#roadmap)
+14. [What changed in Phase 18](#what-changed-in-phase-18)
+15. [Current code vs the end goal](#current-code-vs-the-end-goal)
+16. [HTTP contract](#http-contract)
+17. [Configuration](#configuration)
+18. [Tests](#tests)
+19. [Roadmap](#roadmap)
 
 ---
 
@@ -162,7 +163,7 @@ Do not put `@Transactional` on `StartWorkflowService.start` or `WorkflowExecutor
 
 ### Workflow task (Phase 14)
 
-A workflow task asks the worker "what next?". The engine appends `WORKFLOW_TASK_SCHEDULED` after admission, after each activity result or timeout, and after a failed or timed-out workflow task. At most one is outstanding per execution. Its identity is `(workflowId, scheduledEventId, attempt)`. The worker replays `OrderWorkflowImpl` from the beginning on a workflow-sdk thread and returns every command it issues. Activity calls park until history has a result. `CommandMatcher` checks that command `i` matches recorded command event `i` (`ACTIVITY_SCHEDULED` by name, `WORKFLOW_COMPLETED`, `WORKFLOW_FAILED`) and appends only the commands past them. A mismatch is non-determinism: the engine appends `WORKFLOW_TASK_FAILED` and a retry, and nothing for the commands. An unexpected exception in the function fails the task the same way and does not close the execution.
+A workflow task asks the worker "what next?". The engine appends `WORKFLOW_TASK_SCHEDULED` after admission, after each activity result or timeout, and after a failed or timed-out workflow task. At most one is outstanding per execution. Its identity is `(workflowId, scheduledEventId, attempt)`. The worker replays `OrderWorkflowImpl` from the beginning on a workflow-sdk thread and returns every command it issues. Activity calls park until history has a result. `CommandMatcher` checks that command `i` matches recorded command event `i` (`ACTIVITY_SCHEDULED` by name, `MARKER_RECORDED` by change id and version, `WORKFLOW_COMPLETED`, `WORKFLOW_FAILED`) and appends only the commands past them. A marker does not close the workflow. Replaying history that has no marker at the next position does not emit one (`Workflow.getVersion` returns `DEFAULT_VERSION`, `-1`). A mismatch is non-determinism: the engine appends `WORKFLOW_TASK_FAILED` and a retry, and nothing for the commands. An unexpected exception in the function fails the task the same way and does not close the execution. A recorded version outside the code's range fails the task with `UNSUPPORTED_VERSION` and also leaves the execution open.
 
 ### Leftover
 
@@ -207,8 +208,8 @@ Each transaction locks the instance row, appends one or more history events, app
 | Name | Appends | Then |
 |---|---|---|
 | **Admit** | `WORKFLOW_ADMITTED`, `WORKFLOW_TASK_SCHEDULED(1)`. Instance `PENDING`, `version=0`, five steps `PENDING`, `attempt=0` | HTTP may return `201`. Only the INSERT winner submits the executor, which publishes the workflow task. |
-| **Workflow-task accept** | `WORKFLOW_TASK_COMPLETED`, one event per new command (`ACTIVITY_SCHEDULED`, `WORKFLOW_COMPLETED`, `WORKFLOW_FAILED`), and a follow-up task if a result arrived after the task was scheduled | Publish the new activity tasks and the follow-up task. |
-| **Workflow-task reject** | `WORKFLOW_TASK_FAILED` (`NON_DETERMINISTIC`, `BAD_COMMAND`, or `WORKER_FAILURE`) and `WORKFLOW_TASK_SCHEDULED(attempt+1)` | Publish the retry after its backoff. |
+| **Workflow-task accept** | `WORKFLOW_TASK_COMPLETED`, one event per new command (`ACTIVITY_SCHEDULED`, `MARKER_RECORDED`, `WORKFLOW_COMPLETED`, `WORKFLOW_FAILED`), and a follow-up task if a result arrived after the task was scheduled. A marker does not change the projection and does not add a transaction. | Publish the new activity tasks and the follow-up task. |
+| **Workflow-task reject** | `WORKFLOW_TASK_FAILED` (`NON_DETERMINISTIC`, `BAD_COMMAND`, `UNSUPPORTED_VERSION`, or `WORKER_FAILURE`) and `WORKFLOW_TASK_SCHEDULED(attempt+1)`. Nothing for the commands. The execution stays open. | Publish the retry after its backoff. |
 | **Activity result** | `ACTIVITY_COMPLETED` or `ACTIVITY_FAILED`, then `WORKFLOW_TASK_SCHEDULED(1)` if none is outstanding | Publish the workflow task. |
 | **Timeout** | `ACTIVITY_TIMED_OUT` and/or `WORKFLOW_TASK_TIMED_OUT` with a retry, then a workflow task if none is outstanding | Publish the workflow task. |
 
@@ -475,11 +476,23 @@ An execution still open from Phase 13 code has no workflow-task history and is n
 
 ---
 
+## What changed in Phase 18
+
+Workflow code can call `Workflow.getVersion(changeId, minSupported, maxSupported)`. The first time that call extends history, the worker returns a `RECORD_MARKER` command with version `maxSupported`. The engine appends `MARKER_RECORDED` in the same workflow-task completion, so `@Version` does not gain an extra increment. Replay returns the recorded version. History written before the call has no marker at that position: the call returns `DEFAULT_VERSION` (`-1`) and emits no command, and the commands that follow stay aligned with `CommandMatcher`.
+
+A version outside `[minSupported, maxSupported]` fails the workflow task with cause `UNSUPPORTED_VERSION` and detail `UNSUPPORTED_VERSION: changeId=<id> version=<n> supported=[<min>,<max>]`. The execution stays open. The change id is stored in `workflow_event.step_name` (1..64 characters) and the version in `attempt`. No new column. The projection ignores the event.
+
+The deployed `OrderWorkflowImpl` does not call `getVersion`. `VersionedOrderWorkflow` is the demonstration: change id `order-notify-before-ship`, version 1 notifies before it ships, and a recorded v1 history stays on shipment then notification. Tests deploy it through `OrderChange`. Terminal versions for the default ORDER path stay 11, 3, and 11.
+
+**Unchanged on purpose:** REST, Kafka topics, and the default ORDER command list.
+
+---
+
 ## Current code vs the end goal
 
 The **end goal** is a production-ready Temporal clone: history, deterministic replay, task-queue matching, and worker SDKs. Phases 1–7 are the current-state core. The clone roadmap starts at Phase 13 (history log), then workflow tasks, matching, a Java workflow SDK, and history-backed timers, signals, and queries. The Java SDK is Phase 16. Phases 8 and 9 are optional current-state work and are not that path.
 
-Since Phase 14 the history in Postgres is the source of truth, and the instance and step rows are a projection. Since Phase 16 the ORDER saga is a workflow function replayed against that history. Kafka carries workflow and activity tasks until matching (Phase 15) replaces that dispatch model with task queues and task tokens.
+Since Phase 14 the history in Postgres is the source of truth, and the instance and step rows are a projection. Since Phase 16 the ORDER saga is a workflow function replayed against that history. Since Phase 18 a version marker lets that function change without rewriting events already stored; the deployed ORDER function does not use one yet. Kafka carries workflow and activity tasks until matching (Phase 15) replaces that dispatch model with task queues and task tokens.
 
 ### Topology
 
@@ -658,9 +671,9 @@ Manual leftover checks (SQL plant + restart) are described in the Phase 2 PR dis
 | 13 | Done | Append-only history log in `workflow_event`. |
 | 14 | Done | Workflow tasks: a worker replays history and returns commands. |
 | 15 | Planned | Matching: task queues, task tokens, sticky workers. |
-| 16 | Planned | Java workflow SDK. ORDER becomes a workflow function. |
+| 16 | Done | Java workflow SDK. ORDER is a workflow function. |
 | 17 | Planned | Durable timers, signals, and query handlers. |
-| 18 | Planned | Versioning with patch markers. |
+| 18 | Done | Version markers. Older history replays; new code can take another branch. |
 | 19 | Planned | Child workflows and continue-as-new. |
 | 20 | Planned | Visibility: list and search fed from history. |
 | 21 | Planned | Shard ownership: one history owner per execution. |

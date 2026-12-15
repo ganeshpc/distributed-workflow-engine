@@ -169,7 +169,8 @@ public class WorkflowHistory {
 
     /**
      * Copies the replayable fields of one row into the worker-facing record.
-     * Projection statuses and {@code detail} are not copied.
+     * Projection statuses and {@code detail} are not copied. A marker's change
+     * id is copied from {@code step_name} and its version from {@code attempt}.
      *
      * @param row stored event
      * @return replay event
@@ -179,10 +180,11 @@ public class WorkflowHistory {
                 || row.getEventType() == HistoryEventType.ACTIVITY_COMPLETED
                 || row.getEventType() == HistoryEventType.ACTIVITY_FAILED
                 || row.getEventType() == HistoryEventType.ACTIVITY_TIMED_OUT;
+        boolean marker = row.getEventType() == HistoryEventType.MARKER_RECORDED;
         return new HistoryEvent(
                 row.getEventId(),
                 row.getEventType(),
-                activity ? row.getStepName() : null,
+                activity || marker ? row.getStepName() : null,
                 row.getScheduledEventId(),
                 row.getAttempt(),
                 row.getPayloadJson(),

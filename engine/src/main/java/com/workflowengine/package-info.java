@@ -4,7 +4,8 @@
  * <p>Since Phase 14 the engine records each execution as an append-only history
  * in PostgreSQL, schedules workflow tasks, and accepts a worker's commands only
  * when they match or extend that history. It keeps the instance and step rows
- * as a projection for {@code GET}. It does not own orders, inventory, payments,
+ * as a projection for {@code GET} by id. A separate visibility index lists
+ * executions and can lag that projection. The engine does not own orders, inventory, payments,
  * shipments, or notifications, and it runs no workflow logic and no activity:
  * the worker process replays history to decide and runs the
  * {@link com.workflowengine.api.activity.Activity} stubs.

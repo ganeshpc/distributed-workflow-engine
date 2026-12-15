@@ -150,8 +150,8 @@ public class StartWorkflowService {
      * Admit transaction: insert instance {@code PENDING} plus one {@code PENDING} step per
      * forward activity, then the {@code WORKFLOW_ADMITTED} and first
      * {@code WORKFLOW_TASK_SCHEDULED} events. The events are applied to the new
-     * row before it is inserted, so the row is written once at version 0. Flushes
-     * so unique-key races surface here.
+     * row before it is inserted, so the row is written once at version 0. The same
+     * transaction enqueues one visibility task. Flushes so unique-key races surface here.
      *
      * @param command admit command
      * @param definition registration whose version and forward activities are copied
@@ -180,7 +180,7 @@ public class StartWorkflowService {
                 history.prepare(instance, NewHistoryEvent.admitted(command.inputJson()), null),
                 history.prepare(instance, NewHistoryEvent.workflowTaskScheduled(1), null));
         WorkflowInstanceEntity saved = instances.saveAndFlush(instance);
-        history.persist(events);
+        history.persist(saved, events);
         return saved;
     }
 

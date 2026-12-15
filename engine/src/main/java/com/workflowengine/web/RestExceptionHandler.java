@@ -2,6 +2,7 @@ package com.workflowengine.web;
 
 import com.workflowengine.application.InvalidStartWorkflowException;
 import com.workflowengine.application.WorkflowNotFoundException;
+import com.workflowengine.visibility.InvalidWorkflowListException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.http.HttpStatus;
@@ -29,11 +30,11 @@ import org.springframework.web.servlet.resource.NoResourceFoundException;
 public class RestExceptionHandler {
 
     /**
-     * @param ex validation failure
+     * @param ex validation failure, or a list filter or token the engine rejects
      * @return 400 {@code Bad Request}
      */
-    @ExceptionHandler(InvalidStartWorkflowException.class)
-    public ResponseEntity<ErrorResponse> badRequest(InvalidStartWorkflowException ex) {
+    @ExceptionHandler({InvalidStartWorkflowException.class, InvalidWorkflowListException.class})
+    public ResponseEntity<ErrorResponse> badRequest(RuntimeException ex) {
         return ResponseEntity.badRequest().body(new ErrorResponse("Bad Request"));
     }
 

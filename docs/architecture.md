@@ -4,9 +4,9 @@
 |---|---|
 | **Author** | Engineering |
 | **Date** | 2026-09-13 |
-| **Status** | Draft. Phases 1–3, 5–7, 13, 14, and 16 are implemented. Phase 4 was skipped. Phases 8 and 9 are not planned. Phase 23 (cancellation, termination, heartbeats, and activity retry policy) was added after the original roadmap. The product aim is a production-ready Temporal clone. Phase 13 is the history log. Phase 14 makes history the source of truth. Phase 16 replays the ORDER saga as a Java workflow function. The next clone phases are Phase 15 (matching) and Phase 17 (timers, signals, queries). Phases 10 and 12 are withdrawn. Where an early section still says Phase 1 is the next slice, [Incremental Roadmap](#incremental-roadmap) is the status to follow. |
+| **Status** | Draft. Phases 1–3, 5–7, 13, 14, 16, and 18 are implemented. Phase 4 was skipped. Phases 8 and 9 are not planned. Phase 23 (cancellation, termination, heartbeats, and activity retry policy) was added after the original roadmap. The product aim is a production-ready Temporal clone. Phase 13 is the history log. Phase 14 makes history the source of truth. Phase 16 replays the ORDER saga as a Java workflow function. Phase 18 records a version marker so changed workflow code can replay older history. The next clone phases are Phase 15 (matching) and Phase 17 (timers, signals, queries). Phases 10 and 12 are withdrawn. Where an early section still says Phase 1 is the next slice, [Incremental Roadmap](#incremental-roadmap) is the status to follow. |
 | **Type** | Architecture + incremental implementation plan |
-| **Code in this revision** | Phases 1–3, 5–7, 13, 14, and 16. History is the source of truth. The worker replays a Java workflow function and returns commands. Task-queue matching, timers, signals, and queries are not in this revision. |
+| **Code in this revision** | Phases 1–3, 5–7, 13, 14, 16, and 18. History is the source of truth. The worker replays a Java workflow function and returns commands. A version marker lets changed code replay older history. Task-queue matching, timers, signals, and queries are not in this revision. |
 
 Honesty labels used throughout:
 
@@ -1216,22 +1216,23 @@ Depends on Phase 13. History is now the source of truth. `workflow_instance` and
 
 1. The engine appends `WORKFLOW_TASK_SCHEDULED` whenever the workflow must decide. That happens at admission, after an activity result or timeout, and after a failed or timed-out workflow task. At most one workflow task is outstanding per execution. A task is identified by `(workflowId, scheduledEventId, attempt)`.
 2. After commit, the engine publishes a `WorkflowTask` on `workflow.tasks`. The task carries the type, `definitionVersion`, input, and the history up to and including its own `WORKFLOW_TASK_SCHEDULED`.
-3. The worker (`WorkflowTaskListener`, group `workflow-worker-workflow-tasks`) runs the `WorkflowDecider` for the type. Since Phase 16 that is a thin adapter over `OrderWorkflowImpl`: the SDK replays the function from the beginning on a workflow-sdk thread and returns **every** command it issues, up to the first activity whose result is not in history yet. The listener publishes a `WorkflowTaskCompletion` on `workflow.task.results`. An unknown type or a decider exception is sent as `failure` (`UNKNOWN_WORKFLOW_TYPE:` or `DECIDER_EXCEPTION:`).
-4. The engine (`WorkflowTaskResultListener`, group `workflow-engine-workflow-task-results`) locks the instance row and discards a completion that does not name the outstanding task and attempt. `CommandMatcher` compares command `i` with recorded command event `i`. The command events are `ACTIVITY_SCHEDULED`, `WORKFLOW_COMPLETED`, and `WORKFLOW_FAILED`. Type and activity name must match; the timeout is not compared. The commands past the recorded ones are the extension, and only the extension is appended.
+3. The worker (`WorkflowTaskListener`, group `workflow-worker-workflow-tasks`) runs the `WorkflowDecider` for the type. Since Phase 16 that is a thin adapter over `OrderWorkflowImpl`: the SDK replays the function from the beginning on a workflow-sdk thread and returns **every** command it issues, up to the first activity whose result is not in history yet. The listener publishes a `WorkflowTaskCompletion` on `workflow.task.results`. An unknown type or a decider exception is sent as `failure` (`UNKNOWN_WORKFLOW_TYPE:` or `DECIDER_EXCEPTION:`). Since Phase 18 a failure text that starts with `UNSUPPORTED_VERSION` is forwarded unchanged.
+4. The engine (`WorkflowTaskResultListener`, group `workflow-engine-workflow-task-results`) locks the instance row and discards a completion that does not name the outstanding task and attempt. `CommandMatcher` compares command `i` with recorded command event `i`. The command events are `ACTIVITY_SCHEDULED`, `WORKFLOW_COMPLETED`, and `WORKFLOW_FAILED`, plus `MARKER_RECORDED` since Phase 18. Type and activity name must match; a marker also matches change id and version. The timeout is not compared. The commands past the recorded ones are the extension, and only the extension is appended. A marker does not close the workflow. Phase 18's `getVersion` does not emit a marker when the next recorded command is not one, so history written before the call stays aligned.
 5. On acceptance, one transaction appends `WORKFLOW_TASK_COMPLETED`, then one event per new command. If an activity result arrived after the task's scheduled event, it also appends a follow-up `WORKFLOW_TASK_SCHEDULED` (attempt 1). After commit, the engine publishes each new activity task on `activity.tasks`.
 6. An activity result (`activity.results`) appends `ACTIVITY_COMPLETED` or `ACTIVITY_FAILED`. It also appends `WORKFLOW_TASK_SCHEDULED` when no task is outstanding. When a task is outstanding, its completion schedules the follow-up.
 
-Commands (`com.workflowengine.api.workflow`, JDK-only): `SCHEDULE_ACTIVITY(activityName, startToCloseTimeoutMillis)`, `COMPLETE_WORKFLOW(resultJson)`, `FAIL_WORKFLOW(error)`. `WorkflowCommand` is a tagged union of one attributes record per type. Phases 17–19 add a type and its attributes record without changing the existing ones.
+Commands (`com.workflowengine.api.workflow`, JDK-only): `SCHEDULE_ACTIVITY(activityName, startToCloseTimeoutMillis)`, `COMPLETE_WORKFLOW(resultJson)`, `FAIL_WORKFLOW(error)`, and since Phase 18 `RECORD_MARKER(changeId, version)`. `WorkflowCommand` is a tagged union of one attributes record per type. Phases 17 and 19 add a type and its attributes record without changing the existing ones.
 
-Events (`HistoryEventType`): `WORKFLOW_ADMITTED`, `WORKFLOW_TASK_SCHEDULED`, `WORKFLOW_TASK_COMPLETED`, `WORKFLOW_TASK_FAILED`, `WORKFLOW_TASK_TIMED_OUT`, `ACTIVITY_SCHEDULED`, `ACTIVITY_COMPLETED`, `ACTIVITY_FAILED`, `ACTIVITY_TIMED_OUT`, `WORKFLOW_COMPLETED`, `WORKFLOW_FAILED`. The Phase 13 step-level event types are replaced. A result or task event names its scheduling event in `scheduled_event_id`.
+Events (`HistoryEventType`): `WORKFLOW_ADMITTED`, `WORKFLOW_TASK_SCHEDULED`, `WORKFLOW_TASK_COMPLETED`, `WORKFLOW_TASK_FAILED`, `WORKFLOW_TASK_TIMED_OUT`, `ACTIVITY_SCHEDULED`, `ACTIVITY_COMPLETED`, `ACTIVITY_FAILED`, `ACTIVITY_TIMED_OUT`, `WORKFLOW_COMPLETED`, `WORKFLOW_FAILED`, and since Phase 18 `MARKER_RECORDED`. The Phase 13 step-level event types are replaced. A result or task event names its scheduling event in `scheduled_event_id`. A marker stores its change id in `step_name` and its version in `attempt`.
 
 **Rejection (non-determinism)**
 
 A completion is rejected for any of these reasons:
 
-- `NON_DETERMINISTIC`: a command disagrees with the recorded event at its position, or the replay produced fewer commands than history records.
-- `BAD_COMMAND`: the extension is invalid. A command follows a closing command, a command is null, or an activity name is scheduled a second time.
-- `WORKER_FAILURE`: the worker sent `failure`.
+- `NON_DETERMINISTIC`: a command disagrees with the recorded event at its position, or the replay produced fewer commands than history records. Omitting a recorded marker, or emitting one history does not have at that position, is this cause.
+- `BAD_COMMAND`: the extension is invalid. A command follows a closing command, a command is null, or an activity name is scheduled a second time. A marker is not a closing command.
+- `WORKER_FAILURE`: the worker sent `failure`, and the text does not start with `UNSUPPORTED_VERSION`.
+- `UNSUPPORTED_VERSION` (Phase 18): the recorded marker version, or `DEFAULT_VERSION` when history has no marker, is outside the range the worker's code passed to `getVersion`. The detail is `UNSUPPORTED_VERSION: changeId=<id> version=<n> supported=[<min>,<max>]`.
 
 The transaction appends `WORKFLOW_TASK_FAILED`, with the cause in `error` and the explanation in `detail`, and then `WORKFLOW_TASK_SCHEDULED(attempt + 1)`. It appends **nothing** for any command in the rejected list. Retries never fail the execution, which matches Temporal: a non-determinism bug blocks the execution until a fixed worker is deployed.
 
@@ -1337,9 +1338,9 @@ The function calls an activity stub (`Workflow.newActivityStub`). The stub appen
 - The command matches the recorded command event at that index and the activity's result is in history: the thread resumes. Success returns the output JSON. `ACTIVITY_FAILED` and `ACTIVITY_TIMED_OUT` throw `ActivityFailure` with the recorded error (a blank error becomes `ACTIVITY_FAILED:<name>`).
 - The command is past the recorded commands, the result is not in history yet, or the command disagrees with the recorded event: the thread is stopped. The task returns every command issued from the first line, including the one that stopped it.
 
-There is no sticky cache. The next task constructs the function again and replays from the beginning. The session and the thread-local are dropped when the task returns, and the thread goes back to the pool. A function that spins and ignores interrupt can hold one of the 8 threads until it returns; that is the bound. Phase 15 can keep a hot thread instead of stopping at the first unresolved call. Phase 17 and later add timers, signals, queries, versioning, child workflows, and cancellation as further commands that park the same way. They are not implemented. Activity arguments are not sent on the command in this phase; the activity still receives the workflow input from the task, and step input stays null.
+There is no sticky cache. The next task constructs the function again and replays from the beginning. The session and the thread-local are dropped when the task returns, and the thread goes back to the pool. A function that spins and ignores interrupt can hold one of the 8 threads until it returns; that is the bound. Phase 15 can keep a hot thread instead of stopping at the first unresolved call. Phase 18 adds a version marker, which does not park. Phase 17 and later add timers, signals, queries, child workflows, and cancellation as further commands that park the same way. They are not implemented. Activity arguments are not sent on the command in this phase; the activity still receives the workflow input from the task, and step input stays null.
 
-A normal return appends `COMPLETE_WORKFLOW` with the returned string (or null for `void`). `WorkflowFailure`, and an `ActivityFailure` the function does not catch, append `FAIL_WORKFLOW`. Any other exception is a worker failure: the completion's `failure` is set, the command list is empty, and the engine records `WORKFLOW_TASK_FAILED` with `WORKER_FAILURE` and a retry. The execution is not closed.
+A normal return appends `COMPLETE_WORKFLOW` with the returned string (or null for `void`). `WorkflowFailure`, and an `ActivityFailure` the function does not catch, append `FAIL_WORKFLOW`. `UnsupportedWorkflowVersion` (Phase 18) fails the workflow task with `UNSUPPORTED_VERSION` and an empty command list. Any other exception is a worker failure: the completion's `failure` is set, the command list is empty, and the engine records `WORKFLOW_TASK_FAILED` with `WORKER_FAILURE` and a retry. The execution is not closed.
 
 **Determinism**
 
@@ -1357,12 +1358,31 @@ Depends on Phase 14, and on Phase 16 for any behavior expressed as workflow code
 - A signal is a history event from `POST /api/v1/workflows/{id}/signals/{name}`. It schedules a workflow task.
 - A query reads the projection or a replay and appends nothing. `GET` of the projection stays the point read. A query handler is not that `GET`.
 
-### Phase 18 — Versioning (**Planned**)
+### Phase 18 — Versioning (**implemented**, PR-21)
 
-Depends on Phase 16.
+Depends on Phase 16. No schema change and no REST change. The deployed ORDER function does not call `getVersion`, so the documented terminal versions stay 11, 3, and 11. A marker is one more event inside the workflow-task completion that first records it, not its own transaction, so `@Version` does not rise an extra time.
 
-- An execution started on older workflow code replays deterministically after the function changes.
-- A version or patch marker recorded in history is how new code takes a different branch without rewriting events already stored.
+**API**
+
+`Workflow.getVersion(changeId, minSupported, maxSupported)` and `Workflow.patched(changeId)`. `Workflow.DEFAULT_VERSION` is `-1`. It is not stored. It means this history has no marker for that change id at the next command position.
+
+The call runs on the workflow thread and reads no clock and no configuration. The version is the recorded marker or, when the call extends history, `maxSupported`.
+
+- No recorded command is left at this position: append `RECORD_MARKER` with version `maxSupported` and return it. The thread does not park. The engine appends `MARKER_RECORDED` in the same transaction as `WORKFLOW_TASK_COMPLETED` and the other new commands.
+- The next recorded command event is `MARKER_RECORDED` for this change id: return its version and emit the same command, so command positions stay aligned. A second call with the same change id in one replay returns that version and does not emit another marker.
+- The next recorded command is anything else: return `DEFAULT_VERSION` and emit no command. A marker later in history is not consulted. Emitting one here would shift every following command and `CommandMatcher` would reject the task. This is the rule that lets an execution started on older code replay after the function changes. The matcher itself has no hole for a missing marker; the SDK simply does not produce a command.
+
+A version outside `[minSupported, maxSupported]`, including `DEFAULT_VERSION` when `minSupported` is higher, throws `UnsupportedWorkflowVersion`. That fails the workflow task. The event error is `UNSUPPORTED_VERSION` and the detail is `UNSUPPORTED_VERSION: changeId=<id> version=<n> supported=[<min>,<max>]`. The execution is not closed. The engine schedules a retry, the same as every other task failure, so a worker whose range includes the recorded version can take the task. The same code fails again. The failure extends `Error`, so a workflow `catch (Exception)` does not swallow it.
+
+`patched(changeId)` is `getVersion(changeId, DEFAULT_VERSION, 1) != DEFAULT_VERSION`.
+
+**Storage and matching**
+
+`MARKER_RECORDED` is a command event, with `ACTIVITY_SCHEDULED`, `WORKFLOW_COMPLETED`, and `WORKFLOW_FAILED`. The change id is `workflow_event.step_name` (1..64 characters, replayed as `HistoryEvent.activityName`). The version is `workflow_event.attempt` (replayed as `HistoryEvent.attempt`). `WorkflowProjection` ignores the event: no step row and no status change. Command `i` must still match recorded command event `i`. A marker matches when the change id and the version match. It does not close the workflow, so later commands in that completion remain valid. Omitting a recorded marker, or emitting a different one at that position, is `NON_DETERMINISTIC`. Nothing from that completion is appended, and the execution stays open.
+
+**ORDER**
+
+`OrderWorkflowImpl` is unchanged and is what `OrderWorkflowDecider` runs. `OrderChange.deploy` selects another class on the listener thread before replay; the workflow thread does not read the hook. `VersionedOrderWorkflow` calls `getVersion("order-notify-before-ship", DEFAULT_VERSION, 1)`. Version `-1` keeps shipment then notification, which is what a recorded v1 history replays. Version `1` sends the notification first. `NarrowOrderWorkflow` passes `[2, 2]`, so a history that recorded version 1 fails the task with `UNSUPPORTED_VERSION`.
 
 ### Phase 19 — Child workflows and continue-as-new (**Planned**)
 
@@ -1792,11 +1812,12 @@ gRPC-if-Kafka-is-slow is not this PR. Task queues and task tokens are PR-18.
 - **Depends on:** PR-17 and PR-19
 - **Description:** The Phase 3 poller stays the current-state deadline. It is not the timer.
 
-### PR-21 — Versioning (**Phase 18**)
+### PR-21 — Versioning (**Phase 18**, **implemented**)
 
 - **Title:** Replay older executions after the workflow function changes
-- **Files/components:** version or patch marker in history; test that old events still replay
+- **Files/components:** `Workflow.getVersion`; `MARKER_RECORDED` on the existing `workflow_event` columns; `CommandMatcher`
 - **Depends on:** PR-19
+- **Description:** A version marker is a command appended with the workflow-task completion. Replaying history from before the marker emits no command and returns `DEFAULT_VERSION`. See [Phase 18](#phase-18--versioning-implemented-pr-21).
 
 ### PR-22 — Child workflows and continue-as-new (**Phase 19**)
 

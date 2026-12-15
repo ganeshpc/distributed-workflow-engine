@@ -26,10 +26,15 @@
  * does not close the execution. The workflow thread is one of a bounded pool
  * ({@link com.workflowengine.sdk.WorkflowRuntime#MAX_WORKFLOW_THREADS}) and is
  * released when the task returns. There is no sticky cache in this phase;
- * Phase 15 may keep a hot thread across tasks. Timers, signals, queries
- * (Phase 17), versioning (Phase 18), child workflows (Phase 19), and
- * cancellation or activity retry (Phase 23) are not in this package yet.
- * New commands should enter through {@link com.workflowengine.sdk.Workflow}
- * the same way activity stubs do.
+ * Phase 15 may keep a hot thread across tasks.
+ * {@link com.workflowengine.sdk.Workflow#getVersion} records a version marker
+ * when the call extends history and returns the recorded version on replay.
+ * History written before the call returns {@link com.workflowengine.sdk.Workflow#DEFAULT_VERSION}
+ * and emits no command, so later commands stay aligned with history. A version
+ * outside the call's range fails the workflow task with {@code UNSUPPORTED_VERSION}
+ * and does not close the execution. Timers, signals, queries (Phase 17),
+ * child workflows (Phase 19), and cancellation or activity retry (Phase 23)
+ * are not in this package yet. New commands should enter through
+ * {@link com.workflowengine.sdk.Workflow} the same way activity stubs do.
  */
 package com.workflowengine.sdk;

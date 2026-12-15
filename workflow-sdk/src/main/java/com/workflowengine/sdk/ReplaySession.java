@@ -1,9 +1,13 @@
 package com.workflowengine.sdk;
 
+import com.workflowengine.api.workflow.HistoryEvent;
+import com.workflowengine.api.workflow.HistoryEventType;
 import com.workflowengine.api.workflow.WorkflowCommand;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -13,8 +17,11 @@ import java.util.concurrent.atomic.AtomicInteger;
  * The caller thread, which is the Kafka listener or a test, decides from
  * {@link HistoryView} whether to resume the call with a recorded result or to
  * stop the thread. Stopping throws {@link DestroyWorkflowThreadError} so the
- * function unwinds without running further workflow code. The session is
- * dropped when the task returns. Phase 15 can retain one; this phase does not.
+ * function unwinds without running further workflow code. A version marker does
+ * not park: {@link #versionOf} appends {@code RECORD_MARKER} and returns, or
+ * returns {@link Workflow#DEFAULT_VERSION} with no command when the next
+ * recorded command is not that marker. The session is dropped when the task
+ * returns. Phase 15 can retain one; this phase does not.
  *
  * <p>One session belongs to one task. The caller and the workflow thread are
  * the only threads that touch it, and they share {@link #lock}. It is not a
@@ -47,6 +54,13 @@ final class ReplaySession {
     /** Commands issued so far, in order. Guarded by {@link #lock}. */
     final List<WorkflowCommand> commands = new ArrayList<>();
 
+    /**
+     * Version already chosen for a change id in this replay. A second
+     * {@code getVersion} returns this and does not append another marker.
+     * Guarded by {@link #lock}.
+     */
+    private final Map<String, Integer> versions = new HashMap<>();
+
     /** Recorded history for this task. Immutable. */
     final HistoryView history;
 
@@ -75,6 +89,71 @@ final class ReplaySession {
      */
     static ReplaySession current() {
         return CURRENT.get();
+    }
+
+    /**
+     * Resolves one {@link Workflow#getVersion} call on the workflow thread.
+     *
+     * <p>Looks only at the next unconsumed command event. A marker later in
+     * history is invisible, so an early call cannot jump to a version that was
+     * recorded further down the command list. No clock is read.
+     *
+     * @param changeId change id already validated by {@link Workflow#getVersion}
+     * @param minSupported inclusive lower bound
+     * @param maxSupported version to record when this call extends history
+     * @return the version the workflow must branch on
+     * @throws IllegalStateException if called off the workflow thread, or the
+     * recorded marker has no version
+     * @throws UnsupportedWorkflowVersion if the version is outside the range
+     */
+    static int versionOf(String changeId, int minSupported, int maxSupported) {
+        ReplaySession session = current();
+        if (session == null) {
+            throw new IllegalStateException("Workflow.getVersion called outside workflow replay");
+        }
+        return session.version(changeId, minSupported, maxSupported);
+    }
+
+    /**
+     * Chooses the version for {@code changeId} and, when this position records
+     * one, appends the marker command.
+     *
+     * @param changeId validated change id
+     * @param minSupported inclusive lower bound
+     * @param maxSupported version recorded on a new decision
+     * @return the chosen version
+     */
+    private int version(String changeId, int minSupported, int maxSupported) {
+        synchronized (lock) {
+            if (stop) {
+                throw new DestroyWorkflowThreadError();
+            }
+            Integer cached = versions.get(changeId);
+            if (cached != null) {
+                UnsupportedWorkflowVersion.check(changeId, cached, minSupported, maxSupported);
+                return cached;
+            }
+            int chosen;
+            HistoryEvent next = history.commandAt(commands.size());
+            if (next != null && next.eventType() == HistoryEventType.MARKER_RECORDED
+                    && changeId.equals(next.activityName())) {
+                if (next.attempt() == null) {
+                    throw new IllegalStateException("MARKER_RECORDED " + changeId + " has no version");
+                }
+                chosen = next.attempt();
+                UnsupportedWorkflowVersion.check(changeId, chosen, minSupported, maxSupported);
+                commands.add(WorkflowCommand.recordMarker(changeId, chosen));
+            } else if (next != null) {
+                chosen = Workflow.DEFAULT_VERSION;
+                UnsupportedWorkflowVersion.check(changeId, chosen, minSupported, maxSupported);
+            } else {
+                chosen = maxSupported;
+                UnsupportedWorkflowVersion.check(changeId, chosen, minSupported, maxSupported);
+                commands.add(WorkflowCommand.recordMarker(changeId, chosen));
+            }
+            versions.put(changeId, chosen);
+            return chosen;
+        }
     }
 
     /**

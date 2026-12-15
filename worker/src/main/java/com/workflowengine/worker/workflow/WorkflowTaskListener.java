@@ -3,6 +3,7 @@ package com.workflowengine.worker.workflow;
 import com.workflowengine.api.workflow.WorkflowCommand;
 import com.workflowengine.api.workflow.WorkflowTask;
 import com.workflowengine.api.workflow.WorkflowTaskCompletion;
+import com.workflowengine.sdk.UnsupportedWorkflowVersion;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.kafka.annotation.KafkaListener;
@@ -24,8 +25,9 @@ import java.util.concurrent.TimeUnit;
  * commands, and the engine discards a completion for a task that is no longer
  * outstanding. An unknown workflow type or a decider exception is reported as a
  * failure completion ({@code UNKNOWN_WORKFLOW_TYPE:} or
- * {@code DECIDER_EXCEPTION:}), which the engine records as
- * {@code WORKFLOW_TASK_FAILED} and retries.
+ * {@code DECIDER_EXCEPTION:}). A failure whose text starts with
+ * {@code UNSUPPORTED_VERSION} is forwarded unchanged so the engine records that
+ * cause. Either way the engine records {@code WORKFLOW_TASK_FAILED} and retries.
  *
  * <p>Runs on the Kafka listener thread for {@code workflow.tasks}, consumer
  * group {@code workflow-worker-workflow-tasks}, separate from the activity
@@ -102,6 +104,11 @@ public class WorkflowTaskListener {
                     task.workflowId(), task.scheduledEventId(), task.attempt(), commands, null);
         } catch (RuntimeException ex) {
             String message = ex.getMessage();
+            if (message != null && message.startsWith(UnsupportedWorkflowVersion.REASON)) {
+                log.warn("workflow task rejected unsupported version workflowId={} type={} eventId={} attempt={}",
+                        task.workflowId(), task.workflowType(), task.scheduledEventId(), task.attempt());
+                return failure(task, message);
+            }
             String error = "DECIDER_EXCEPTION:" + ex.getClass().getName();
             if (message != null && !message.isBlank()) {
                 error = error + ":" + message;

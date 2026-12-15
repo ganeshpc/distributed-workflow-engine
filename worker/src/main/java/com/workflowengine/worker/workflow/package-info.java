@@ -1,5 +1,5 @@
 /**
- * Phase 14 workflow decisions in the worker process.
+ * Workflow decisions in the worker process.
  *
  * <p>{@link com.workflowengine.worker.workflow.WorkflowTaskListener} consumes a
  * {@link com.workflowengine.api.workflow.WorkflowTask}, asks the
@@ -10,9 +10,12 @@
  * or the network. The engine compares the commands with recorded history and
  * appends only those that extend it.
  *
- * <p>This is the seam the Phase 16 Java workflow SDK replaces: the SDK will run
- * workflow functions on a replaying workflow thread instead of hand-written
- * deciders. Activities still run through
- * {@link com.workflowengine.worker.TaskListener}; deciders never execute them.
+ * <p>Phase 16 runs that replay through the workflow SDK.
+ * {@link com.workflowengine.worker.workflow.OrderWorkflowDecider} is a thin
+ * adapter: {@link com.workflowengine.worker.workflow.OrderWorkflowImpl} is the
+ * saga, on a workflow-sdk thread, and compensation is a try/catch in that
+ * function. Activities still run through
+ * {@link com.workflowengine.worker.TaskListener}; the workflow function never
+ * executes them.
  */
 package com.workflowengine.worker.workflow;

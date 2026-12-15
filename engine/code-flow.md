@@ -2,9 +2,9 @@
 
 The `engine` module is the Spring Boot process that admits an ORDER workflow, records its history, and accepts the decisions a worker makes by replaying that history. This page follows a start request through the classes that handle it.
 
-Keep this file in the same change as the code it draws. When a class in the table below changes its thread, transaction, status write, publish, or the next class it calls, update the matching diagram and the table row. That includes the worker classes drawn on the result paths (`WorkflowTaskListener`, `OrderWorkflowDecider`, `TaskListener`, `ActivityIdempotencyStore`, `WorkerActivityInvoker`). `AGENTS.md` requires the update. A diagram that no longer matches the code is a bug.
+Keep this file in the same change as the code it draws. When a class in the table below changes its thread, transaction, status write, publish, or the next class it calls, update the matching diagram and the table row. That includes the worker classes drawn on the result paths (`WorkflowTaskListener`, `OrderWorkflowDecider`, `OrderWorkflowImpl`, `TaskListener`, `ActivityIdempotencyStore`, `WorkerActivityInvoker`). `AGENTS.md` requires the update. A diagram that no longer matches the code is a bug.
 
-A client posts to `POST /api/v1/workflows`. The request thread commits the instance as `PENDING` with the events `WORKFLOW_ADMITTED` and `WORKFLOW_TASK_SCHEDULED`, and returns. A `workflow-*` thread publishes that **workflow task** on `workflow.tasks`. The worker replays the history through `OrderWorkflowDecider` and answers with commands on `workflow.task.results`. The engine matches those commands with history, appends the new ones, and publishes any scheduled activity on `activity.tasks`. Each activity result on `activity.results` appends an event and schedules the next workflow task. The loop ends when an accepted command closes the workflow.
+A client posts to `POST /api/v1/workflows`. The request thread commits the instance as `PENDING` with the events `WORKFLOW_ADMITTED` and `WORKFLOW_TASK_SCHEDULED`, and returns. A `workflow-*` thread publishes that **workflow task** on `workflow.tasks`. The worker replays the history through `OrderWorkflowImpl` on a `workflow-sdk-` thread and answers with commands on `workflow.task.results`. The engine matches those commands with history, appends the new ones, and publishes any scheduled activity on `activity.tasks`. Each activity result on `activity.results` appends an event and schedules the next workflow task. The loop ends when an accepted command closes the workflow.
 
 History in `workflow_event` is the source of truth. `workflow_instance` and `workflow_step` are a projection that `WorkflowProjection` updates from each event in the same transaction. Each transaction commits before anything it scheduled is published. The happy path ends at instance `COMPLETED` with `version` 11. `GET /api/v1/workflows/{id}` reads the projection. The `201` body is the admit snapshot and stays `PENDING` / `version` 0.
 
@@ -64,7 +64,7 @@ The worker is a separate process. It is on this path because the engine's next t
 flowchart TD
   wtopic["Topic workflow.tasks<br/>Value is WorkflowTask"]
   wlisten["WorkflowTaskListener.onWorkflowTask<br/>worker/src/main/java/com/workflowengine/worker/workflow/WorkflowTaskListener.java<br/>Group workflow-worker-workflow-tasks<br/>Unknown type: UNKNOWN_WORKFLOW_TYPE failure<br/>Thrown exception: DECIDER_EXCEPTION failure"]
-  decide["OrderWorkflowDecider.decide<br/>worker/src/main/java/com/workflowengine/worker/workflow/OrderWorkflowDecider.java<br/>HistoryReplay indexes recorded results<br/>Replays from the start, returns every command<br/>up to the first activity without a result"]
+  decide["OrderWorkflowDecider.decide<br/>worker/src/main/java/com/workflowengine/worker/workflow/OrderWorkflowDecider.java<br/>WorkflowRuntime.decide runs OrderWorkflowImpl<br/>on a workflow-sdk thread, not this listener<br/>Activity calls park until the recorded result<br/>Returns every command up to the first one history cannot answer"]
   rtopic["Topic workflow.task.results<br/>Value is WorkflowTaskCompletion"]
   rlisten["WorkflowTaskResultListener.onResult<br/>runtime/WorkflowTaskResultListener.java<br/>Group workflow-engine-workflow-task-results<br/>Calls WorkflowExecutor.onWorkflowTaskCompleted"]
   lock["WorkflowExecutor.applyWorkflowTaskCompletion<br/>runtime/WorkflowExecutor.java<br/>One transaction, instance SELECT FOR UPDATE<br/>Closed execution or not the outstanding task and attempt: discard, no write"]
@@ -104,7 +104,7 @@ flowchart TD
   results --> result --> apply --> append --> next
 ```
 
-The engine never decides what a failure means. A forward failure of `CREATE_ORDER` reaches the decider, which has nothing to undo and sends `FAIL_WORKFLOW`: `FAILED` at `version` 3. A failure of `PROCESS_PAYMENT` after two completed activities makes the decider schedule `COMPENSATE_RESERVE_INVENTORY`, then `COMPENSATE_CREATE_ORDER`, then `FAIL_WORKFLOW`: `COMPENSATED` at `version` 11.
+The engine never decides what a failure means. A forward failure of `CREATE_ORDER` reaches `OrderWorkflowImpl`, which has nothing to undo and sends `FAIL_WORKFLOW`: `FAILED` at `version` 3. A failure of `PROCESS_PAYMENT` after two completed activities makes the function schedule `COMPENSATE_RESERVE_INVENTORY`, then `COMPENSATE_CREATE_ORDER`, then `FAIL_WORKFLOW`: `COMPENSATED` at `version` 11. An exception that is not an activity failure fails the workflow task and does not close the execution.
 
 ## Recover a lost task, and time out
 
@@ -167,8 +167,10 @@ Engine paths are under `engine/src/main/java/com/workflowengine/`. Worker and `e
 | `ActivityResultListener` | `runtime/ActivityResultListener.java` | Kafka listener | Delivers `ActivityCompletion` to `onActivityResult`. |
 | `RecoveryScanner` | `runtime/RecoveryScanner.java` | `schedule-` | Reads history, finds the outstanding workflow task, submits what is due and unpublished. |
 | `TimeoutPoller` | `runtime/TimeoutPoller.java` | `schedule-` | Asks `timeoutIfDue` to record due activity and workflow-task deadlines. |
-| `WorkflowTaskListener` | `worker/src/main/java/com/workflowengine/worker/workflow/WorkflowTaskListener.java` | worker listener | Runs the decider for the task's type and publishes `WorkflowTaskCompletion`. |
-| `OrderWorkflowDecider` | `worker/src/main/java/com/workflowengine/worker/workflow/OrderWorkflowDecider.java` | worker listener | Deterministic ORDER saga over history: forward activities, compensation, close. |
+| `WorkflowTaskListener` | `worker/src/main/java/com/workflowengine/worker/workflow/WorkflowTaskListener.java` | worker listener | Runs the decider for the task's type and publishes `WorkflowTaskCompletion`. The listener thread waits; it does not run the workflow function. |
+| `OrderWorkflowDecider` | `worker/src/main/java/com/workflowengine/worker/workflow/OrderWorkflowDecider.java` | worker listener | Adapter: checks the ORDER definition version and calls `WorkflowRuntime.decide`. A worker failure is rethrown so the listener reports it. |
+| `WorkflowRuntime` | `workflow-sdk/src/main/java/com/workflowengine/sdk/WorkflowRuntime.java` | caller waits; function on `workflow-sdk-` | Borrows one of 8 pooled threads, replays `OrderWorkflowImpl`, returns every command or a worker failure. |
+| `OrderWorkflowImpl` | `worker/src/main/java/com/workflowengine/worker/workflow/OrderWorkflowImpl.java` | `workflow-sdk-` | ORDER saga. Activity stubs park for a recorded result. Compensation is a try/catch. |
 | `TaskListener` | `worker/src/main/java/com/workflowengine/worker/TaskListener.java` | worker listener | Consumes an activity task, skips a stored attempt, publishes `ActivityCompletion`. |
 | `ActivityIdempotencyStore` | `worker/src/main/java/com/workflowengine/worker/idempotency/ActivityIdempotencyStore.java` | worker listener | `find` and `record` on `activity_completion`. |
 | `WorkerActivityInvoker` | `worker/src/main/java/com/workflowengine/worker/WorkerActivityInvoker.java` | worker listener | Looks up the `Activity` bean and calls `execute`. |

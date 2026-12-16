@@ -35,6 +35,9 @@ import java.util.UUID;
  * and the outstanding workflow task) are bookkeeping for that history: the next
  * event id, and which workflow task is outstanding, when it may be published,
  * and when it times out. At most one workflow task is outstanding.
+ * Phase 19 adds the child and continue-as-new links ({@code parent_workflow_id},
+ * {@code lineage_id}, {@code continued_from_workflow_id}, {@code continued_workflow_id}).
+ * {@code CONTINUED_AS_NEW} is terminal.
  *
  * <p>{@code version} is JPA {@code @Version} only. Do not increment it in SQL.
  * Every transaction that appends history changes {@code last_event_id}, so the
@@ -140,6 +143,34 @@ public class WorkflowInstanceEntity {
      */
     @Column(name = "workflow_task_deadline_at")
     private Instant workflowTaskDeadlineAt;
+
+    /**
+     * Run that started this execution, or null when this run is not a child.
+     * Set once, from {@code WORKFLOW_ADMITTED}, and copied onto a continue-as-new
+     * run so the final close still notifies that parent.
+     */
+    @Column(name = "parent_workflow_id")
+    private UUID parentWorkflowId;
+
+    /**
+     * First run in this continue-as-new chain. Equal to {@code id} for a run
+     * that was not continued from another. Copied onto each later run.
+     */
+    @Column(name = "lineage_id", nullable = false)
+    private UUID lineageId;
+
+    /**
+     * Previous run when this one was started by continue-as-new; otherwise null.
+     */
+    @Column(name = "continued_from_workflow_id")
+    private UUID continuedFromWorkflowId;
+
+    /**
+     * Next run when this one closed as {@code CONTINUED_AS_NEW}; otherwise null.
+     * Written by the projection from {@code WORKFLOW_CONTINUED_AS_NEW}.
+     */
+    @Column(name = "continued_workflow_id")
+    private UUID continuedWorkflowId;
 
     /** Insert-time database clock. */
     @Setter(AccessLevel.NONE)

@@ -52,7 +52,7 @@ final class ReplaySession {
 
     private State state = State.RUNNING;
     private boolean stop;
-    private HistoryView.ActivityOutcome resume;
+    private Object resume;
     private String failure;
     private Throwable failureCause;
 
@@ -114,6 +114,39 @@ final class ReplaySession {
      * @return the recorded result, when the caller resumed the call
      */
     HistoryView.ActivityOutcome awaitActivity() {
+        return (HistoryView.ActivityOutcome) park();
+    }
+
+    /**
+     * Parks until the caller resumes this child call or stops the task.
+     *
+     * <p>Same handshake as {@link #awaitActivity()}. The recorded child result
+     * is what the caller passes to {@link #resume}.
+     *
+     * @return the recorded child result, when the caller resumed the call
+     */
+    HistoryView.ChildOutcome awaitChild() {
+        return (HistoryView.ChildOutcome) park();
+    }
+
+    /**
+     * How many commands have been appended. Called on the workflow thread
+     * before the next command so a child id can be copied from history.
+     *
+     * @return the command count
+     */
+    int commandCount() {
+        synchronized (lock) {
+            return commands.size();
+        }
+    }
+
+    /**
+     * Parks until the caller resumes or stops the task.
+     *
+     * @return the object passed to {@link #resume}
+     */
+    private Object park() {
         synchronized (lock) {
             if (stop) {
                 throw new DestroyWorkflowThreadError();
@@ -132,7 +165,7 @@ final class ReplaySession {
             if (stop || state == State.DESTROY) {
                 throw new DestroyWorkflowThreadError();
             }
-            HistoryView.ActivityOutcome outcome = resume;
+            Object outcome = resume;
             resume = null;
             state = State.RUNNING;
             lock.notifyAll();
@@ -204,9 +237,9 @@ final class ReplaySession {
      *
      * <p>Called on the caller thread while holding {@link #lock}.
      *
-     * @param outcome recorded result; not null
+     * @param outcome recorded activity or child result; not null
      */
-    void resume(HistoryView.ActivityOutcome outcome) {
+    void resume(Object outcome) {
         resume = outcome;
         state = State.RUNNING;
         lock.notifyAll();

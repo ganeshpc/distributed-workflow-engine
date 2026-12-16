@@ -34,7 +34,9 @@ import java.util.UUID;
  * <p>POST returns the admit snapshot ({@code PENDING}, {@code version = 0}) with
  * {@code 201} and {@code Location}, or {@code 200} for an idempotent retry.
  * The request thread does not publish tasks or wait for a worker. GET is how
- * clients wait for {@code COMPLETED}, {@code FAILED}, or {@code COMPENSATED}.
+ * clients wait for {@code COMPLETED}, {@code FAILED}, {@code COMPENSATED}, or
+ * {@code CONTINUED_AS_NEW}. GET returns the run whose id was requested and
+ * does not follow {@code continuedWorkflowId}.
  *
  * <p>Request-thread singleton. Validation failures become 400; missing ids
  * 404. Executor leftovers remain 200 on GET.
@@ -62,7 +64,9 @@ public class WorkflowController {
             description = "Commits instance PENDING plus five PENDING steps and schedules the "
                     + "first workflow task; a worker then decides each step by replaying history. "
                     + "The 201 body is that admit snapshot "
-                    + "(version 0), not a terminal status. Poll GET for COMPLETED or FAILED. "
+                    + "(version 0), not a terminal status. Poll GET for COMPLETED, FAILED, "
+                    + "COMPENSATED, or CONTINUED_AS_NEW. GET returns that run and does not "
+                    + "follow continue-as-new. "
                     + "The same idempotencyKey returns 200 and does not start a second run."
     )
     @ApiResponses({
@@ -100,8 +104,9 @@ public class WorkflowController {
     @GetMapping("/{id}")
     @Operation(
             summary = "Get workflow snapshot",
-            description = "Committed state including leftovers (PENDING never-started, "
-                    + "RUNNING mid-step, FAILED). Steps are ordered by position."
+            description = "The run with this id, including leftovers (PENDING never-started, "
+                    + "RUNNING mid-step, FAILED, CONTINUED_AS_NEW). Does not follow "
+                    + "continuedWorkflowId. Steps are ordered by position."
     )
     @ApiResponses({
             @ApiResponse(

@@ -68,9 +68,9 @@ flowchart TD
   rtopic["Topic workflow.task.results<br/>Value is WorkflowTaskCompletion"]
   rlisten["WorkflowTaskResultListener.onResult<br/>runtime/WorkflowTaskResultListener.java<br/>Group workflow-engine-workflow-task-results<br/>Calls WorkflowExecutor.onWorkflowTaskCompleted"]
   lock["WorkflowExecutor.applyWorkflowTaskCompletion<br/>runtime/WorkflowExecutor.java<br/>One transaction, instance SELECT FOR UPDATE<br/>Closed execution or not the outstanding task and attempt: discard, no write"]
-  match{"CommandMatcher.match<br/>runtime/CommandMatcher.java<br/>Command i must match recorded command event i<br/>ACTIVITY_SCHEDULED name, WORKFLOW_COMPLETED, WORKFLOW_FAILED"}
+  match{"CommandMatcher.match<br/>runtime/CommandMatcher.java<br/>Command i must match recorded command event i<br/>ACTIVITY_SCHEDULED name, WORKFLOW_COMPLETED, WORKFLOW_FAILED<br/>CHILD_WORKFLOW_STARTED type and id, WORKFLOW_CONTINUED_AS_NEW"}
   reject["WorkflowExecutor.failWorkflowTask<br/>runtime/WorkflowExecutor.java<br/>Append WORKFLOW_TASK_FAILED: NON_DETERMINISTIC, BAD_COMMAND, or WORKER_FAILURE<br/>Append WORKFLOW_TASK_SCHEDULED attempt plus 1<br/>Nothing for the commands"]
-  accept["WorkflowExecutor.applyWorkflowTaskCompletion<br/>runtime/WorkflowExecutor.java<br/>Append WORKFLOW_TASK_COMPLETED<br/>One event per new command<br/>Follow-up WORKFLOW_TASK_SCHEDULED if a result arrived after the task"]
+  accept["WorkflowExecutor.applyWorkflowTaskCompletion<br/>runtime/WorkflowExecutor.java<br/>Append WORKFLOW_TASK_COMPLETED<br/>One event per new command<br/>START_CHILD_WORKFLOW and CONTINUE_AS_NEW also admit the new run via LinkedExecutions<br/>Follow-up WORKFLOW_TASK_SCHEDULED if a result arrived after the task"]
   proj["WorkflowHistory.append and WorkflowProjection.apply<br/>history/WorkflowHistory.java, history/WorkflowProjection.java<br/>event_id = last_event_id plus 1<br/>ACTIVITY_SCHEDULED: row RUNNING, attempt 1, deadline_at, next_attempt_at<br/>instance RUNNING, or COMPENSATING for COMPENSATE_*<br/>WORKFLOW_COMPLETED: COMPLETED, output_json<br/>WORKFLOW_FAILED: COMPENSATED or FAILED<br/>version plus 1 at commit"]
   after["WorkflowExecutor.afterCommit<br/>runtime/WorkflowExecutor.java<br/>Publish new activity tasks<br/>Publish the retry or follow-up workflow task"]
 
@@ -104,7 +104,7 @@ flowchart TD
   results --> result --> apply --> append --> next
 ```
 
-The engine never decides what a failure means. A forward failure of `CREATE_ORDER` reaches `OrderWorkflowImpl`, which has nothing to undo and sends `FAIL_WORKFLOW`: `FAILED` at `version` 3. A failure of `PROCESS_PAYMENT` after two completed activities makes the function schedule `COMPENSATE_RESERVE_INVENTORY`, then `COMPENSATE_CREATE_ORDER`, then `FAIL_WORKFLOW`: `COMPENSATED` at `version` 11. An exception that is not an activity failure fails the workflow task and does not close the execution.
+The engine never decides what a failure means. A forward failure of `CREATE_ORDER` reaches `OrderWorkflowImpl`, which has nothing to undo and sends `FAIL_WORKFLOW`: `FAILED` at `version` 3. A failure of `PROCESS_PAYMENT` after two completed activities makes the function schedule `COMPENSATE_RESERVE_INVENTORY`, then `COMPENSATE_CREATE_ORDER`, then `FAIL_WORKFLOW`: `COMPENSATED` at `version` 11. An exception that is not an activity failure, a child-workflow failure, `WorkflowFailure`, or `ContinueAsNew` fails the workflow task and does not close the execution. `ContinueAsNew` closes the run and admits the next one. An uncaught child failure closes the parent with `FAIL_WORKFLOW`.
 
 ## Recover a lost task, and time out
 
@@ -124,7 +124,27 @@ flowchart TD
   readyPoll --> poll --> timeout
 ```
 
-`WorkflowExecutor` remembers in memory which workflow task this process last published for each execution. After a crash that record is empty, so the startup scan republishes every outstanding workflow task; that is how a task lost between its commit and its publish is recovered. A task that was published but never answered times out and is retried. `WorkflowDispatcher` keeps an inflight set so the scanner does not start a second `run` for the same id. `FAILED`, `COMPLETED`, and `COMPENSATED` are terminal; the scanner does not select them, and an idempotent `POST` does not submit them.
+`WorkflowExecutor` remembers in memory which workflow task this process last published for each execution. After a crash that record is empty, so the startup scan republishes every outstanding workflow task; that is how a task lost between its commit and its publish is recovered. A task that was published but never answered times out and is retried. `WorkflowDispatcher` keeps an inflight set so the scanner does not start a second `run` for the same id. `FAILED`, `COMPLETED`, `COMPENSATED`, and `CONTINUED_AS_NEW` are terminal; the scanner does not select them, and an idempotent `POST` does not submit them.
+
+## Start a child, or continue as new
+
+Phase 19. Both happen inside the workflow-task completion transaction, after `CommandMatcher` accepts the new command. `LinkedExecutions` does not publish. `afterCommit` publishes the new run's workflow task, and the parent's task when a child close scheduled one.
+
+```mermaid
+flowchart TD
+  cmd{"New command"}
+  child["LinkedExecutions.startChild<br/>runtime/LinkedExecutions.java<br/>Same transaction as the parent<br/>Append CHILD_WORKFLOW_STARTED<br/>Insert the child PENDING, version 0<br/>WORKFLOW_ADMITTED records the parent<br/>Idempotency key child:parent:task:index<br/>No flush, so the parent @Version rises once"]
+  can["LinkedExecutions.continueAsNew<br/>runtime/LinkedExecutions.java<br/>Append WORKFLOW_CONTINUED_AS_NEW<br/>Insert the next run, same lineage and parent<br/>Idempotency key can:closedRun<br/>Status CONTINUED_AS_NEW, output null"]
+  close{"Child run just closed<br/>COMPLETED, FAILED, or COMPENSATED"}
+  note["LinkedExecutions.notifyParent<br/>runtime/LinkedExecutions.java<br/>Parent locked, smaller id first<br/>CHILD_WORKFLOW_COMPLETED or CHILD_WORKFLOW_FAILED<br/>Schedule the parent's workflow task when it is idle<br/>A terminal parent, including CONTINUED_AS_NEW, is left alone"]
+  pub["WorkflowExecutor.afterCommit<br/>runtime/WorkflowExecutor.java<br/>Publish each scheduled workflow task after commit"]
+
+  cmd -->|START_CHILD_WORKFLOW| child --> pub
+  cmd -->|CONTINUE_AS_NEW| can --> pub
+  close --> note --> pub
+```
+
+A crash before commit leaves neither the command event nor the new run. A crash after commit leaves both. `RecoveryScanner` republishes the new run's outstanding workflow task. `GET` returns the run whose id was requested and does not follow `continuedWorkflowId`.
 
 `GET` is separate from this loop.
 
@@ -158,8 +178,9 @@ Engine paths are under `engine/src/main/java/com/workflowengine/`. Worker and `e
 | `WorkflowInstanceRepository` | `persistence/WorkflowInstanceRepository.java` | any | Loads and inserts the instance and its steps. |
 | `WorkflowExecutionConfig` | `config/WorkflowExecutionConfig.java` | startup | Builds the `workflow-` pool and the `schedule-` thread. |
 | `WorkflowDispatcher` | `runtime/WorkflowDispatcher.java` | HTTP or `schedule-` | One inflight `run` per id on `workflowTaskExecutor`. |
-| `WorkflowExecutor` | `runtime/WorkflowExecutor.java` | `workflow-*`, Kafka listeners, or `schedule-` | `run` publishes; `onWorkflowTaskCompleted`, `onActivityResult`, and `timeoutIfDue` each run one locked append transaction, then `afterCommit` publishes. |
-| `CommandMatcher` | `runtime/CommandMatcher.java` | caller's | Pure match-or-extend check; returns the new commands or a rejection cause. |
+| `WorkflowExecutor` | `runtime/WorkflowExecutor.java` | `workflow-*`, Kafka listeners, or `schedule-` | `run` publishes; `onWorkflowTaskCompleted`, `onActivityResult`, and `timeoutIfDue` each run one locked append transaction, then `afterCommit` publishes. A child close locks the parent too, smaller id first. |
+| `LinkedExecutions` | `runtime/LinkedExecutions.java` | caller's transaction | Admits a child or a continued run in that transaction, and appends the parent's child result when a child run closes. Does not publish and does not flush. |
+| `CommandMatcher` | `runtime/CommandMatcher.java` | caller's | Pure match-or-extend check; returns the new commands or a rejection cause. Child start must repeat the child type and id. |
 | `WorkflowHistory` | `history/WorkflowHistory.java` | the caller's transaction | Assigns `event_id`, applies the projection, persists `workflow_event`; reads history oldest first. |
 | `WorkflowProjection` | `history/WorkflowProjection.java` | the caller's transaction | Applies one event to `workflow_instance` and `workflow_step`, including the outstanding workflow task's dispatch time and deadline. |
 | `KafkaTaskPublisher` | `runtime/KafkaTaskPublisher.java` | any engine thread, after commit | Sends `WorkflowTask` on `workflow.tasks` and `ActivityContext` on `activity.tasks`. |
@@ -169,7 +190,7 @@ Engine paths are under `engine/src/main/java/com/workflowengine/`. Worker and `e
 | `TimeoutPoller` | `runtime/TimeoutPoller.java` | `schedule-` | Asks `timeoutIfDue` to record due activity and workflow-task deadlines. |
 | `WorkflowTaskListener` | `worker/src/main/java/com/workflowengine/worker/workflow/WorkflowTaskListener.java` | worker listener | Runs the decider for the task's type and publishes `WorkflowTaskCompletion`. The listener thread waits; it does not run the workflow function. |
 | `OrderWorkflowDecider` | `worker/src/main/java/com/workflowengine/worker/workflow/OrderWorkflowDecider.java` | worker listener | Adapter: checks the ORDER definition version and calls `WorkflowRuntime.decide`. A worker failure is rethrown so the listener reports it. |
-| `WorkflowRuntime` | `workflow-sdk/src/main/java/com/workflowengine/sdk/WorkflowRuntime.java` | caller waits; function on `workflow-sdk-` | Borrows one of 8 pooled threads, replays `OrderWorkflowImpl`, returns every command or a worker failure. |
+| `WorkflowRuntime` | `workflow-sdk/src/main/java/com/workflowengine/sdk/WorkflowRuntime.java` | caller waits; function on `workflow-sdk-` | Borrows one of 8 pooled threads, replays the workflow function, returns every command or a worker failure. A child call parks until `CHILD_WORKFLOW_COMPLETED` or `CHILD_WORKFLOW_FAILED`. `ContinueAsNew` becomes `CONTINUE_AS_NEW`. |
 | `OrderWorkflowImpl` | `worker/src/main/java/com/workflowengine/worker/workflow/OrderWorkflowImpl.java` | `workflow-sdk-` | ORDER saga. Activity stubs park for a recorded result. Compensation is a try/catch. |
 | `TaskListener` | `worker/src/main/java/com/workflowengine/worker/TaskListener.java` | worker listener | Consumes an activity task, skips a stored attempt, publishes `ActivityCompletion`. |
 | `ActivityIdempotencyStore` | `worker/src/main/java/com/workflowengine/worker/idempotency/ActivityIdempotencyStore.java` | worker listener | `find` and `record` on `activity_completion`. |

@@ -4,9 +4,9 @@
 |---|---|
 | **Author** | Engineering |
 | **Date** | 2026-09-13 |
-| **Status** | Draft. Phases 1–3, 5–7, 13, 14, and 16 are implemented. Phase 4 was skipped. Phases 8 and 9 are not planned. Phase 23 (cancellation, termination, heartbeats, and activity retry policy) was added after the original roadmap. The product aim is a production-ready Temporal clone. Phase 13 is the history log. Phase 14 makes history the source of truth. Phase 16 replays the ORDER saga as a Java workflow function. The next clone phases are Phase 15 (matching) and Phase 17 (timers, signals, queries). Phases 10 and 12 are withdrawn. Where an early section still says Phase 1 is the next slice, [Incremental Roadmap](#incremental-roadmap) is the status to follow. |
+| **Status** | Draft. Phases 1–3, 5–7, 13, 14, 16, and 19 are implemented. Phase 4 was skipped. Phases 8 and 9 are not planned. Phase 23 (cancellation, termination, heartbeats, and activity retry policy) was added after the original roadmap. The product aim is a production-ready Temporal clone. Phase 13 is the history log. Phase 14 makes history the source of truth. Phase 16 replays the ORDER saga as a Java workflow function. Phase 19 adds child workflows and continue-as-new. The next clone phases are Phase 15 (matching) and Phase 17 (timers, signals, queries). Phases 10 and 12 are withdrawn. Where an early section still says Phase 1 is the next slice, [Incremental Roadmap](#incremental-roadmap) is the status to follow. |
 | **Type** | Architecture + incremental implementation plan |
-| **Code in this revision** | Phases 1–3, 5–7, 13, 14, and 16. History is the source of truth. The worker replays a Java workflow function and returns commands. Task-queue matching, timers, signals, and queries are not in this revision. |
+| **Code in this revision** | Phases 1–3, 5–7, 13, 14, 16, and 19. History is the source of truth. The worker replays a Java workflow function and returns commands. A child is a separate run linked from the parent. Continue-as-new starts a new run. Task-queue matching, timers, signals, and queries are not in this revision. |
 
 Honesty labels used throughout:
 
@@ -1217,13 +1217,13 @@ Depends on Phase 13. History is now the source of truth. `workflow_instance` and
 1. The engine appends `WORKFLOW_TASK_SCHEDULED` whenever the workflow must decide. That happens at admission, after an activity result or timeout, and after a failed or timed-out workflow task. At most one workflow task is outstanding per execution. A task is identified by `(workflowId, scheduledEventId, attempt)`.
 2. After commit, the engine publishes a `WorkflowTask` on `workflow.tasks`. The task carries the type, `definitionVersion`, input, and the history up to and including its own `WORKFLOW_TASK_SCHEDULED`.
 3. The worker (`WorkflowTaskListener`, group `workflow-worker-workflow-tasks`) runs the `WorkflowDecider` for the type. Since Phase 16 that is a thin adapter over `OrderWorkflowImpl`: the SDK replays the function from the beginning on a workflow-sdk thread and returns **every** command it issues, up to the first activity whose result is not in history yet. The listener publishes a `WorkflowTaskCompletion` on `workflow.task.results`. An unknown type or a decider exception is sent as `failure` (`UNKNOWN_WORKFLOW_TYPE:` or `DECIDER_EXCEPTION:`).
-4. The engine (`WorkflowTaskResultListener`, group `workflow-engine-workflow-task-results`) locks the instance row and discards a completion that does not name the outstanding task and attempt. `CommandMatcher` compares command `i` with recorded command event `i`. The command events are `ACTIVITY_SCHEDULED`, `WORKFLOW_COMPLETED`, and `WORKFLOW_FAILED`. Type and activity name must match; the timeout is not compared. The commands past the recorded ones are the extension, and only the extension is appended.
+4. The engine (`WorkflowTaskResultListener`, group `workflow-engine-workflow-task-results`) locks the instance row and discards a completion that does not name the outstanding task and attempt. `CommandMatcher` compares command `i` with recorded command event `i`. The command events Phase 14 introduced are `ACTIVITY_SCHEDULED`, `WORKFLOW_COMPLETED`, and `WORKFLOW_FAILED`. Type and activity name must match; the timeout is not compared. Phase 19 adds `CHILD_WORKFLOW_STARTED` and `WORKFLOW_CONTINUED_AS_NEW` to that set. The commands past the recorded ones are the extension, and only the extension is appended.
 5. On acceptance, one transaction appends `WORKFLOW_TASK_COMPLETED`, then one event per new command. If an activity result arrived after the task's scheduled event, it also appends a follow-up `WORKFLOW_TASK_SCHEDULED` (attempt 1). After commit, the engine publishes each new activity task on `activity.tasks`.
 6. An activity result (`activity.results`) appends `ACTIVITY_COMPLETED` or `ACTIVITY_FAILED`. It also appends `WORKFLOW_TASK_SCHEDULED` when no task is outstanding. When a task is outstanding, its completion schedules the follow-up.
 
-Commands (`com.workflowengine.api.workflow`, JDK-only): `SCHEDULE_ACTIVITY(activityName, startToCloseTimeoutMillis)`, `COMPLETE_WORKFLOW(resultJson)`, `FAIL_WORKFLOW(error)`. `WorkflowCommand` is a tagged union of one attributes record per type. Phases 17–19 add a type and its attributes record without changing the existing ones.
+Commands (`com.workflowengine.api.workflow`, JDK-only): `SCHEDULE_ACTIVITY(activityName, startToCloseTimeoutMillis)`, `COMPLETE_WORKFLOW(resultJson)`, `FAIL_WORKFLOW(error)`. Phase 19 adds `START_CHILD_WORKFLOW(workflowType, inputJson, workflowId)` and `CONTINUE_AS_NEW(inputJson)`. `WorkflowCommand` is a tagged union of one attributes record per type. Phases 17 and 18 add a type and its attributes record without changing the existing ones.
 
-Events (`HistoryEventType`): `WORKFLOW_ADMITTED`, `WORKFLOW_TASK_SCHEDULED`, `WORKFLOW_TASK_COMPLETED`, `WORKFLOW_TASK_FAILED`, `WORKFLOW_TASK_TIMED_OUT`, `ACTIVITY_SCHEDULED`, `ACTIVITY_COMPLETED`, `ACTIVITY_FAILED`, `ACTIVITY_TIMED_OUT`, `WORKFLOW_COMPLETED`, `WORKFLOW_FAILED`. The Phase 13 step-level event types are replaced. A result or task event names its scheduling event in `scheduled_event_id`.
+Events (`HistoryEventType`): `WORKFLOW_ADMITTED`, `WORKFLOW_TASK_SCHEDULED`, `WORKFLOW_TASK_COMPLETED`, `WORKFLOW_TASK_FAILED`, `WORKFLOW_TASK_TIMED_OUT`, `ACTIVITY_SCHEDULED`, `ACTIVITY_COMPLETED`, `ACTIVITY_FAILED`, `ACTIVITY_TIMED_OUT`, `WORKFLOW_COMPLETED`, `WORKFLOW_FAILED`. Phase 19 adds `CHILD_WORKFLOW_STARTED`, `CHILD_WORKFLOW_COMPLETED`, `CHILD_WORKFLOW_FAILED`, and `WORKFLOW_CONTINUED_AS_NEW`. The Phase 13 step-level event types are replaced. A result or task event names its scheduling event in `scheduled_event_id`.
 
 **Rejection (non-determinism)**
 
@@ -1337,9 +1337,9 @@ The function calls an activity stub (`Workflow.newActivityStub`). The stub appen
 - The command matches the recorded command event at that index and the activity's result is in history: the thread resumes. Success returns the output JSON. `ACTIVITY_FAILED` and `ACTIVITY_TIMED_OUT` throw `ActivityFailure` with the recorded error (a blank error becomes `ACTIVITY_FAILED:<name>`).
 - The command is past the recorded commands, the result is not in history yet, or the command disagrees with the recorded event: the thread is stopped. The task returns every command issued from the first line, including the one that stopped it.
 
-There is no sticky cache. The next task constructs the function again and replays from the beginning. The session and the thread-local are dropped when the task returns, and the thread goes back to the pool. A function that spins and ignores interrupt can hold one of the 8 threads until it returns; that is the bound. Phase 15 can keep a hot thread instead of stopping at the first unresolved call. Phase 17 and later add timers, signals, queries, versioning, child workflows, and cancellation as further commands that park the same way. They are not implemented. Activity arguments are not sent on the command in this phase; the activity still receives the workflow input from the task, and step input stays null.
+There is no sticky cache. The next task constructs the function again and replays from the beginning. The session and the thread-local are dropped when the task returns, and the thread goes back to the pool. A function that spins and ignores interrupt can hold one of the 8 threads until it returns; that is the bound. Phase 15 can keep a hot thread instead of stopping at the first unresolved call. Phase 19 adds child workflows and continue-as-new as further commands. A child call parks the same way an activity does. Phase 17 (timers, signals, queries), Phase 18 (versioning), and Phase 23 (cancellation) are not implemented. Activity arguments are not sent on the command in this phase; the activity still receives the workflow input from the task, and step input stays null.
 
-A normal return appends `COMPLETE_WORKFLOW` with the returned string (or null for `void`). `WorkflowFailure`, and an `ActivityFailure` the function does not catch, append `FAIL_WORKFLOW`. Any other exception is a worker failure: the completion's `failure` is set, the command list is empty, and the engine records `WORKFLOW_TASK_FAILED` with `WORKER_FAILURE` and a retry. The execution is not closed.
+A normal return appends `COMPLETE_WORKFLOW` with the returned string (or null for `void`). `WorkflowFailure`, an `ActivityFailure` the function does not catch, and since Phase 19 an uncaught `ChildWorkflowFailure`, append `FAIL_WORKFLOW`. `ContinueAsNew` appends `CONTINUE_AS_NEW`. Any other exception is a worker failure: the completion's `failure` is set, the command list is empty, and the engine records `WORKFLOW_TASK_FAILED` with `WORKER_FAILURE` and a retry. The execution is not closed.
 
 **Determinism**
 
@@ -1364,12 +1364,59 @@ Depends on Phase 16.
 - An execution started on older workflow code replays deterministically after the function changes.
 - A version or patch marker recorded in history is how new code takes a different branch without rewriting events already stored.
 
-### Phase 19 — Child workflows and continue-as-new (**Planned**)
+### Phase 19 — Child workflows and continue-as-new (**implemented**, PR-22)
 
-Depends on Phase 14 and Phase 16.
+Depends on Phase 14 and Phase 16. No change to ORDER's terminal versions (11 / 3 / 11). Kafka stays the carrier. Postgres history stays the source of truth.
 
-- A child workflow is a new execution linked from the parent's history.
-- Continue-as-new starts a fresh history when an execution grows too long, and carries the state the workflow function explicitly passes.
+**Runs**
+
+A run is one `workflow_instance` row and its `workflow_event` history. Continue-as-new does not reuse that row. It allocates a new run id. `lineage_id` is the first run's id and is copied onto every later run. `continued_from_workflow_id` points at the previous run. The closed run stores `continued_workflow_id` and status `CONTINUED_AS_NEW`.
+
+`GET /api/v1/workflows/{id}` returns that run only. It does not follow the chain. The body adds `parentWorkflowId`, `lineageId`, `continuedFromWorkflowId`, and `continuedWorkflowId`. A continued run has `output` null; the state that was passed is the next run's input. A client walks `continuedWorkflowId`.
+
+**Child workflow**
+
+`Workflow.executeChild(type, inputJson, workflowId)` records `START_CHILD_WORKFLOW`. The engine accepts it as `CHILD_WORKFLOW_STARTED` on the parent (child run id, child type, input). In that same transaction it admits the child: `WORKFLOW_ADMITTED` (which records `parentWorkflowId`) and `WORKFLOW_TASK_SCHEDULED`. The child's idempotency key is `child:<parent id>:<task event id>:<command index>`. A null `workflowId` is assigned by the engine. Replay copies that id from `CHILD_WORKFLOW_STARTED`, so the command matches. Workflow code must not call `UUID.randomUUID`.
+
+When a child run reaches `COMPLETED`, the same transaction appends `CHILD_WORKFLOW_COMPLETED` on the parent and schedules a workflow task if the parent has none outstanding. `FAILED` and `COMPENSATED` append `CHILD_WORKFLOW_FAILED`. The related id is the child's `lineage_id`, which is the id the parent stored at start, so a child that continued-as-new still completes the same child. The SDK returns the result or throws `ChildWorkflowFailure`, which the parent may catch. An uncaught child failure becomes `FAIL_WORKFLOW`.
+
+**One local transaction, not XA**
+
+The parent event and the new run live in the same Postgres database, so one local transaction writes both. There is no distributed transaction and no outbox. A crash before commit leaves neither the event nor the new run. A crash after commit leaves both. Recovery republishes the new run's workflow task if the publish was lost. A redelivered completion is not an extension once the command event is recorded, so it does not admit a second run. The idempotency key is the second guard if a bug tried to insert again.
+
+A child close that also updates the parent locks the smaller run id first, then the other. That cannot deadlock with a decision that locks the parent.
+
+**Parent close policy: abandon**
+
+Closing a parent, including by continue-as-new, does not terminate or cancel its children. A child result is not appended to a parent run that is already terminal. shortcut: the child notifies the run that started it. A later run of that parent does not inherit the in-flight child. Upgrade when continue-as-new of a parent must keep waiting on children it already started.
+
+A child that continues-as-new copies `parent_workflow_id` onto the next run and does not notify the parent until a run truly closes.
+
+**Continue-as-new**
+
+`Workflow.continueAsNew(inputJson)` throws `ContinueAsNew` (an `Error`, so `catch (Exception)` does not swallow it). The engine appends `WORKFLOW_CONTINUED_AS_NEW` and, in that same transaction, admits the next run with that input, the same type and definition version, the same lineage, the same parent, and a history of only `WORKFLOW_ADMITTED` plus `WORKFLOW_TASK_SCHEDULED`. The idempotency key is `can:<closed run id>`. `CONTINUED_AS_NEW` is terminal. The scanner does not select it. Each run's history stays the events of that run, so a loop that continues N times does not grow one history without bound.
+
+**Commands and events**
+
+Command events gained `CHILD_WORKFLOW_STARTED` and `WORKFLOW_CONTINUED_AS_NEW`. External events gained `CHILD_WORKFLOW_COMPLETED` and `CHILD_WORKFLOW_FAILED`. `CommandMatcher` compares child type and child id. It does not compare input JSON, because JSONB may rewrite whitespace, the same way it does not compare an activity timeout. `START_CHILD_WORKFLOW` does not close the parent. `CONTINUE_AS_NEW` does close the run. A `PENDING` parent becomes `RUNNING` when the child starts, the same way the first activity does.
+
+**Schema (`V11__child_and_continue_as_new.sql`)**
+
+`workflow_instance.status` allows `CONTINUED_AS_NEW`. New columns: `parent_workflow_id`, `lineage_id` (not null, backfilled to `id`), `continued_from_workflow_id`, `continued_workflow_id`. `workflow_event` gains `parent_workflow_id`, `related_workflow_id`, and `workflow_type`.
+
+**Test types**
+
+`PARENT_CHILD`, `CHILD_ECHO`, and `CONTINUE_RUN` are registered only on the `test` profile, in the engine and the worker. They schedule no activities.
+
+**Transactions**
+
+| Transaction | Appends | Versions |
+|---|---|---|
+| Accept a start-child command | Parent: `WORKFLOW_TASK_COMPLETED`, `CHILD_WORKFLOW_STARTED`. Child: admit pair | Parent +1. Child stays 0 |
+| Accept continue-as-new | Closing run: `WORKFLOW_TASK_COMPLETED`, `WORKFLOW_CONTINUED_AS_NEW`. Next run: admit pair | Closing run +1. Next run stays 0 |
+| Child closes | Child close event. Parent: `CHILD_WORKFLOW_COMPLETED` or `CHILD_WORKFLOW_FAILED`, and a workflow task when the parent is idle and open | Each updated run +1 |
+
+Nothing is published until that transaction commits.
 
 ### Phase 20 — Visibility (**Planned**)
 
@@ -1798,11 +1845,13 @@ gRPC-if-Kafka-is-slow is not this PR. Task queues and task tokens are PR-18.
 - **Files/components:** version or patch marker in history; test that old events still replay
 - **Depends on:** PR-19
 
-### PR-22 — Child workflows and continue-as-new (**Phase 19**)
+### PR-22 — Child workflows and continue-as-new (**Phase 19**, **implemented**)
 
+- **Status:** **implemented**
 - **Title:** Linked executions and a fresh history
-- **Files/components:** child execution link; continue-as-new command
+- **Files/components:** `START_CHILD_WORKFLOW` and `CONTINUE_AS_NEW`; `V11__child_and_continue_as_new.sql`; `LinkedExecutions`; SDK `Workflow.executeChild` and `Workflow.continueAsNew`; test-profile probe workflows
 - **Depends on:** PR-17 and PR-19
+- **Description:** A child is a new run linked from the parent's history in one local transaction. Continue-as-new closes the run as `CONTINUED_AS_NEW` and starts a new run with the passed input. `GET` returns the run you asked for. See [Phase 19](#phase-19--child-workflows-and-continue-as-new-implemented-pr-22).
 
 ### PR-23 — Visibility (**Phase 20**)
 

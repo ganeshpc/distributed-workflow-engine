@@ -7,7 +7,7 @@ package com.workflowengine.api.workflow;
  * {@link WorkflowCommand} and exactly one command event in
  * {@link HistoryEventType}. A later phase adds a command by adding a constant
  * here, an attributes record, a field on {@link WorkflowCommand}, and its
- * history event. Immutable.
+ * history event. Phase 19 adds child start and continue-as-new. Immutable.
  */
 public enum WorkflowCommandType {
 
@@ -27,5 +27,18 @@ public enum WorkflowCommandType {
      * Close the execution as failed. Recorded as
      * {@link HistoryEventType#WORKFLOW_FAILED}. Must be the last command.
      */
-    FAIL_WORKFLOW
+    FAIL_WORKFLOW,
+
+    /**
+     * Start a child execution and wait for it. Recorded as
+     * {@link HistoryEventType#CHILD_WORKFLOW_STARTED}. The child's result is
+     * a later external event, not a command.
+     */
+    START_CHILD_WORKFLOW,
+
+    /**
+     * Close this run and start a fresh one with the passed input. Recorded as
+     * {@link HistoryEventType#WORKFLOW_CONTINUED_AS_NEW}. Must be the last command.
+     */
+    CONTINUE_AS_NEW
 }

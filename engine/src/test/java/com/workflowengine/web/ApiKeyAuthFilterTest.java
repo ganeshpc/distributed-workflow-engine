@@ -51,6 +51,7 @@ class ApiKeyAuthFilterTest {
         ApiKeyAuthFilter filter = new ApiKeyAuthFilter(List.of(KEY, OTHER));
         String secret = "not-the-key";
 
+        assertUnauthorized(filter, request("GET", "/api/v1/workflows"), null, secret);
         assertUnauthorized(filter, request("GET", "/api/v1/workflows/abc"), null, secret);
         assertUnauthorized(filter, request("POST", "/api/v1/workflows"), "Bearer " + secret, secret);
         assertUnauthorized(filter, request("POST", "/api/v1/workflows/abc/signals"), "Basic dGVzdA==", secret);

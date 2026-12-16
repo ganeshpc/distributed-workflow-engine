@@ -299,6 +299,13 @@ class SystemIntegrationTest {
         assertThat(denied.statusCode()).isEqualTo(401);
         assertThat(denied.body()).isEqualTo("{\"error\":\"Unauthorized\"}");
         assertThat(denied.headers().firstValue("WWW-Authenticate").orElseThrow()).isEqualTo("Bearer");
+
+        HttpRequest anonymousList = HttpRequest.newBuilder(URI.create(baseUrl + "/api/v1/workflows")).GET().build();
+        HttpResponse<String> listDenied = HTTP.send(anonymousList, HttpResponse.BodyHandlers.ofString());
+        assertThat(listDenied.statusCode()).isEqualTo(401);
+        assertThat(listDenied.body()).isEqualTo("{\"error\":\"Unauthorized\"}");
+        HttpResponse<String> list = getRaw("/api/v1/workflows");
+        assertThat(list.statusCode()).isEqualTo(200);
     }
 
     @Test

@@ -2,9 +2,9 @@
 
 A Java 21 / Spring Boot 4.1 workflow engine. The product aim is a **production-ready Temporal clone**: event-sourced history, deterministic replay of workflow code, task-queue matching, durable timers, signals, query handlers, and worker SDKs.
 
-The code through Phase 7 is the current-state core of that system. It coordinates a linear e-commerce **ORDER** saga (create order → reserve inventory → process payment → create shipment → send notification) and stores *where the saga is now* in PostgreSQL. Each transition commits before the next activity and appends a history event in that same transaction. Workflow code is not replayed in this revision.
+It coordinates a linear e-commerce **ORDER** saga (create order → reserve inventory → process payment → create shipment → send notification). Since Phase 14 the execution's **history** in `workflow_event` is the source of truth, and the decisions are made by a worker that replays that history.
 
-**Current stage: Phase 13.** The history log is `workflow_event`. `GET` still reads the instance and step rows. The engine and one worker process, plus Postgres, a separate worker Postgres, and Kafka. The worker runs each canned stub once per attempt. A forward failure after completed steps walks those steps backward and ends `COMPENSATED`. A failure with nothing to undo stays `FAILED`. The stubs are still canned JSON.
+**Current stage: Phase 14 (workflow tasks).** The engine schedules a *workflow task* whenever the workflow must decide. The worker replays the history through deterministic decision code (`OrderWorkflowDecider`) and returns commands: schedule an activity, complete the workflow, or fail it. The engine appends a command only if it matches recorded history or extends it. A command that disagrees fails that workflow task and appends nothing for it. The instance and step rows that `GET` reads are a projection updated in the same transaction as each event. The engine and one worker process run beside Postgres, a separate worker Postgres, and Kafka. The worker runs each canned stub once per attempt. A forward failure after completed activities compensates them newest first and ends `COMPENSATED`. A failure with nothing to undo ends `FAILED`. The stubs are still canned JSON.
 
 The design contract is [`docs/architecture.md`](docs/architecture.md). Agent rules are in [`AGENTS.md`](AGENTS.md). The class-by-class path from `POST /api/v1/workflows` is in [`engine/code-flow.md`](engine/code-flow.md).
 
@@ -23,11 +23,12 @@ The design contract is [`docs/architecture.md`](docs/architecture.md). Agent rul
 9. [Scenarios](#scenarios)
 10. [What changed in Phase 2](#what-changed-in-phase-2)
 11. [What changed in Phase 3](#what-changed-in-phase-3)
-12. [Current code vs the end goal](#current-code-vs-the-end-goal)
-13. [HTTP contract](#http-contract)
-14. [Configuration](#configuration)
-15. [Tests](#tests)
-16. [Roadmap](#roadmap)
+12. [What changed in Phase 14](#what-changed-in-phase-14)
+13. [Current code vs the end goal](#current-code-vs-the-end-goal)
+14. [HTTP contract](#http-contract)
+15. [Configuration](#configuration)
+16. [Tests](#tests)
+17. [Roadmap](#roadmap)
 
 ---
 
@@ -112,13 +113,14 @@ There is no XA / two-phase commit between those domains.
 ```
 distributed-workflow-engine/     Maven aggregator; imports Spring Boot 4.1 BOM
   engine-api/                    JDK-only contracts (no Spring, JPA, Jackson, Lombok)
-  engine/                        Spring Boot app: HTTP, admission, executor, scanner, stubs, JPA
-  docker-compose.yml             Postgres 16 only
+  engine/                        Spring Boot app: HTTP, admission, history, command matching, scanner, poller, JPA
+  worker/                        Spring Boot app: ORDER decider, activity stubs, its own Postgres for finished attempts
+  docker-compose.yml             Postgres, worker Postgres, Kafka, engine, worker
   docs/architecture.md           Design contract
   AGENTS.md                      Rules for humans and coding agents
 ```
 
-**`engine-api`** (`com.workflowengine.api`): `WorkflowStatus`, `StepStatus`, `StartWorkflowCommand`, `WorkflowSnapshot`, `StepSnapshot`, `Activity`, `ActivityContext`, `ActivityResult`. The worker depends on this jar, never on `engine`. Kafka listeners receive those records; Spring Kafka writes the JSON.
+**`engine-api`** (`com.workflowengine.api`): `WorkflowStatus`, `StepStatus`, `StartWorkflowCommand`, `WorkflowSnapshot`, `StepSnapshot`, `Activity`, `ActivityContext`, `ActivityResult`, `ActivityCompletion`. `com.workflowengine.api.workflow` holds the workflow-task records: `WorkflowTask`, `HistoryEvent`, `HistoryEventType`, `WorkflowCommand` and its attributes, `WorkflowTaskCompletion`. The worker depends on this jar, never on `engine`. Spring Kafka writes the records as JSON.
 
 **`engine` package map:**
 
@@ -126,13 +128,15 @@ distributed-workflow-engine/     Maven aggregator; imports Spring Boot 4.1 BOM
 |---|---|
 | `com.workflowengine.web` | REST adapters. Not named `.api`. |
 | `com.workflowengine.application` | Admit, get, snapshots. Request-thread exceptions. |
-| `com.workflowengine.domain` / `definition` | `ORDER` graph, `RetryPolicy`. |
-| `com.workflowengine.worker` | Kafka listener and the five stub activities. |
-| `com.workflowengine.runtime` | `WorkflowExecutor`, `WorkflowDispatcher`, `RecoveryScanner`, `TimeoutPoller`. |
+| `com.workflowengine.domain` / `definition` | `ORDER` projection layout: forward names and their compensators. |
+| `com.workflowengine.history` | `WorkflowHistory` (append and read) and `WorkflowProjection` (event → rows). |
+| `com.workflowengine.runtime` | `WorkflowExecutor`, `CommandMatcher`, `WorkflowDispatcher`, `RecoveryScanner`, `TimeoutPoller`, Kafka publisher and listeners. |
 | `com.workflowengine.persistence` | JPA entities and Spring Data. |
-| `com.workflowengine.config` | Task executor, clock, daemon scheduler. |
+| `com.workflowengine.config` | Task executor, clock, daemon scheduler, Kafka error handling. |
 
-`WorkflowExecutor` must not import the worker package. It publishes a task and applies the result.
+**`worker`**: `com.workflowengine.worker.workflow` (`WorkflowTaskListener`, `OrderWorkflowDecider`), `TaskListener` and the stub activities, `idempotency` (finished attempts).
+
+The engine's `runtime` and `history` classes must not reference the worker module. They append history, publish tasks, and accept commands.
 
 ---
 
@@ -152,21 +156,23 @@ Do not put `@Transactional` on `StartWorkflowService.start` or `WorkflowExecutor
 
 `idempotencyKey` is **required** (1–128 characters). Unique index `uq_workflow_instance_idempotency_key`. Concurrent POSTs: one INSERT wins and submits the executor; the loser reloads and returns `200`. The `200` path **must not** submit the executor (Phase 2 recovery is what continues a leftover, not a retry POST).
 
+### Workflow task (Phase 14)
+
+A workflow task asks the worker "what next?". The engine appends `WORKFLOW_TASK_SCHEDULED` after admission, after each activity result or timeout, and after a failed or timed-out workflow task. At most one is outstanding per execution. Its identity is `(workflowId, scheduledEventId, attempt)`. The worker replays the history from the beginning and returns every command it issues. `CommandMatcher` checks that command `i` matches recorded command event `i` (`ACTIVITY_SCHEDULED` by name, `WORKFLOW_COMPLETED`, `WORKFLOW_FAILED`) and appends only the commands past them. A mismatch is non-determinism: the engine appends `WORKFLOW_TASK_FAILED` and a retry, and nothing for the commands.
+
 ### Leftover
 
-Committed state left after a crash or a lost submit:
+Committed state that nothing is currently acting on:
 
 | Leftover | Meaning |
 |---|---|
-| Instance `PENDING`, all steps `PENDING` | Admit committed; first step-start never ran (or submit was lost). |
-| Instance `RUNNING`, one step `RUNNING` | Crash during invoke after the step-start commit. |
-| Instance `FAILED` | Terminal. Not retried. A timeout is this status with error `TIMED_OUT`. |
+| Workflow task outstanding, never published or never answered | Recovery republishes it after a restart. The workflow-task timeout retries it with the next attempt. |
+| Activity `RUNNING`, worker never answered | Republished at the same attempt after `next_attempt_at`. The deadline records `ACTIVITY_TIMED_OUT`. |
+| Instance `FAILED` / `COMPENSATED` / `COMPLETED` | Terminal. Not retried. |
 
 ### Optimistic locking
 
-JPA `@Version` on `workflow_instance.version` is the **only** incrementer. Do not write `version = version + 1` in SQL. Happy-path terminal (no crash) is **`version = 10`**.
-
-Mid-step complete transactions do not change instance status, so they use `LockModeType.OPTIMISTIC_FORCE_INCREMENT` still to bump version.
+JPA `@Version` on `workflow_instance.version` is the **only** incrementer. Do not write `version = version + 1` in SQL. Every append transaction locks the instance row (`SELECT … FOR UPDATE`) and changes `last_event_id`, so `version` rises by exactly one per transaction. Happy-path terminal (no crash) is **`version = 11`**. `failAt=CREATE_ORDER` ends `FAILED` at 3. `failAt=PROCESS_PAYMENT` ends `COMPENSATED` at 11.
 
 ### Inter-step I/O
 
@@ -180,35 +186,29 @@ Demo failure injection on stubs only. If input JSON contains `"failAt":"PROCESS_
 
 Re-invoking a leftover `RUNNING` step can run the stub a second time when that attempt is not stored yet. Phase 6 stores a finished attempt in the worker database, so a later delivery of the same attempt does not execute again. A crash during execute, before that row commits, can still run twice. Phase 2 makes **progress** after crash.
 
-### Step timeout (Phase 3)
+### Timeouts (Phase 3, Phase 14)
 
-Each ORDER step has a 5-minute per-attempt deadline (`OrderWorkflowDefinition.STEP_TIMEOUT`). Step-start and running-resume store it on `workflow_step.deadline_at` using the engine `Clock`, not PostgreSQL `now()`.
+Each ORDER activity has a 5-minute start-to-close timeout (`OrderWorkflowDecider.ACTIVITY_TIMEOUT`). It travels on the schedule command, and the projection stores it on `workflow_step.deadline_at` using the engine `Clock`. A workflow task has its own deadline (`workflow.workflow-task.timeout-ms`, default 10 s) on `workflow_instance.workflow_task_deadline_at`.
 
-`TimeoutPoller` loads `RUNNING` instances on startup and every `workflow.timeout.interval-ms`. A due deadline commits step and instance `FAILED` with error `TIMED_OUT`. `attempt` does not increase. The activity is not called again. Later steps stay `PENDING`.
+`TimeoutPoller` loads open instances on startup and every `workflow.timeout.interval-ms`. A due activity deadline appends `ACTIVITY_TIMED_OUT` with error `TIMED_OUT`. `attempt` does not increase and the activity is not called again. The decider treats the timeout as a failure: it fails the workflow, or compensates first. A due workflow-task deadline appends `WORKFLOW_TASK_TIMED_OUT` and a new task with the next attempt. A late answer to the old attempt is discarded.
 
-The poller does not submit through `WorkflowDispatcher`. That inflight set would skip a workflow whose stub is still inside `execute`. The stub is not interrupted. If it returns success afterward, the completion is discarded and the walk stops.
-
-A crash leftover whose deadline is already due fails the same way. Timeout wins over another attempt and over `RETRY_EXHAUSTED`. `FAILED` stays terminal. There is no `TIMED_OUT` status value.
+The poller does not submit through `WorkflowDispatcher`. The stub is not interrupted. If it returns afterward, its result is discarded.
 
 ---
 
 ## Named transactions
 
-Do not number them TX1/TX2. Names describe the unit of work:
+Each transaction locks the instance row, appends one or more history events, applies them to the projection, and commits. Tasks it scheduled are published only after the commit.
 
-| Name | Writes | Then |
+| Name | Appends | Then |
 |---|---|---|
-| **Admit** | Instance `PENDING`, `version=0`, five steps `PENDING`, `attempt=0` | HTTP may return `201`. Only the INSERT winner submits the executor. |
-| **First step-start** | First step `RUNNING`, `attempt=1`, `started_at=now()`, `deadline_at` from the engine clock; instance `RUNNING`, `current_step=CREATE_ORDER`; `version` 0→1 | **Commit. Then** invoke. |
-| **Step-start** | Later step `RUNNING`, `attempt++`, `started_at=now()`, `deadline_at` refreshed; instance `current_step` updated; `version` +1 | **Commit. Then** invoke. |
-| **Mid-step complete** | Step `COMPLETED`, `output_json`, `completed_at=now()`; instance status unchanged; `version` +1 | Next step-start. |
-| **Workflow-complete** | Last step `COMPLETED` **and** instance `COMPLETED` in **one** commit; instance `output_json` = last step output | Stop. |
-| **Step-fail** | Step and instance `FAILED` in one commit; instance `output_json=null`; later steps stay `PENDING`. Timeout uses this transaction with error `TIMED_OUT` and does not increment `attempt`. | Stop. A write is skipped when the step is no longer `RUNNING`. |
-| **Running-resume** (Phase 2) | Leftover `RUNNING` step still inside `deadline_at`: `attempt++`, refresh `deadline_at`, `@Version` bump. If `deadline_at` is due, this transaction is a step-fail (`TIMED_OUT`) instead. | **Commit. Then** invoke again, unless the deadline was due. |
+| **Admit** | `WORKFLOW_ADMITTED`, `WORKFLOW_TASK_SCHEDULED(1)`. Instance `PENDING`, `version=0`, five steps `PENDING`, `attempt=0` | HTTP may return `201`. Only the INSERT winner submits the executor, which publishes the workflow task. |
+| **Workflow-task accept** | `WORKFLOW_TASK_COMPLETED`, one event per new command (`ACTIVITY_SCHEDULED`, `WORKFLOW_COMPLETED`, `WORKFLOW_FAILED`), and a follow-up task if a result arrived after the task was scheduled | Publish the new activity tasks and the follow-up task. |
+| **Workflow-task reject** | `WORKFLOW_TASK_FAILED` (`NON_DETERMINISTIC`, `BAD_COMMAND`, or `WORKER_FAILURE`) and `WORKFLOW_TASK_SCHEDULED(attempt+1)` | Publish the retry after its backoff. |
+| **Activity result** | `ACTIVITY_COMPLETED` or `ACTIVITY_FAILED`, then `WORKFLOW_TASK_SCHEDULED(1)` if none is outstanding | Publish the workflow task. |
+| **Timeout** | `ACTIVITY_TIMED_OUT` and/or `WORKFLOW_TASK_TIMED_OUT` with a retry, then a workflow task if none is outstanding | Publish the workflow task. |
 
-Fold instance `PENDING→RUNNING` into first step-start. Do not add a separate instance-only `RUNNING` transaction.
-
-Last-step complete and instance complete share one transaction so you never get instance `RUNNING` + all steps `COMPLETED`.
+The instance goes `PENDING→RUNNING` when its first activity is scheduled. The last activity result and the close are now two transactions: an instance `RUNNING` with all five steps `COMPLETED` is legal while the closing workflow task is outstanding.
 
 ---
 
@@ -219,6 +219,9 @@ Flyway only. `spring.jpa.hibernate.ddl-auto=none`. Migrations:
 - `V1__init.sql` — instance + step tables, unique keys, status index, `updated_at` trigger.
 - `V2__step_next_attempt_at.sql` — Phase 2: `workflow_step.next_attempt_at` and a partial index.
 - `V3__step_deadline_at.sql` — Phase 3: `workflow_step.deadline_at` and a partial index.
+- `V4__compensation_status.sql` — Phase 7: `COMPENSATING` / `COMPENSATED` statuses.
+- `V5__workflow_event.sql` — Phase 13: the append-only `workflow_event` history.
+- `V6__workflow_tasks.sql` — Phase 14: event `scheduled_event_id`, `payload_json`, `timeout_ms`; instance `last_event_id` and the outstanding workflow task (`workflow_task_scheduled_event_id`, `_attempt`, `_dispatch_at`, `_deadline_at`); step `scheduled_event_id`.
 
 JSON is `JSONB`. `started_at`, `completed_at`, `created_at`, and `updated_at` are `TIMESTAMPTZ` assigned by PostgreSQL (`now()`). `next_attempt_at` and `deadline_at` are written from the engine `Clock`. Tests must not assert equality with `Instant.now()` from the JVM.
 
@@ -234,7 +237,7 @@ JSON is `JSONB`. `started_at`, `completed_at`, `created_at`, and `updated_at` ar
 | `output_json` | Last-step output on `COMPLETED`; otherwise `NULL`. |
 | `current_step` | `NULL` if never started; running/last/failed step name otherwise. |
 | `idempotency_key` | Required, unique, 1–128 chars. |
-| `version` | JPA `@Version`. Happy path ends at 10. |
+| `version` | JPA `@Version`. Happy path ends at 11. |
 | `error` | Copy of failed step error. |
 | `created_at` / `updated_at` | DB clock. `updated_at` is a `BEFORE UPDATE` trigger. |
 
@@ -270,10 +273,6 @@ After first step-start, then invoke, then mid-step complete, … through workflo
 
 See [Happy-path state table](#happy-path-state-table). Each line is one committed transaction touching the instance row (`version` +1).
 
-### How rows change (Phase 2 resume of `RUNNING`)
-
-Crash after first step-start (`version=1`, step 0 `RUNNING`, `attempt=1`). Scanner submits. Executor **running-resume**: `attempt` 1→2, `version` 1→2, then invoke, then mid-step complete (`version=3`). Later steps follow the usual table. Terminal version is **greater than 10**.
-
 ---
 
 ## Step-by-step code flow
@@ -292,51 +291,37 @@ Diagrams of the same path, with the class that owns each decision, are in [`engi
 
 `WorkflowDispatcher` puts the id in an in-memory inflight set and runs `WorkflowExecutor.run` on `workflowTaskExecutor` (`workflow-*` daemon threads). If the id is already inflight, submit is a no-op (scanner vs admission race).
 
-### B. Executor walk (workflow thread)
+### B. Workflow-task loop (workflow thread, Kafka listener threads)
 
-`WorkflowExecutor.execute`:
+1. `WorkflowExecutor.run` reads the outstanding workflow task and publishes a `WorkflowTask` on `workflow.tasks`. The task carries the history up to its own scheduled event. `run` appends nothing.
+2. The worker's `WorkflowTaskListener` runs `OrderWorkflowDecider`, which replays: for each forward activity it issues a schedule command, and stops at the first one without a result. If all succeeded, it completes with the last output. If one failed or timed out, it schedules `COMPENSATE_*` for the completed ones, newest first, then fails. The completion goes to `workflow.task.results`.
+3. `WorkflowTaskResultListener` calls `onWorkflowTaskCompleted`. Under the row lock, a completion that does not name the outstanding task and attempt is discarded. `CommandMatcher` accepts or rejects. Accepted new commands are appended, then activity tasks are published on `activity.tasks`.
+4. The worker's `TaskListener` runs the stub (or returns the stored result for that attempt) and publishes `ActivityCompletion` on `activity.results`.
+5. `ActivityResultListener` calls `onActivityResult`: a result for an attempt that is no longer `RUNNING` is discarded. Otherwise the result is appended and a workflow task is scheduled, and the loop goes back to step 1.
 
-1. Load type, `definition_version`, and `input_json` once (**seed**). Every activity gets that same input.
-2. Resolve `OrderWorkflowDefinition` (five `StepDefinition`s, default `RetryPolicy` maxAttempts=3, backoff=0, timeout 5 minutes).
-3. One step per `run`:
-   - Instance `COMPLETED` / `FAILED`, or a step already `FAILED` → stop.
-   - Next `PENDING` step → **step-start** (`RUNNING`, `attempt++`, `started_at=now()`, `deadline_at`, `next_attempt_at` = now + republish delay), then **publish** `activity.tasks`. The engine returns. It waits for the broker ack, not for the worker.
-   - `RUNNING` and `deadline_at` due → **step-fail** `TIMED_OUT`. Do not publish.
-   - `RUNNING` and `next_attempt_at` still in the future → stop.
-   - `RUNNING` and due for republish → publish the same `attempt` again. Do not increment it.
-4. The worker runs the stub. Lookup miss → result `UNKNOWN_ACTIVITY`. Thrown exception → `ACTIVITY_EXCEPTION`. `failAt` applies only in the worker's test profile.
-5. The engine consumes `activity.results`:
-   - Step no longer `RUNNING`, or the attempt does not match → skip the write.
-   - `success=false` → **step-fail**, stop.
-   - Last step success → **workflow-complete** (step + instance `COMPLETED` together).
-   - Otherwise → **mid-step complete**, then `run` again to start the next step.
-
-Infrastructure failures on `run` are logged and stop. They do **not** mark the step `FAILED`. A result-listener failure other than an optimistic-lock loss is retried by Kafka. `GET` still returns 200 with the leftover. The scanner republishes a due `RUNNING` step that is still inside its deadline. The timeout poller fails one that is not.
+Infrastructure failures on `run` are logged and stop. Listener failures propagate, so Kafka redelivers, and the redelivery is checked again against committed history. `GET` still returns 200 with the leftover.
 
 ### C. `GET /api/v1/workflows/{id}` (request thread)
 
 `GetWorkflowService` loads the instance with steps (`ORDER BY position`). Missing id → 404. Leftovers (`PENDING` / `RUNNING` / `FAILED`) are returned as-is. Executor-thread failures are never HTTP 500 on GET.
 
-### D. Recovery scanner (Phase 2)
+### D. Recovery scanner (Phase 2, Phase 14)
 
 `RecoveryScanner`:
 
 - Runs once on `ApplicationReadyEvent` and every `workflow.recovery.interval-ms` (default 2000).
-- `SELECT` instances with status `PENDING` or `RUNNING` (`idx_workflow_instance_status`).
-- Due **PENDING**: all steps still `PENDING` → `dispatcher.submit`.
-- Due **RUNNING**: a `RUNNING` step with `next_attempt_at` null or ≤ now → `dispatcher.submit`.
-- Never selects `FAILED` or `COMPLETED`.
+- Selects open instances (`PENDING`, `RUNNING`, `COMPENSATING`) and reads each history. The outstanding task is the newest `WORKFLOW_TASK_SCHEDULED` that nothing answered.
+- Submits when that task is due and this process has not published it, or when a `RUNNING` activity's `next_attempt_at` is due inside its deadline.
+- The executor remembers in memory which tasks it published. After a crash that record is empty, so the startup pass republishes every outstanding workflow task (lost-task recovery).
+- Skips with WARN an open execution admitted before Phase 14 (no workflow-task events). Never selects terminal instances.
 
-Same-process duplicates: dispatcher inflight set. After a process crash the set is empty, so leftovers submit again. A due `deadline_at` is not submitted; the timeout poller fails that step. If a submit is already queued and the deadline elapses before resume, the executor writes `TIMED_OUT` instead of invoking.
-
-### E. Timeout poller (Phase 3)
+### E. Timeout poller (Phase 3, Phase 14)
 
 `TimeoutPoller`:
 
-- Runs once on `ApplicationReadyEvent` and every `workflow.timeout.interval-ms` (default 2000). The interval is the poll period, not the step timeout.
-- Loads `RUNNING` instances. A `RUNNING` step with `deadline_at <=` the engine clock is failed in place (`FAILED`, error `TIMED_OUT`).
-- Does not call `WorkflowDispatcher`, so an in-flight `execute` cannot hide the row. The stub keeps running until it returns; the later complete or fail write is skipped.
-- `workflow.timeout.enabled=false` stops this scan only. Running-resume still fails an already-due leftover.
+- Runs once on `ApplicationReadyEvent` and every `workflow.timeout.interval-ms` (default 2000).
+- A due activity `deadline_at` appends `ACTIVITY_TIMED_OUT`. A due `workflow_task_deadline_at` appends `WORKFLOW_TASK_TIMED_OUT` and a retry.
+- Does not call `WorkflowDispatcher`.
 
 ---
 
@@ -344,21 +329,20 @@ Same-process duplicates: dispatcher inflight set. After a process crash the set 
 
 `N` is instance `version` **after** the commit. No crash.
 
-| Event | Instance | Step that changed | `version` | `current_step` |
-|---|---|---|---|---|
-| Admit | `PENDING` | five × `PENDING`, `attempt=0` | 0 | `NULL` |
-| Start step 1 | `RUNNING` | `CREATE_ORDER` `RUNNING` `attempt=1` | 1 | `CREATE_ORDER` |
-| Complete step 1 | `RUNNING` | `CREATE_ORDER` `COMPLETED` | 2 | `CREATE_ORDER` |
-| Start step 2 | `RUNNING` | `RESERVE_INVENTORY` `RUNNING` | 3 | `RESERVE_INVENTORY` |
-| Complete step 2 | `RUNNING` | `RESERVE_INVENTORY` `COMPLETED` | 4 | `RESERVE_INVENTORY` |
-| Start step 3 | `RUNNING` | `PROCESS_PAYMENT` `RUNNING` | 5 | `PROCESS_PAYMENT` |
-| Complete step 3 | `RUNNING` | `PROCESS_PAYMENT` `COMPLETED` | 6 | `PROCESS_PAYMENT` |
-| Start step 4 | `RUNNING` | `CREATE_SHIPMENT` `RUNNING` | 7 | `CREATE_SHIPMENT` |
-| Complete step 4 | `RUNNING` | `CREATE_SHIPMENT` `COMPLETED` | 8 | `CREATE_SHIPMENT` |
-| Start step 5 | `RUNNING` | `SEND_NOTIFICATION` `RUNNING` | 9 | `SEND_NOTIFICATION` |
-| Complete step 5 | **`COMPLETED`** | `SEND_NOTIFICATION` `COMPLETED`; instance `output_json` = last output | **10** | `SEND_NOTIFICATION` |
+| Transaction | Instance | What changed | `version` |
+|---|---|---|---|
+| Admit | `PENDING` | five × `PENDING`; events 1–2 | 0 |
+| Accept task 1 | `RUNNING` | `CREATE_ORDER` scheduled (`RUNNING`, `attempt=1`) | 1 |
+| Result | `RUNNING` | `CREATE_ORDER` `COMPLETED`; task 2 scheduled | 2 |
+| Accept task 2 / result | `RUNNING` | `RESERVE_INVENTORY` | 3 / 4 |
+| Accept task 3 / result | `RUNNING` | `PROCESS_PAYMENT` | 5 / 6 |
+| Accept task 4 / result | `RUNNING` | `CREATE_SHIPMENT` | 7 / 8 |
+| Accept task 5 / result | `RUNNING` | `SEND_NOTIFICATION` | 9 / 10 |
+| Accept task 6 | **`COMPLETED`** | `WORKFLOW_COMPLETED`; instance `output_json` = last output | **11** |
 
-`failAt=PROCESS_PAYMENT`: versions 0..5, then step-fail → instance `FAILED`, `version=6`, `current_step=PROCESS_PAYMENT`. Steps 0–1 `COMPLETED`, step 2 `FAILED`, steps 3–4 `PENDING`.
+`failAt=CREATE_ORDER`: schedule (1), failure (2), the decider fails the workflow (3) → `FAILED`, steps 1–4 `PENDING`.
+
+`failAt=PROCESS_PAYMENT`: three forward rounds (6), `COMPENSATE_RESERVE_INVENTORY` and `COMPENSATE_CREATE_ORDER` rounds (10), close (11) → `COMPENSATED`. Compensation rows appear when they are scheduled.
 
 ---
 
@@ -366,7 +350,7 @@ Same-process duplicates: dispatcher inflight set. After a process crash the set 
 
 ### 1. Happy path
 
-`POST` → 201 admit snapshot → poll `GET` → `COMPLETED`, `version=10`, five `COMPLETED` steps, `attempt=1` each, instance output equals last step output.
+`POST` → 201 admit snapshot → poll `GET` → `COMPLETED`, `version=11`, five `COMPLETED` steps, `attempt=1` each, instance output equals last step output.
 
 ### 2. Idempotent retry
 
@@ -374,37 +358,37 @@ Same `idempotencyKey` again → 200, same id, no second executor. If the first r
 
 ### 3. Forced failure
 
-`"failAt":"PROCESS_PAYMENT"` → `FAILED` at payment. `"failAt":"CREATE_ORDER"` → first step fails, rest `PENDING`. Unknown `failAt` → all succeed.
+`"failAt":"PROCESS_PAYMENT"` → payment fails, the two completed activities are compensated, `COMPENSATED` at `version=11`. `"failAt":"CREATE_ORDER"` → first activity fails, nothing to undo, `FAILED` at `version=3`. Unknown `failAt` → all succeed.
 
 ### 4. Validation / limits
 
 Unknown `type` or missing key → 400. Unknown id → 404. Body > 64 KB → 413. Error JSON is generic (`Bad Request`, …). No SQL in the body.
 
-### 5. Crash after admit, before first step-start (Phase 2)
+### 5. Lost workflow task (Phase 14)
 
-Leftover: instance `PENDING`, all steps `PENDING`. Client retries POST → 200 + id, **does not** submit. On process start, scanner submits. Saga runs as a normal first start (`attempt=1`, terminal `version=10`).
+Admission committed `WORKFLOW_TASK_SCHEDULED` but the task never reached a worker. Client retries POST → 200 + id, **does not** submit. On the next process start, the recovery scanner reads history, finds the outstanding task, and publishes it. The saga completes at `version=11`.
 
-### 6. Crash during invoke (Phase 2)
+### 6. Crash during an activity (Phase 2, Phase 6)
 
-Leftover: instance `RUNNING`, one step `RUNNING`, `attempt=1`. Restart → scanner submits → running-resume `attempt=2` → invoke again → complete. First step ends with `attempt=2`. Terminal `version` > 10.
+Leftover: instance `RUNNING`, one step `RUNNING`, `attempt=1`. A new engine republishes that activity task at the **same** attempt. The worker returns the stored result if the attempt already finished, so the stub runs once and the saga finishes at `version=11`.
 
-A second JDBC connection can see `RUNNING` **while** `execute` is still blocked (commit-before-invoke). That is required; inserting a `RUNNING` row by hand is not a substitute for the automated test.
+A second JDBC connection can see `RUNNING` **while** `execute` is still blocked (commit-before-publish). That is required; inserting a `RUNNING` row by hand is not a substitute for the automated test.
 
 ### 7. Failed workflow after restart (Phase 2)
 
 `FAILED` stays `FAILED`. Scanner does not select it. Stub invocation count does not increase.
 
-### 8. Poison / retry cap (Phase 2)
+### 8. Workflow task timeout and non-determinism (Phase 14)
 
-Default `maxAttempts=3`. First start uses attempt 1. Each running-resume increments. If the next attempt would be 4, the executor writes `RETRY_EXHAUSTED` and **step-fail**. That `FAILED` is then left alone.
+A workflow task that is not answered before its deadline is timed out and rescheduled with the next attempt, after a backoff. A completion whose commands disagree with history is rejected (`NON_DETERMINISTIC`), and nothing is appended for its commands. Neither failure ends the execution; it waits for a worker that decides correctly. The Phase 2 retry cap (`RetryPolicy`, `RETRY_EXHAUSTED`) is removed; per-activity retry policy is Phase 23.
 
 ### 9. Executor-thread infrastructure failure
 
 Persistence or `@Version` conflict on the `workflow-*` thread: log ERROR, stop, do not mark `FAILED`. GET is 200 with leftover. Scanner may submit again if the deadline is still in the future.
 
-### 10. Step timeout (Phase 3)
+### 10. Activity timeout (Phase 3)
 
-`CREATE_ORDER` is blocked inside `execute` (`RUNNING`, `attempt=1`, `version=1`, `deadline_at` set). A poller pass before the deadline changes nothing. Move the engine clock past `deadline_at` and scan again: instance `FAILED`, error `TIMED_OUT`, attempt stays 1, later steps `PENDING`, `version=2`. Release the stub. The late success does not overwrite `FAILED` and does not start `RESERVE_INVENTORY`.
+`CREATE_ORDER` is blocked inside `execute` (`RUNNING`, `attempt=1`, `version=1`, `deadline_at` set). A poller pass before the deadline changes nothing. Move the engine clock past `deadline_at` and scan again: `ACTIVITY_TIMED_OUT` is appended, and the decider fails the workflow: `FAILED`, error `TIMED_OUT`, attempt stays 1, later steps `PENDING`, `version=3`. Release the stub. The late success is discarded and does not start `RESERVE_INVENTORY`.
 
 Restart after the deadline has passed: the new process does not invoke the stub again. `attempt` stays 1.
 
@@ -451,15 +435,34 @@ A null `deadline_at` never times out. Rows that were already `RUNNING` when `V3`
 
 ---
 
+## What changed in Phase 14
+
+| Area | Phase 13 | Phase 14 |
+|---|---|---|
+| Who decides the next step | `WorkflowExecutor` walking step rows | Worker `OrderWorkflowDecider`, replaying history |
+| Source of truth | Instance and step rows; history written beside them | History; rows are a projection of it |
+| Events | Step-level (`STEP_STARTED`, …) | `WORKFLOW_TASK_*`, `ACTIVITY_*`, `WORKFLOW_COMPLETED` / `FAILED` |
+| Topics | `activity.tasks`, `activity.results` | Plus `workflow.tasks`, `workflow.task.results` |
+| Compensation | Engine inserted all `COMPENSATE_*` rows on failure | Decider schedules each compensation; its row appears then |
+| Terminal versions | 10 / 2 / 10 | 11 / 3 / 11 |
+| Lost work | Scanner republished from rows | Scanner republishes the outstanding workflow task from history; workflow-task timeout retries |
+| Schema | `V5` | `V6__workflow_tasks.sql` |
+
+**Unchanged on purpose:** REST paths and `GET` body shape, admit snapshot (`201` still `PENDING`/`version=0`), activity topics, Phase 6 attempt dedupe, `failAt` only in the worker's `test` profile, stubs still canned JSON.
+
+An execution still open from Phase 13 code has no workflow-task history and is not resumed. Drop the local volume (`docker compose down -v`) when upgrading.
+
+---
+
 ## Current code vs the end goal
 
 The **end goal** is a production-ready Temporal clone: history, deterministic replay, task-queue matching, and worker SDKs. Phases 1–7 are the current-state core. The clone roadmap starts at Phase 13 (history log), then workflow tasks, matching, a Java workflow SDK, and history-backed timers, signals, and queries. Phases 8 and 9 are optional current-state work and are not that path.
 
-Postgres is the source of truth for the current rows. From Phase 13 the source of truth for replay is the history, and those rows are a projection. Kafka carries tasks until matching (Phase 15) replaces that dispatch model.
+Since Phase 14 the history in Postgres is the source of truth, and the instance and step rows are a projection. Kafka carries workflow and activity tasks until matching (Phase 15) replaces that dispatch model with task queues and task tokens.
 
 ### Topology
 
-| Concern | Now (Phase 5) | Later |
+| Concern | Now (Phase 14) | Later |
 |---|---|---|
 | Processes | Engine JVM + one worker JVM | Optional split into service-owned workers (Phase 8). |
 | Compose | Postgres + Kafka | No five microservices. |
@@ -468,22 +471,21 @@ Postgres is the source of truth for the current rows. From Phase 13 the source o
 
 ### How a step runs
 
-**Now (Phase 5):** commit-before-invoke is **dispatch-and-complete-later**.
+**Now (Phase 14):** commit-before-publish, with the decision in the worker.
 
-1. Engine commits step `RUNNING`.
-2. Engine publishes a task (persist-then-publish; no outbox).
-3. Engine thread returns. It does not wait for the worker.
-4. Worker executes the activity.
-5. Worker publishes a result keyed by `(workflowId, step, attempt)`.
-6. Engine result consumer applies the mid-step complete, workflow-complete, or step-fail transaction.
+1. Engine commits `WORKFLOW_TASK_SCHEDULED`, then publishes the workflow task.
+2. Worker replays history and returns commands.
+3. Engine commits `WORKFLOW_TASK_COMPLETED` and `ACTIVITY_SCHEDULED` (step `RUNNING`), then publishes the activity task. It does not wait for the worker.
+4. Worker executes the activity, or returns the stored result for that `(workflowId, step, attempt)`.
+5. Engine commits `ACTIVITY_COMPLETED` or `ACTIVITY_FAILED` with the next workflow task, and the loop repeats.
 
-**Now:** the worker skips execute when `(workflowId, step, attempt)` is already stored and publishes that result. The producer waits for the broker ack only. It does not wait for the activity result. An outbox can still replace the direct publish.
+The producer waits for the broker ack only. An outbox can still replace the direct publish.
 
 ### Recovery
 
 | Now | End goal |
 |---|---|
-| Scanner submits the executor, which republishes a due `RUNNING` task at the same attempt. Lost messages are recovered from the committed row. | From Phase 13 a lost task is recovered by reading history. Shard owners (Phase 21) append that history. |
+| Scanner reads history and republishes the outstanding workflow task, and a due `RUNNING` activity at the same attempt. | Shard owners (Phase 21) append that history. |
 | Inflight set is in-memory (one process) | Optional Phase 9 claims current-state rows. The clone uses one shard owner per execution history (Phase 21). |
 | `FAILED` is never retried, including error `TIMED_OUT` | Retry policy on `FAILED` can be turned on once backoff/`next_attempt_at` are used for that path. A distinct `TIMED_OUT` status waits until a phase branches on it. |
 
@@ -501,34 +503,31 @@ Postgres is the source of truth for the current rows. From Phase 13 the source o
 | Now | End goal |
 |---|---|
 | `POST` / `GET` one workflow. No list, cancel, signal, `?wait=`. | Signals and queries are Phase 17, recorded in history. `GET` of the projection is not a query handler. List and search are Phase 20. |
-| Linear `ORDER` in Java (`OrderWorkflowDefinition`). | Phase 16 moves ORDER into a deterministic workflow function. Branching is that code, not a step-row interpreter. Not BPMN, not a designer. |
+| ORDER is hand-written deterministic decision code in the worker (`OrderWorkflowDecider`). | Phase 16 moves ORDER into a workflow function on the Java SDK. Branching is that code, not a step-row interpreter. Not BPMN, not a designer. |
 | Activity records in `engine-api`. Spring Kafka serializes them as JSON on the topics. | Workers depend on `engine-api`, not on `engine`. |
 
 ### Data that stays vs data that appears later
 
-**Stays:** `workflow_instance` / `workflow_step` as current state. `@Version`. `definition_version`. `attempt`. `idx_workflow_instance_status`.
+**Stays:** `workflow_instance` / `workflow_step` as the projection `GET` reads. `@Version`. `definition_version`. `attempt`. `idx_workflow_instance_status`.
 
-**Already added:** `next_attempt_at`, `deadline_at`, `RetryPolicy` and `timeout` on `StepDefinition`.
+**Already added:** `next_attempt_at`, `deadline_at`, the `workflow_event` history (Phase 13), and the workflow-task columns (Phase 14).
 
-**Planned with the clone:** append-only history in Phase 13, which is the first reader of that log. Visibility index in Phase 20. Outbox only by replacing the direct publish path. `CANCELED` and a distinct `TIMED_OUT` status wait until a phase branches on them.
+**Planned with the clone:** Visibility index in Phase 20. Outbox only by replacing the direct publish path. `CANCELED` and a distinct `TIMED_OUT` status wait until a phase branches on them.
 
 ### Picture
 
 ```
-Now (Phase 5)
-  Client → Engine HTTP → admit commit → workflow-* thread → publish activity.tasks
-                         → worker → stub.execute → activity.results → engine complete/fail commit
-                         ↘ deadline_at due → TimeoutPoller → FAILED / TIMED_OUT (late result discarded)
-                         ↘ lost task, deadline still open → scanner republishes the same attempt
-                         ↘ deadline already due → FAILED / TIMED_OUT, no republish
+Now (Phase 14)
+  Client → Engine HTTP → admit commit (WORKFLOW_ADMITTED, WORKFLOW_TASK_SCHEDULED)
+      → workflow-* thread → workflow.tasks → worker decider replays history
+      → workflow.task.results → engine matches commands → commit → activity.tasks
+      → worker stub.execute (deduped per attempt) → activity.results → engine commit + next workflow task
+      ↘ workflow task unanswered → TimeoutPoller → WORKFLOW_TASK_TIMED_OUT, attempt + 1
+      ↘ activity deadline due → ACTIVITY_TIMED_OUT → decider fails or compensates
+      ↘ restart → scanner reads history, republishes the outstanding workflow task
 
-End goal (Phase 5–9, still current-state)
-  Client → Engine HTTP → admit commit
-       → Engine: RUNNING commit → Kafka task
-       → Worker: Activity.execute (idempotent from Phase 6)
-       → Kafka result → Engine: complete/fail commit
-       → crash leftover → scanner republishes RUNNING to Kafka (not in-process invoke)
-       → N engines: SKIP LOCKED claim; workers scaled independently
+Next (Phase 15)
+  Task queues and task tokens replace the per-kind topics; sticky workers keep a hot execution cached.
 ```
 
 If a sentence in this README and [`docs/architecture.md`](docs/architecture.md) disagree, the architecture doc wins.
@@ -578,9 +577,14 @@ workflow.recovery.enabled: true
 workflow.recovery.interval-ms: 2000
 workflow.timeout.enabled: true
 workflow.timeout.interval-ms: 2000
+workflow.workflow-task.timeout-ms: 10000
+workflow.workflow-task.retry-initial-backoff-ms: 1000
+workflow.workflow-task.retry-max-backoff-ms: 60000
+workflow.dispatch.workflow-tasks-topic: workflow.tasks
+workflow.dispatch.workflow-task-results-topic: workflow.task.results
 ```
 
-Set `workflow.recovery.enabled=false` only in tests that plant leftovers before a second process should resume them. `workflow.timeout.enabled=false` stops the poller only; a running-resume of an already-due step still writes `TIMED_OUT`.
+Set `workflow.recovery.enabled=false` only in tests that plant leftovers before a second process should resume them. `workflow.timeout.enabled=false` stops the poller only, including workflow-task timeouts.
 
 ---
 
@@ -599,13 +603,16 @@ Testcontainers starts its own `postgres:16`. You do not need Compose for tests.
 | Class | What it proves |
 |---|---|
 | `WorkflowApiTest` | HTTP admit snapshot, poll to terminal, idempotency, `failAt`, 400/404/413, Scalar UI |
-| `WorkflowExecutionTest` | Version 10, `failAt`, concurrent admit, blocked-stub admit snapshot |
+| `WorkflowExecutionTest` | Version 11, recorded history, `failAt`, concurrent admit, blocked-stub admit snapshot, replay of every accepted task reproduces the appended commands |
+| `WorkflowTaskTest` | Non-deterministic command fails the task and appends nothing; stale completions discarded; worker failure and bad command retried; follow-up task |
+| `CommandMatcherTest` | Match-or-extend rule without Spring |
 | `WorkflowDurabilityTest` | Second connection sees `RUNNING`; new engine republishes the same attempt |
-| `WorkflowRecoveryTest` | Never-started `PENDING` completes; `FAILED` not retried |
-| `WorkflowTimeoutTest` | Due deadline → `FAILED` / `TIMED_OUT`; late success discarded; restart does not re-invoke |
-| `WorkflowPersistenceTest` | Flyway v2, unique keys, `@Version` starts at 0 |
+| `WorkflowRecoveryTest` | Lost workflow task republished from history after restart; `FAILED` not retried |
+| `WorkflowTimeoutTest` | Activity deadline → `FAILED` / `TIMED_OUT`; late success discarded; restart does not re-invoke; unanswered workflow task retried with attempt 2 |
+| `WorkflowPersistenceTest` | Flyway v6, unique keys, `@Version` starts at 0 |
 | `BodySizeFilterTest` | 64 KB cap without Spring |
-| `WorkflowExecutorPackageTest` | Executor bytecode does not name the stub package |
+| `WorkflowExecutorPackageTest` | `runtime` and `history` bytecode does not name the worker module |
+| `OrderWorkflowDeciderTest` | ORDER replay: first task, extension, completion, compensation, determinism, unknown version |
 | `ActivityIdempotencyTest` | Second delivery of the same attempt does not execute; a restarted worker republishes the stored result |
 
 Manual leftover checks (SQL plant + restart) are described in the Phase 2 PR discussion; automated tests are the gate.
@@ -628,7 +635,7 @@ Manual leftover checks (SQL plant + restart) are described in the Phase 2 PR dis
 | 10, 12 | Withdrawn | See `docs/architecture.md`. |
 | 11 | Planned | Observability on the history service. |
 | 13 | Done | Append-only history log in `workflow_event`. |
-| 14 | Planned | Workflow tasks: a worker replays history and returns commands. |
+| 14 | Done | Workflow tasks: a worker replays history and returns commands. |
 | 15 | Planned | Matching: task queues, task tokens, sticky workers. |
 | 16 | Planned | Java workflow SDK. ORDER becomes a workflow function. |
 | 17 | Planned | Durable timers, signals, and query handlers. |

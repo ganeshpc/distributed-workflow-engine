@@ -7,11 +7,11 @@ import org.springframework.kafka.listener.CommonErrorHandler;
 import org.springframework.kafka.listener.DefaultErrorHandler;
 
 /**
- * Skips a Kafka record that is not an activity result.
+ * Skips a Kafka record that is not a result the engine understands.
  *
- * <p>The listener method receives {@code ActivityCompletion} only after
- * Jackson has deserialized the value. A value that is not that record is not
- * retried. Any other listener failure uses the container's default backoff,
+ * <p>The listener methods receive {@code ActivityCompletion} or
+ * {@code WorkflowTaskCompletion} only after Jackson has deserialized the value.
+ * A value that is not that record is not retried. Any other listener failure uses the container's default backoff,
  * then this handler logs it and commits the offset.
  *
  * <p>Process-wide singleton. Runs on the Kafka listener thread.

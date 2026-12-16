@@ -12,11 +12,12 @@ import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 import java.time.Clock;
 
 /**
- * Executor used to run {@link com.workflowengine.runtime.WorkflowExecutor}
- * after the admit transaction commits.
+ * Pool that runs {@link com.workflowengine.runtime.WorkflowExecutor#run} (task
+ * publishing) after the admit transaction commits, plus the clock and scheduler.
  *
  * <p>Daemon threads, prefix {@code workflow-}. Shutdown does not wait for
- * in-flight sagas: leftovers stay in Postgres for the Phase 2 scanner.
+ * in-flight publishes: outstanding tasks stay recorded in history for the
+ * recovery scanner.
  * Enables scheduling for {@link com.workflowengine.runtime.RecoveryScanner}
  * and {@link com.workflowengine.runtime.TimeoutPoller}.
  */
@@ -43,7 +44,8 @@ public class WorkflowExecutionConfig {
     }
 
     /**
-     * Clock used for {@code next_attempt_at} and {@code deadline_at}. Tests replace
+     * Clock used for {@code next_attempt_at}, {@code deadline_at}, and the
+     * workflow-task dispatch time and deadline. Tests replace
      * it by registering a {@code Clock} bean before this configuration is processed.
      *
      * @return UTC system clock when no other {@code Clock} bean exists

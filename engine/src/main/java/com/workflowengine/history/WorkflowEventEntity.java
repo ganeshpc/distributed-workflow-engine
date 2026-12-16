@@ -2,6 +2,7 @@ package com.workflowengine.history;
 
 import com.workflowengine.api.StepStatus;
 import com.workflowengine.api.WorkflowStatus;
+import com.workflowengine.api.workflow.HistoryEventType;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
@@ -13,6 +14,7 @@ import lombok.AccessLevel;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
+import org.hibernate.annotations.ColumnTransformer;
 import org.hibernate.annotations.Generated;
 import org.hibernate.generator.EventType;
 
@@ -20,8 +22,15 @@ import java.time.Instant;
 import java.util.UUID;
 
 /**
- * One append-only row in {@code workflow_event}. The projection tables are
- * updated in the same transaction. Rows are never updated.
+ * One append-only row in {@code workflow_event}, the source of truth for an
+ * execution since Phase 14. The projection tables are updated in the same
+ * transaction. Rows are never updated or deleted.
+ *
+ * <p>{@code instanceStatus} and {@code stepStatus} record the projection after
+ * this event was applied. They are a convenience for reading the log; replay
+ * uses only the event type, references, payload, error, and timeout, which
+ * {@link WorkflowHistory#toApi} copies into a
+ * {@link com.workflowengine.api.workflow.HistoryEvent}.
  *
  * <p>{@code created_at} is assigned by PostgreSQL. Callers must not compare it
  * to {@code Instant.now()}. The type is not thread-safe; it lives in one
@@ -50,7 +59,7 @@ public class WorkflowEventEntity {
     @Column(name = "event_type", nullable = false, length = 64)
     private HistoryEventType eventType;
 
-    /** Step the transition touched, or null for an instance-only event. */
+    /** Activity name for {@code ACTIVITY_*} events; null otherwise. */
     @Column(name = "step_name", length = 64)
     private String stepName;
 
@@ -58,7 +67,7 @@ public class WorkflowEventEntity {
     @Column(name = "step_position")
     private Integer stepPosition;
 
-    /** Attempt after the transition, when the event names a step. */
+    /** Workflow-task attempt on {@code WORKFLOW_TASK_*} events; activity attempt on {@code ACTIVITY_*} events. */
     @Column(name = "attempt")
     private Integer attempt;
 
@@ -72,13 +81,33 @@ public class WorkflowEventEntity {
     @Column(name = "step_status", length = 32)
     private StepStatus stepStatus;
 
-    /** Failure text copied onto the instance, or null. */
+    /** Failure text on failed or timed-out events and on {@code WORKFLOW_FAILED}; otherwise null. */
     @Column(name = "error")
     private String error;
 
-    /** Extra transition fact, such as the compensation step names. Not a payload log. */
+    /** Human-readable explanation, such as which command disagreed with history. Not replayed. */
     @Column(name = "detail")
     private String detail;
+
+    /**
+     * Event this one answers: the {@code ACTIVITY_SCHEDULED} id for an activity
+     * result or timeout, the {@code WORKFLOW_TASK_SCHEDULED} id for a
+     * workflow-task result or timeout; null otherwise.
+     */
+    @Column(name = "scheduled_event_id")
+    private Long scheduledEventId;
+
+    /**
+     * JSON payload replay needs: workflow input on {@code WORKFLOW_ADMITTED},
+     * activity output, or the workflow result. Never logged at INFO.
+     */
+    @Column(name = "payload_json", columnDefinition = "jsonb")
+    @ColumnTransformer(write = "?::jsonb")
+    private String payloadJson;
+
+    /** Start-to-close timeout from the schedule command on {@code ACTIVITY_SCHEDULED}; null means none. */
+    @Column(name = "timeout_ms")
+    private Long timeoutMs;
 
     /** Database insert time. Not written by the application. */
     @Setter(AccessLevel.NONE)

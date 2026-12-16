@@ -10,23 +10,169 @@
 
 Honesty labels used throughout:
 
-- **Phase 1** — the first slice. Later rows in the status table are also implemented. A section titled Phase 1 describes that slice, not the whole tree.
-- **Planned** — a later, separately scoped increment. Not implied by Phase 1.
-- **Theoretical** — discussed, and not part of the Temporal-clone destination unless a later revision promotes it.
+- **Implemented** — in this tree and covered by tests.
+- **Skipped** — considered, and not built, because the seam was already clean (Phase 4).
+- **Not planned** — will not be built on this roadmap (Phases 8 and 9).
+- **Withdrawn** — an earlier sketch that a later phase replaced (Phases 10 and 12).
+- **Planned** — still ahead (Phase 11 observability beyond logs and health). A section titled Phase 1 records that slice. It is not the running system.
+
+| Phase | Status | What shipped, or why it did not |
+|---|---|---|
+| 1 | Implemented | Durable admit-then-run `ORDER` saga, Postgres, REST start/get. The in-process invoker is gone (Phase 5). |
+| 2 | Implemented | Recovery scanner. Row re-invoke with `attempt++` was replaced in Phase 14. |
+| 3 | Implemented | `TimeoutPoller` and `deadline_at`. Failing the instance in that poller was replaced by history events (Phase 14) and per-activity retry (Phase 23). |
+| 4 | Skipped | `Activity` was already in `engine-api`. |
+| 5 | Implemented | Kafka as the task carrier, and one worker process. Direct publish after commit. No outbox table. |
+| 6 | Implemented | Worker `activity_completion` dedupes a finished attempt. |
+| 7 | Implemented | Compensation. Since Phase 16 that walk is a try/catch in `OrderWorkflowImpl`. |
+| 8 | Not planned | Service-owned worker split. Phase 15 task queues are how workers scale. |
+| 9 | Not planned | `SKIP LOCKED` on current-state rows. Phase 21 shard ownership replaced it. |
+| 10 | Withdrawn | Signals, timers, and branches as updates to step rows. Phase 17 records them as history. |
+| 11 | Planned | Metrics, traces, and an optional UI. Logs and `/actuator/health` are already required. |
+| 12 | Withdrawn | A second worker protocol. Phase 15 kept Kafka. |
+| 13 | Implemented | Append-only `workflow_event`. |
+| 14 | Implemented | Workflow tasks. History is the source of truth. The projection is derived. |
+| 15 | Implemented | Named queues, task tokens, sticky workers. Kafka stays the carrier. |
+| 16 | Implemented | Java workflow SDK. `OrderWorkflowImpl` is the saga. |
+| 17 | Implemented | Durable timers, signals, and queries. |
+| 18 | Implemented | Version markers (`getVersion` / `MARKER_RECORDED`). |
+| 19 | Implemented | Child workflows and continue-as-new, on the parent's shard. |
+| 20 | Implemented | Visibility list that can lag the projection. |
+| 21 | Implemented | One shard owner appends and indexes each execution. |
+| 22 | Implemented | Bearer auth, TLS at Caddy, DML-only runtime role. Namespaces, retention, extra Compose replicas, Kafka SASL, and CI are specified in [`docs/production.md`](production.md) and are not built here. |
+| 23 | Implemented | Cancel, terminate, heartbeats, and per-activity retry. |
+
+There is no phase after 23 on this roadmap. Flyway's highest engine migration is **15** (`V15__cancel_heartbeat_retry.sql`). There is no `V8` and no `V10`. The worker database's highest migration is **3**.
+
+---
+
+## Current contract
+
+This section is the present-tense contract for how the system works. Phase sections below record what each phase introduced. Where a later phase changed an earlier rule, the earlier section says so and points here. If an earlier sentence disagrees with this section, this section wins.
+
+### Transaction model
+
+PostgreSQL history is the source of truth. One local database transaction appends `workflow_event` and updates the projection. Kafka is written after that transaction commits. There is no outbox table and no XA transaction.
+
+`StartWorkflowService` and `WorkflowExecutor` open transactions with `TransactionTemplate`. They do not carry `@Transactional` on a method that both writes workflow state and invokes an activity or waits for Kafka.
+
+**Admit transaction** (`StartWorkflowService.insert`):
+
+1. Choose an id whose shard this process holds, then `ShardOwnership.fence` that shard.
+2. Insert `workflow_instance` as `PENDING`, `version` 0, `lineage_id` equal to `id`, `shard_id`, `definition_version` from the definition (`ORDER` is 1), `task_queue` from the definition (`order-workflows`), `current_step` null, `output_json` null, and one `PENDING` step per forward activity (`attempt` 0, null I/O and timestamps).
+3. Append `WORKFLOW_ADMITTED` (event 1, the input) and `WORKFLOW_TASK_SCHEDULED` (attempt 1). The row is inserted once, still at version 0.
+4. Mint the first workflow-task token in that same transaction (`TaskAttempts.mintWorkflow`).
+5. Enqueue one `visibility_task` and insert it in `beforeCommit`. That insert does not add a second `@Version` increment.
+
+After commit, only the INSERT winner calls `WorkflowDispatcher.submit`. A unique violation on `uq_workflow_instance_idempotency_key` reloads the existing row, returns it, and does not submit.
+
+**Every later append** fences the execution's stored `shard_id` before it dirties the instance, locks the instance with `SELECT … FOR UPDATE`, and appends at least one event. `WorkflowHistory.append` runs in that transaction (`@Transactional(MANDATORY)`): it assigns `last_event_id + 1`, `WorkflowProjection` applies the event, and one visibility task is enqueued for `beforeCommit`. `workflow_event` rows are not updated or deleted.
+
+JPA `@Version` on `WorkflowInstanceEntity.version` is the only optimistic-lock incrementer. There is no `@Version` on any other entity. `shard_lease.epoch` is a fencing token, not `@Version`. Do not write `version = version + 1` in SQL. Each append dirties `last_event_id`, so version rises by one per append transaction. A discarded message appends nothing and leaves version unchanged. Heartbeats and promotion of a `WAITING` activity retry do not append, so they do not change version.
+
+Publish runs in `afterCommit` (`KafkaTaskPublisher`). The producer waits up to 10 seconds for the broker ack. A failed publish is logged. The row stays outstanding and the scanner republishes it. `Activity.execute` runs in the worker, outside any engine transaction.
+
+**`PENDING` → `RUNNING`.** Admission leaves the instance `PENDING`. The first `WORKFLOW_TASK_COMPLETED` moves `PENDING` to `RUNNING` in that same transaction, including when the task schedules no activity. A forward `ACTIVITY_SCHEDULED` also sets `RUNNING` if the instance is still `PENDING`. A compensation schedule sets `COMPENSATING` instead. A rejected or timed-out workflow task does not move `PENDING`. There is no separate instance-only `RUNNING` transaction. Phase 1 folded this into the first step-start transaction; Phase 14 replaced that rule.
+
+ORDER schedules its first activity in that first completion, so the terminal versions stay **11** (happy path `COMPLETED`), **3** (`failAt=CREATE_ORDER`, `FAILED`), and **11** (`failAt=PROCESS_PAYMENT`, `COMPENSATED`). Through Phase 13 those terminals were 10, 2, and 6 (or 10 on the compensation path). The Phase 1–13 transition table is history.
+
+The last activity result and the instance close are two transactions. Instance `RUNNING` with every forward step `COMPLETED` is legal while the closing workflow task is outstanding.
+
+A child start or continue-as-new writes the parent event and the new run in one local Postgres transaction. The new run's task token is minted when that task is first routed for publish, not inside the parent's dirty transaction, so the parent's version rises once and the new run stays at 0.
+
+### Crash contract
+
+`RecoveryScanner` loads `PENDING`, `RUNNING`, and `COMPENSATING` executions on a shard this process holds or prefers. It submits `WorkflowDispatcher` when a workflow task or a same-attempt activity republish is due. It does not append. `WorkflowExecutor.run` publishes and, on that same pass, promotes a due `activity_retry` row in `WAITING` after fencing. Terminal `FAILED`, `COMPENSATED`, `COMPLETED`, `CONTINUED_AS_NEW`, `CANCELED`, and `TERMINATED` are not selected. An idempotent `POST` that returns 200 does not submit.
+
+An open execution with no `WORKFLOW_TASK_SCHEDULED` is skipped with a warning (a row admitted by Phase 13 code). If history and `workflow_task_scheduled_event_id` disagree, the scanner skips it with an error.
+
+After a restart the in-memory set of published workflow tasks is empty, so the startup pass republishes every outstanding workflow task on a shard this process holds. A due activity deadline is not submitted for another invoke. `TimeoutPoller` records it.
+
+| Leftover | Behavior |
+|---|---|
+| Outstanding workflow task, not published by this process, dispatch time due | The owner publishes it on the queue the matching row names, same attempt and token. A non-owner leaves it. |
+| Outstanding workflow task past `workflow_task_deadline_at` | `TimeoutPoller` appends `WORKFLOW_TASK_TIMED_OUT` and `WORKFLOW_TASK_SCHEDULED` at `attempt + 1`, and mints a new workflow-task token. A late completion for the old attempt appends nothing. |
+| Step `RUNNING`, retry phase `IN_FLIGHT` or no retry row, `deadline_at` still in the future, `next_attempt_at` due | Republish that activity at the same attempt and token. Append nothing. |
+| Step `RUNNING`, `activity_retry` phase `WAITING`, `next_attempt_at` due | The owner publishes the next attempt with a new token. Append nothing. `@Version` does not change. A non-owner leaves the row `WAITING`. The row survives restart. |
+| Step `RUNNING`, `deadline_at` due, and the retry policy allows another attempt | Schedule that attempt (`WAITING`) and append nothing. Do not invoke inside the engine. |
+| Step `RUNNING`, `deadline_at` due, and the policy does not allow another attempt | Append `ACTIVITY_TIMED_OUT` with error `TIMED_OUT` and that attempt, then a workflow task when none is outstanding. The step becomes `FAILED`. The instance status stays for the workflow function to close. |
+| Step `RUNNING`, `heartbeat_deadline_at` due | Same split as a start-to-close deadline. The error string is `HEARTBEAT_TIMEOUT`. The final history event, when the policy is exhausted, is still `ACTIVITY_TIMED_OUT`. A non-owner does not write it. When both deadlines are due, the error is `HEARTBEAT_TIMEOUT`. |
+| Sticky delivery past its schedule-to-start deadline, or a worker cache miss | Republish the same attempt on the normal queue with full history. Append nothing. Only inside a transaction that has fenced the stored shard. |
+| Unfired row in `workflow_timer` | The owner appends `TIMER_FIRED` once, deletes the row, and schedules a workflow task when none is outstanding. A non-owner leaves the row. |
+| `WORKFLOW_TERMINATED` committed | Nothing else is appended. That transaction already deleted `workflow_timer` and `activity_retry` rows for the run. |
+
+Phase 1 left a crash mid-step at `RUNNING` and did not resume. Phase 2 re-invoked and incremented `attempt`. Phase 14 replaced that with republish-from-history. The rows above are the live contract.
+
+### Timeouts
+
+Deadlines use the engine `Clock`. `started_at` and `completed_at` use PostgreSQL `now()`. There is no workflow-execution timeout and no `TIMED_OUT` status value.
+
+| Clock | Default | What a due deadline does |
+|---|---|---|
+| Activity start-to-close | On `SCHEDULE_ACTIVITY`. `ORDER` is 5 minutes (`OrderWorkflow.ACTIVITY_TIMEOUT`). Stored on `workflow_step.deadline_at`. | See the crash table. Null means no deadline. |
+| Activity heartbeat | Optional `heartbeatTimeoutMillis` on the same command. `ORDER` sends null. Stored on `heartbeat_deadline_at`. | See the crash table. |
+| Worker wait for a heartbeat reply | `workflow.heartbeat.timeout-ms` = 5000, on the worker | The worker stops waiting. The activity keeps running. This is not the engine heartbeat deadline. |
+| Workflow task | `workflow.workflow-task.timeout-ms` = 10000, from `workflow_task_dispatch_at` | `WORKFLOW_TASK_TIMED_OUT` and a retry. The execution stays open. |
+| Workflow-task retry delay | `retry-initial-backoff-ms` = 1000, doubled per attempt, cap `retry-max-backoff-ms` = 60000. Attempt 1 waits 0. | No extra status. There is no attempt cap. |
+| Sticky schedule-to-start | `workflow.matching.sticky-schedule-to-start-ms` = 5000 | Redirect. No history event. |
+| Activity republish spacing | `workflow.dispatch.republish-after-ms` = 30000 | Same-attempt republish. No history event. |
+| Durable timer | `workflow.timer.interval-ms` = 1000, `batch-size` = 100 | `TimerPoller` appends `TIMER_FIRED`. `TimeoutPoller` does not. |
+| Query HTTP wait | `workflow.query.timeout-ms` = 3000 | HTTP 504. No history event. |
+
+`TimeoutPoller` (`workflow.timeout.interval-ms` = 2000) writes the activity and workflow-task timeout transactions and promotes due `WAITING` retries. It does not interrupt the activity thread. A result whose token was consumed appends nothing. `workflow.recovery.interval-ms` is 2000.
+
+### Idempotency
+
+- `idempotencyKey` is required, 1..128 characters. Missing, blank, or longer is HTTP 400. The unique index is `uq_workflow_instance_idempotency_key`. One INSERT wins and submits once. The loser returns 200 and the original snapshot, even when the input differs, and even when this process holds no shard. A new key when this process holds no shard is 503. There is no GET-by-key.
+- The worker database table `activity_completion` has primary key `(workflow_id, step_name, attempt)`. Flyway for that database is `classpath:db/worker` (`V1` the row, `V2` `task_token`, `V3` `error_type`). A second delivery of a stored attempt publishes the stored result and does not call `execute`. Two deliveries that both miss may both execute. The primary key keeps one row. A crash before that commit can execute again. The engine database does not contain this table.
+- `task_attempt.token` is a random UUID string, not derived from the workflow id, and it is not logged at INFO. A completion applies only when kind, workflow, scheduled event, and attempt match the outstanding attempt. An unknown, stale, or reused token appends nothing.
+- A child idempotency key is `child:<parent id>:<scheduled event id>:<command index>`. A continue-as-new key is `can:<closed run id>`.
+
+### Shard fencing
+
+`workflow.shard.count` defaults to 16 and stays fixed for the life of the database. An HTTP start stores `shard_id = floorMod(workflowId.hashCode(), count)` (`UUID.hashCode`, so `floorMod` is required) and chooses the id until that shard is one this process holds. Later appends fence the stored value. They do not recompute the hash.
+
+`shard_lease` has `shard_id`, `owner_id`, `epoch` (starts at 1; increments on acquire, steal, or release), and `leased_until` (engine clock). Renewal runs on the `shard-lease-` thread (`workflow.shard.renew-interval-ms` = 10000, which must be shorter than `workflow.shard.lease-ms` = 30000). Renewal extends `leased_until` and does not increment `epoch`. A failed renew drops that shard immediately.
+
+`ShardOwnership.fence`, inside the append transaction, locks the lease row and appends only when this process still holds the epoch it acquired. A stale owner rolls back: zero events, no new task token, no visibility task. `workflow.shard.owner-id` defaults to a random id and `ShardOwnerEnvironmentPostProcessor` pins it for the process. Kafka consumer groups for results include that id (`workflow-engine-<owner>`, `workflow-engine-workflow-tasks-<owner>`, `workflow-engine-query-results-<owner>`, `workflow-engine-heartbeats-<owner>`), with `auto-offset-reset: earliest`. A server that does not hold the shard acknowledges the record and appends nothing.
+
+`workflow.shard.prefer` empty means every shard, which is what Compose and the single-process tests do. A server that holds nothing returns 503 for a new idempotency key. `GET`, the visibility list, a query, and an idempotent `POST` of an existing key do not fence. A signal, cancel, or terminate fences before the closed check: a non-owner gets 503 and appends nothing, including when the run is already closed, and does not acquire the shard. Unknown id is 404. A closed run the owner sees is 409.
+
+`docker-compose.yml` runs one engine replica. A second process may append, and may index visibility, only for shards it currently leases. Tests cover that. Do not set Compose `replicas` above 1. Phase 9 is not planned. `workflow_event.owner_id` records which server appended. It is not an input to replay.
+
+### Child workflows and continue-as-new
+
+A child run and a continue-as-new run copy the parent's stored `shard_id`. They do not use `floorMod` of the new id, so the stored shard may disagree with the hash. One fence of that shard covers the parent event, the new run, both visibility tasks, and a later child-close notification. `LinkedExecutions` refuses a child-close when the shards differ.
+
+A transfer-task outbox was rejected. Phase 19 commits the parent event and the new run in one local transaction, so a crash before commit leaves neither and a crash after commit leaves both. That transaction can fence one lease. Locking a second shard in the same transaction deadlocks or appends on a shard the caller does not own. The limit is that a hot parent pins its children and continued runs to its shard.
+
+Parent close policy is abandon, including continue-as-new, cancel, and terminate. The child history gains no `WORKFLOW_CANCEL_REQUESTED` and no `WORKFLOW_TERMINATED`. Terminate fences the parent's stored shard once and does not write the child.
+
+Continue-as-new sets the closed run to `CONTINUED_AS_NEW` and admits the next run on the same shard with the same type, definition version, lineage, and parent. `lineage_id` is the first run's id. `GET /api/v1/workflows/{id}` returns that run only (`continuedWorkflowId`, `continuedFromWorkflowId`). The new history is `WORKFLOW_ADMITTED` plus `WORKFLOW_TASK_SCHEDULED`. Pending timers on the closed run are deleted and are not copied. Signals already recorded stay on the closed run. `workflow_sticky` and `StickyHistoryCache` are keyed by run id and are not copied.
+
+### Auth, TLS, and roles
+
+`ApiKeyAuthFilter` (highest precedence) requires `Authorization: Bearer` on a path equal to `/api/v1` or starting with `/api/v1/`. Tokens come from `workflow.auth.api-keys` (`WORKFLOW_AUTH_API_KEYS`), a comma-separated secret with no default. Empty configuration refuses startup. Comparison is SHA-256 of the UTF-8 token and `MessageDigest.isEqual` over every configured digest. Missing, malformed, or unknown tokens return 401, body `{"error":"Unauthorized"}`, and `WWW-Authenticate: Bearer`. The credential is not logged and is not read from the query string. `/actuator/health`, `/scalar`, and `/v3/api-docs` are outside the prefix. Actuator exposes `health` only. Phase 22 keys are full access. `writeDenial` can emit `{"error":"Forbidden"}` for a later check. No production path returns 403 today.
+
+`BodySizeFilter` runs after auth and caps POST, PUT, and PATCH under `/api/` at 65536 bytes. Over the limit is 413 `{"error":"Payload Too Large"}`. An anonymous oversized body is 401, because auth runs first.
+
+Caddy publishes `127.0.0.1:8443`, terminates the certificate from `scripts/generate-dev-certs.sh` (gitignored), and proxies to `engine:8080` on the Compose network. The engine port is not published. The process speaks HTTP. Tests call the engine directly.
+
+Compose init creates `workflow_migrator` (Flyway) and `workflow_runtime` (the engine datasource), and `worker_migrator` / `worker_runtime` on the worker database. The runtime role has DML only. `ALTER DEFAULT PRIVILEGES FOR ROLE` the migrator covers tables that role creates, including `task_attempt`, `workflow_sticky`, `workflow_timer`, `visibility_task`, `workflow_visibility`, `shard_lease`, and `activity_retry`. `V14` revokes `workflow_runtime` on `flyway_schema_history` when that role exists. The bootstrap user `postgres` is not an application credential. Demo passwords and `local-demo-key` are local-only.
+
+Namespaces, retention, archival, more than one Compose replica, CI, and Kafka authentication are specified in [`docs/production.md`](production.md). They are not built in this tree.
 
 ---
 
 ## Overview
 
-We will build a Java workflow engine that coordinates multi-step business processes across independent services. The first business example is a linear e-commerce order saga: create order, reserve inventory, process payment, create shipment, send notification. The engine owns orchestration state, scheduling, and recovery. Workers own business operations. Those two concerns must never collapse into an e-commerce monolith that happens to have a "workflow" package.
+The engine coordinates multi-step business processes. The business example is a linear e-commerce order saga: create order, reserve inventory, process payment, create shipment, send notification. The engine owns orchestration state, scheduling, and recovery. The worker owns the ORDER function and the activity stubs. Those two concerns must never collapse into an e-commerce monolith that happens to have a "workflow" package.
 
 The product aim is a **production-ready Temporal clone**: event-sourced workflow history, deterministic replay of workflow code, task-queue matching, durable timers, signals, query handlers, and worker SDKs. This repository is that product. It is not a learning exercise and not a side project.
 
-Phases 1–7 shipped the current-state core that clone stands on. PostgreSQL stores the projection, and each transition commits before the next activity. Phases 13–23 added the history log, workflow-task replay, task-queue matching, the Java workflow SDK, timers, signals, queries, version markers, child workflows with continue-as-new, a visibility index, shard ownership, bearer authentication with TLS at the edge and a DML-only runtime role, and cancellation, termination, heartbeats, and per-activity retry on that same core. Only the owner of an execution's stored shard appends and indexes it. History is not a different product.
+Phases 1–7 built the current-state core the clone stands on. Phases 13–23 added history, workflow-task replay, matching, the Java workflow SDK, timers, signals, queries, version markers, child workflows with continue-as-new, a visibility index, shard ownership, bearer authentication with TLS at the edge and a DML-only runtime role, and cancellation, termination, heartbeats, and per-activity retry. How that runs now is [Current contract](#current-contract).
 
-**Phase 1** is deliberately small: one Spring Boot process, PostgreSQL as the source of truth, a Java-coded linear `ORDER` definition, in-process stub activities, REST start/query, and Testcontainers tests. No Kafka. No worker services. No compensation. No replay. The hard problem in Phase 1 is a correct persisted state machine with **committed** transitions, not a distributed topology.
-
-Admission is durable before any activity runs. `POST` returns an id as soon as the instance row is committed. Activities run on an in-process executor thread afterward. A crash mid-step leaves a readable `RUNNING` row and does not resume. That is the Phase 1 contract.
+Phase 1 was one Spring Boot process, PostgreSQL, a Java `ORDER` definition, in-process stub activities, and REST start/get. It had no Kafka, no worker process, no compensation, and no replay. A crash mid-step left a readable `RUNNING` row and Phase 1 did not resume it. Phase 2 added a scanner. Phase 5 moved activities to a worker over Kafka. Phase 14 made history the source of truth and replaced row re-invoke with republish. See the [crash contract](#crash-contract).
 
 ---
 
@@ -86,10 +232,12 @@ A tempting "serious" first commit is: five microservices, Kafka, gRPC, a saga li
 
 ### Shipped, and what is still ahead
 
-Phases 13–23 are in the code: event-sourced history, deterministic replay of the ORDER workflow function, task-queue matching, the Java workflow SDK, durable timers, signals, and queries, version markers, child workflows with continue-as-new on the parent's shard, a visibility list, one shard owner per execution, bearer authentication with TLS at the edge and a DML-only runtime role, and cancellation, termination, heartbeats, and per-activity retry. Still not in the code:
+Phases 13–23 are implemented: event-sourced history, deterministic replay of the ORDER workflow function, task-queue matching, the Java workflow SDK, durable timers, signals, and queries, version markers, child workflows with continue-as-new on the parent's shard, a visibility list, one shard owner per execution, bearer authentication with TLS at the edge and a DML-only runtime role, and cancellation, termination, heartbeats, and per-activity retry.
+
+Still specified only in [`docs/production.md`](production.md), and not built in this tree:
 
 - A sandbox stricter than the current replay rules.
-- Namespaces, retention and archival, extra Compose replicas, Kafka SASL, and CI. Those are design-only in [`docs/production.md`](production.md). Phase 22 built the bearer check, the edge proxy, and the database roles. It did not build the rest of that page.
+- Namespaces, retention and archival, extra Compose replicas, Kafka SASL, and CI. Phase 22 built the bearer check, the edge proxy, and the database roles. The rest of that page stays a design.
 
 ### Non-goals of the current-state phases
 
@@ -121,27 +269,26 @@ These are decided. They are not open questions. Phase 1 implementation forks tha
 | Module layout | Parent + `engine-api` + `workflow-sdk` + `worker` + `engine` | `engine-api` is the shared contract. The SDK is the replay runtime. The engine does not depend on the SDK. Empty extra worker modules are refused. |
 | `engine-api` dependencies | JDK only. No Spring, JPA, Kafka, Jackson, Lombok. JSON inside activity records travels as `String`. | Workers must depend on contracts, not the Boot app. Spring Kafka serializes `ActivityContext` and `ActivityCompletion` as JSON on the topics. |
 | Lombok | Every module except `engine-api`. `@Getter`/`@Setter`/`@NoArgsConstructor` on JPA entities; `@Slf4j`; `@RequiredArgsConstructor` for simple injection. Never `@Data` / `@EqualsAndHashCode` on entities. | `engine-api` stays a plain JDK jar. |
-| Execution model (Phase 1) | **Admit-then-run.** The admit transaction commits instance+steps. `POST` returns `201` + `Location` + id. An in-process executor thread then runs the saga. Still one JVM, no Kafka. | Sync-to-terminal was convenient and lost the only handle on crash-during-POST. GET is how tests wait for `COMPLETED`. |
+| Execution model | **Admit-then-run**, still. The admit transaction commits the instance, the steps, and the first workflow task. `POST` returns `201` + `Location` + the admit snapshot. After commit the dispatcher publishes that task to Kafka. Phase 1 ran the saga on an in-process executor with no Kafka. Phase 5 replaced that invoker. | Sync-to-terminal lost the only handle on crash-during-POST. |
 | Wait-for-terminal on POST | **Not** in the Phase 1 API | A `?wait=true` flag would ossify "POST is complete" and is unnecessary once the id is in the `201`. Curl uses `POST` then `GET`. |
 | Units of work | **Commit-before-invoke.** Activity `execute` is never inside an open workflow transaction. See [Units of work](#units-of-work-phase-1). | A single `@Transactional` around start+run rolls back `RUNNING` on crash and falsifies the Phase 1 guarantee. |
-| Crash mid-step (Phase 1) | After a committed `RUNNING` write, invoke. On restart, leave it `RUNNING`. Do **not** auto-resume. Do **not** start the executor on idempotent `200`. | Phase 1 contract. |
-| Crash leftovers (Phase 2) | Scanner resumes never-started `PENDING` and due `RUNNING` (`attempt++`) while `deadline_at` is still in the future. `FAILED` is not retried. Idempotent `200` still does not submit. | At-least-once steps; stubs remain non-idempotent. |
-| Step timeout (Phase 3) | Per-attempt `deadline_at` from the engine `Clock` plus `StepDefinition.timeout`. Poller writes step and instance `FAILED` with error `TIMED_OUT`. No new status enum. Late success is discarded. An expired leftover is not re-invoked. | Durable time is a row plus a clock. `ORDER` uses 5 minutes. Distinct `TIMED_OUT` status stays planned until a phase branches on it. Not a timer step. |
-| Version column | Integer `version` on `workflow_instance`, mapped as JPA **`@Version` only** | Do **not** also write `version = version + 1` in custom SQL. One increment per instance-touching transaction. Happy-path terminal `version = 10` through Phase 13 (see transition table); **`11` since Phase 14** (see [Phase 14](#phase-14--workflow-tasks-implemented)). |
+| Crash mid-step | Commit before publish. A restart republishes from history and matching rows. Idempotent `200` does not submit. Phase 1 left `RUNNING` stuck on purpose. Phase 2 re-invoked and incremented `attempt`. The live rows are the [crash contract](#crash-contract). | A lost task must be recoverable without a second side effect after the worker has stored the attempt (Phase 6). |
+| Step timeout | Per-attempt `deadline_at` from the engine `Clock` plus the schedule command's start-to-close timeout (`ORDER`: 5 minutes). The poller appends `ACTIVITY_TIMED_OUT` when the retry policy is exhausted, or schedules another attempt and appends nothing. No `TIMED_OUT` status. Late success is discarded. Phase 3 failed the step and the instance together; Phase 14 and Phase 23 replaced that. See [Timeouts](#timeouts). | Durable time is a row plus a clock. Not a timer step. Timers are Phase 17. |
+| Version column | Integer `version` on `workflow_instance`, mapped as JPA **`@Version` only** (the only `@Version` in the tree) | Do **not** also write `version = version + 1` in custom SQL. One increment per append transaction. Happy-path terminal is **11**. It was 10 through Phase 13. See [Transaction model](#transaction-model). |
 | Step order | `workflow_step.position INT NOT NULL` + `UNIQUE (workflow_instance_id, position)` | Names are not an order. `ORDER BY started_at` fails for `PENDING` tails. |
 | Inter-step I/O | Every activity receives `workflowInputJson` re-serialized from the instance `input_json` row (same JSON **value** for every step). `stepInputJson` is **null**. Engine does **not** chain `output_json`. | JSONB will not preserve request whitespace/key order. Chaining is a later product decision. |
 | Instance `output_json` | On instance `COMPLETED`, copy the last step’s `output_json`. On `FAILED` / in-flight, `null`. | The column is not a zombie and is not an aggregate of all steps. |
 | History table | `workflow_event` since Phase 13. Source of truth since Phase 14. | Replay, matching, the SDK, timers, signals, queries, version markers, child workflows, visibility, shard ownership, cancellation, termination, heartbeats, and activity retry are implemented. |
-| Activity port honesty | Phase 1 `ActivityInvoker.invoke` is a **sync in-process port**. Phase 5 **rewrites** `WorkflowExecutor` from invoke-and-wait to dispatch-and-complete-later. Reuse `Activity` + stub classes, not the executor as-is. | A blocking `ActivityResult` cannot be Kafka without `future.get()` theatre. |
+| Activity port honesty | Phase 1's `ActivityInvoker` was a sync in-process port. Phase 5 rewrote `WorkflowExecutor` from invoke-and-wait to dispatch-and-complete-later and deleted that invoker. Reuse `Activity` and the stub classes. Do not block the engine on a worker reply. | A blocking `ActivityResult` cannot be Kafka without `future.get()` theatre. |
 | Where `Activity*` live | `engine-api`: `Activity`, `ActivityContext`, `ActivityResult`, statuses, snapshots, start command | Worker module must not depend on `engine`. |
 | Activity stub location | `com.workflowengine.worker.activity` in the worker | Demo adapters. They implement `engine-api` `Activity`. The engine does not run them. |
 | Schema migrations | Flyway SQL | Reviewable, explicit. `ddl-auto` is a spike tool. |
 | Repo shape | Monorepo | One team, one version, atomic `engine-api` changes. |
 | REST package | `com.workflowengine.web` | Do not call the controller package `com.workflowengine.api` — that name is the `engine-api` module. |
-| Canceled spelling | `CANCELED` (one L) | One enum spelling when the state is introduced (**Planned**). Not a Phase 1 value. |
+| Canceled spelling | `CANCELED` (one L), instance status since Phase 23 | One spelling. Phase 1 had no cancel status. There is still no `TIMED_OUT` status. |
 | Worker extraction order | `Activity` in Phase 1 → one out-of-process worker (Phase 5) → split services only when a service owns its data (Phase 8) | Five microservices on day 1 optimize for org-chart theatre. |
-| Multi-instance engine | Optional Phase 9 claims current-state rows with `SKIP LOCKED`. The clone's scale is Phase 21 shard ownership. | Two engines running in-process payment stubs is a double-charge bug. Two history servers appending one execution is a forked history. |
-| Product aim | A production-ready Temporal clone | This repository is that product. Phase 7 is the current-state core, not the finished system. Do not describe the project as a learning exercise or a side project. |
+| Multi-instance engine | Phase 21 shard ownership. Compose runs one engine replica. A second process appends only for shards it leases. Phase 9 is not planned. | Two engines appending one execution fork history. `SKIP LOCKED` on current-state rows would not fence history. |
+| Product aim | A production-ready Temporal clone | This repository is that product. Phases 1–7 were the current-state core. Phases 13–23 are implemented. Do not describe the project as a learning exercise or a side project. |
 
 ---
 
@@ -216,8 +363,8 @@ flowchart LR
     REST[REST API]
     Exec[Executor / scheduler]
     Recov[Recovery / retry]
-    DB[(PostgreSQL SoT\ninstances + steps\n+ outbox rows Planned)]
-    Relay[Outbox relay Planned]
+    DB[(PostgreSQL SoT\nworkflow_event\nprojection rows)]
+    Relay[No outbox relay]
     REST --> Exec
     Exec --> DB
     Recov --> DB
@@ -225,25 +372,25 @@ flowchart LR
   end
 
   subgraph bus [Transport - Kafka, implemented]
-    Kafka[Kafka topics\nworkflow.tasks.queue / activity.tasks.queue]
+    Kafka[Kafka topics\nworkflow.tasks.order-workflows\nactivity.tasks.order-activities]
   end
 
   subgraph workers [Worker - one process, implemented]
     W1[worker process\nORDER function and activity stubs]
-    WLater[later: order / inventory /\npayment / shipping / notify]
+    WLater[Phase 8 worker split\nnot planned]
     W1 --> WDB1[(worker-owned DBs)]
     WLater --> WDB2[(per-service DBs)]
   end
 
   APIClient -->|POST/GET /api/v1/workflows| REST
-  Relay -->|publish committed outbox| Kafka
+  Exec -->|after commit, no outbox| Kafka
   Kafka --> W1
   W1 -->|result| Kafka
   Kafka --> Exec
   WLater -.->|same protocol| Kafka
 ```
 
-Phase 5 **first cut** (**implemented**, distinct from an outbox): the engine commits, then publishes to Kafka directly. A scanner republishes a task that commit did not get onto the broker. That path is *instead of* the relay, not in addition to it. Promote to an outbox when persist-then-publish loses a message we cannot tolerate. The outbox is still not in the code.
+Phase 5 first cut (implemented, and still the publish path): the engine commits, then publishes to Kafka directly. The scanner republishes a task that commit did not get onto the broker. That path replaces a relay. It does not sit beside one. An outbox would replace this path. There is no outbox table.
 
 Status of what that picture leaves open:
 
@@ -285,16 +432,16 @@ What this diagram deliberately omits: Kafka, gRPC, five workers, Redis, Elastics
 
 **Phase 1 performance posture:** correctness-first, single instance, no SLA. Throughput targets (workflows/sec) are irrelevant. Local/dev only. Tests are local (Maven + Testcontainers). There is no CI job in the repository; the shape of one is in [`docs/production.md`](production.md). Phase 9 is not planned. The clone's multi-instance rule is Phase 21 (implemented): one shard owner per execution history. Compose runs one engine replica. Running more is a deployment of that lease, described in `docs/production.md`. Two processes are supported when each appends only for shards it currently leases.
 
-### Distributed-systems concepts in play in Phase 1
+### Distributed-systems concepts
 
-These invariants are already in the running code:
+These invariants are in the running code. The Phase 1 wording is noted where a later phase changed the mechanism.
 
-- **Orchestration vs choreography.** One process decides what runs next. Services do not subscribe to each other's domain events yet.
-- **Source of truth.** Engine metadata is strongly consistent in Postgres. The *business* saga will be eventually consistent once workers exist. Those are different guarantees; do not mix them.
+- **Orchestration vs choreography.** The worker's workflow function decides the next command. The engine appends it only when it matches history. Services do not subscribe to each other's domain events. Phase 1's engine process chose the next step itself.
+- **Source of truth.** Engine metadata is strongly consistent in Postgres. Real downstream business calls, when stubs stop being canned JSON, stay eventually consistent. The worker process already exists. Those are different guarantees. Do not mix them.
 - **Idempotent admission.** Concurrent `POST`s with the same key must not create two instances and must not return `500`.
 - **Commit visibility.** A second connection can read `RUNNING` *before* the activity returns. That is the definition of persist-before-invoke.
 - **Optimistic concurrency.** `@Version` is the contract two writers will need, even if Phase 1 has one writer.
-- **At-least-once is already real.** A crash *after* a stub ran and *before* `COMPLETED` is persisted means the step stays `RUNNING`. Re-running it later is a second execution. Phase 1 refuses to re-run. Phase 2 will re-run. Phase 6 will make that safe.
+- **At-least-once delivery.** A crash after a stub ran and before `COMPLETED` was persisted used to leave the step `RUNNING`. Phase 1 did not re-run it. Phase 2 re-invoked and incremented `attempt`. Phase 6 stores a finished attempt so a redelivery does not execute again. Phase 14 republishes the same attempt instead of incrementing it. The live rule is the [crash contract](#crash-contract).
 - **Exactly-once is not a transport feature.** It is at-least-once + idempotent handlers. We say this out loud so nobody "adds Kafka transactions" to dodge activity idempotency.
 
 ### Order workflow as a linear state machine (**Phase 1**)
@@ -332,15 +479,11 @@ stateDiagram-v2
   FAILED --> [*]
 ```
 
-`COMPENSATING` and `COMPENSATED` shipped in Phase 7. Do not add `TIMED_OUT`, `CANCELED`, or `SKIPPED` until a phase branches on that status.
-
-Spelling is `CANCELED` (one L) when those values appear.
+`COMPENSATING` and `COMPENSATED` shipped in Phase 7. Instance `CONTINUED_AS_NEW` shipped in Phase 19. Instance `CANCELED` (one L) and `TERMINATED` shipped in Phase 23. Do not add `TIMED_OUT` or `SKIPPED`. The Phase 1 diagram above does not show those later statuses. The live enum is in [Enums](#enums).
 
 ### Units of work (Phase 1)
 
-This is load-bearing. Implementers who wrap `StartWorkflowService` or `WorkflowExecutor.run` in one `@Transactional` will ship a system that *looks* tested and loses `RUNNING` on a real crash.
-
-**Rule:** every state transition is its own committed transaction. `Activity.execute` runs with **no** open workflow transaction.
+The refusal is still load-bearing: do not wrap `StartWorkflowService.start` or `WorkflowExecutor.run` in one `@Transactional` that holds a workflow transaction across an activity invoke. `Activity.execute` runs with no open engine transaction. The named transactions in the tables below are what Phase 1 committed. Phase 14 replaced them with the append transactions in [Transaction model](#transaction-model). Do not implement the step-start rows as the current executor.
 
 Named transactions (do not number them TX1/TX2):
 
@@ -362,13 +505,13 @@ Named transactions (do not number them TX1/TX2):
 | **Workflow-complete** | Last step → `COMPLETED` **and** instance → `COMPLETED`, `current_step=SEND_NOTIFICATION`, `output_json` = last step output, `error=NULL`. One commit. `@Version` +1. | Stop. |
 | **Step-fail** | Failed step → `FAILED`, `error`, `completed_at=now()` (yes, set on failure); instance → `FAILED`, `current_step` = failed step, `error` = copy of step error, `output_json=NULL`. One commit. `@Version` +1. | Stop. Later steps stay `PENDING`. |
 
-Fold instance `PENDING→RUNNING` into the **first step-start** transaction. Do **not** add a separate instance-only `RUNNING` transaction — that would be an extra `version++` and a crash window with instance `RUNNING` and all steps `PENDING`.
+Phase 1 folded instance `PENDING→RUNNING` into the **first step-start** transaction, so there was no extra `version++` and no window of instance `RUNNING` with every step still `PENDING`. Phase 14 replaced that fold. The first `WORKFLOW_TASK_COMPLETED` moves `PENDING` to `RUNNING`, in the [transaction model](#transaction-model).
 
-Do **not** commit last-step `COMPLETED` and instance `COMPLETED` in two transactions — that crash window is instance `RUNNING` + five `COMPLETED` steps, which a step scanner cannot repair. *(Phases 1–13. Phase 14 replaces this rule: the window is covered by an outstanding workflow task. See [Phase 14](#phase-14--workflow-tasks-implemented).)*
+Phase 1 also committed last-step `COMPLETED` and instance `COMPLETED` in one transaction. Phase 14 split them. The window of instance `RUNNING` and five `COMPLETED` steps is legal while the closing workflow task is outstanding. See [Phase 14](#phase-14--workflow-tasks-implemented).
 
 ### Transition table (the implementable contract)
 
-`N` is instance `@Version` **after** the transaction commits. Start of life is `N=0` (admission). Happy-path terminal is **`N=10`**. This table is the Phases 1–13 contract. Phase 14 replaced it with workflow-task transactions; the current table and terminal versions (`11`, `3`, `11`) are in [Phase 14](#phase-14--workflow-tasks-implemented).
+Historical, Phases 1–13 only. `N` was instance `@Version` after the transaction committed. Start of life was `N=0`. Happy-path terminal was **`N=10`**. Phase 14 replaced this table. Current terminals are 11, 3, and 11. See [Transaction model](#transaction-model). Do not implement from the numbers in this table.
 
 | Event | From instance | From step | To instance | To step | `version` after commit | `current_step` after commit | Other columns |
 |---|---|---|---|---|---|---|---|
@@ -392,44 +535,33 @@ Do **not** commit last-step `COMPLETED` and instance `COMPLETED` in two transact
 - `COMPLETED`: last step name (`SEND_NOTIFICATION`).
 - `FAILED`: the step that failed.
 
-`failAt=PROCESS_PAYMENT` (step index 2): versions 0,1,2,3,4,5 then the step-fail transaction → instance `FAILED`, `current_step=PROCESS_PAYMENT`, `version=6`. Steps 0–1 `COMPLETED`, step 2 `FAILED`, steps 3–4 `PENDING`.
-
-`failAt=CREATE_ORDER`: first step-start commits step 0 (`version=1`), invoke fails, step-fail transaction → instance `FAILED`, `current_step=CREATE_ORDER`, `version=2`. Steps 1–4 `PENDING`.
-
-Unknown `failAt` value: all stubs succeed (they only fail on exact name match).
+On that historical table, `failAt=PROCESS_PAYMENT` ended `FAILED` at version 6, and `failAt=CREATE_ORDER` ended `FAILED` at version 2. Unknown `failAt` completed. Phase 7 compensates a payment failure. Phase 14 changed the counts. The live terminals are `COMPENSATED` at 11, `FAILED` at 3, and `COMPLETED` at 11. Unknown `failAt` still completes.
 
 ### Package boundaries
 
+Phase 1 kept an in-process `ActivityInvoker` and the five stubs inside `engine`. Phase 5 removed that invoker. The stubs live in `worker` (`com.workflowengine.worker.activity`). The engine does not invoke them. Current packages:
+
 ```
-com.workflowengine
-  WorkflowEngineApplication          engine module
-  web                                REST adapters only — not named .api
-    WorkflowController
-    BodySizeFilter
-    RestExceptionHandler
-  application
-    StartWorkflowService             admit transaction + submit executor; idempotent reload
-    GetWorkflowService
-  domain
-    WorkflowDefinition
-    WorkflowDefinitionRegistry
-    StepDefinition
-  definition
-    OrderWorkflowDefinition
-  activity
-    ActivityInvoker                  engine runtime port (sync)
-    InProcessActivityInvoker
-    ActivityRegistry
-    stub                             IN-PROCESS DEMO ONLY
-      CreateOrderActivity
-      ReserveInventoryActivity
-      ProcessPaymentActivity
-      CreateShipmentActivity
-      SendNotificationActivity
-  runtime
-    WorkflowExecutor                 one transaction per transition; invoke outside it
-  persistence
-    entities, Spring Data, Flyway-aligned
+engine
+  com.workflowengine                 WorkflowEngineApplication
+  web                                REST. WorkflowController, filters, advice
+  application                        admit, get, signal, query, cancel, terminate
+  domain / definition                projection layout and registry. Not a decider.
+  history                            WorkflowHistory, WorkflowProjection
+  visibility                         list index and indexer
+  matching                           task tokens, sticky rows, activity_retry
+  runtime                            WorkflowExecutor, CommandMatcher, scanners, Kafka
+  shard                              ShardOwnership, shard_lease
+  timer                              workflow_timer
+  persistence                        workflow_instance, workflow_step
+worker
+  activity                           five stubs
+  workflow                           OrderWorkflowImpl, listeners, sticky cache
+  idempotency                        activity_completion
+workflow-sdk
+  com.workflowengine.sdk             replay runtime. Engine does not depend on it.
+engine-api
+  com.workflowengine.api             JDK-only contracts
 ```
 
 `engine-api` (`com.workflowengine.api`):
@@ -449,15 +581,17 @@ com.workflowengine.api
 
 `WorkflowDefinition` and `StepDefinition` live **only** in `engine` (`domain` / `definition`). Workers do not need them. Do not put those types in `engine-api`.
 
-`WorkflowExecutor` must not import `activity.stub`. It depends on `ActivityInvoker`.
+`WorkflowExecutor` must not import worker or `workflow-sdk` types. `WorkflowExecutorPackageTest` checks that bytecode.
 
-**Honest extraction story:** Phase 5 moves `Activity` implementations to `worker` and **rewrites** the executor’s loop (dispatch, then a result handler). `InProcessActivityInvoker` does not grow a Kafka implementation that blocks on a reply.
+Phase 5 moved `Activity` implementations to `worker` and rewrote the executor from invoke-and-wait to dispatch-and-complete-later. There is no `InProcessActivityInvoker` and no `ActivityInvoker` in the engine. The worker's invoker is `WorkerActivityInvoker`.
 
 ---
 
 ## Repository Structure
 
-### Phase 1 layout (create only this)
+### Phase 1 layout (historical)
+
+Phase 1 created only the tree below. The repository now also has `workflow-sdk/`, `worker/`, worker Flyway scripts, Caddy, and a second Postgres service. Do not delete those to match this sketch.
 
 ```
 distributed-workflow-engine/
@@ -539,7 +673,9 @@ If a class in `engine` needs a column like `inventory_reserved` or `payment_inte
 
 ### Phase 1 schema (Flyway `V1__init.sql`)
 
-PostgreSQL 16. JSON payloads are `JSONB`. Timestamps are `TIMESTAMPTZ`, assigned by PostgreSQL (`DEFAULT now()` / `now()` in writes). The API serializes values **read back from the DB**. Tests must not assert equality with `Instant.now()` from the JVM.
+The SQL in this section is the text of `V1__init.sql`. Later migrations added columns and replaced the status checks. The live instance statuses are the `V15` check. The live step statuses are the `V4` check. See [Enums](#enums) and the migration list in [Current contract](#current-contract).
+
+PostgreSQL 16. JSON payloads are `JSONB`. Row timestamps such as `created_at` are `TIMESTAMPTZ`, assigned by PostgreSQL. The API serializes values read back from the database. Tests must not assert equality with `Instant.now()` from the JVM. Phase 17 `fire_at` is the engine `Clock`, not `now()`.
 
 ```sql
 CREATE TABLE workflow_instance (
@@ -603,8 +739,8 @@ There is **no** `idx_workflow_step_instance`. `UNIQUE (workflow_instance_id, nam
 
 | Migration | Column | Who writes it |
 |---|---|---|
-| `V2__step_next_attempt_at.sql` | `workflow_step.next_attempt_at` | Engine `Clock` on running-resume when backoff is non-zero. Null means due now. |
-| `V3__step_deadline_at.sql` | `workflow_step.deadline_at` | Engine `Clock` on step-start and running-resume. Null means no timeout, including rows that were already `RUNNING` when the column was added. The Phase 3 poller reads it. |
+| `V2__step_next_attempt_at.sql` | `workflow_step.next_attempt_at` | Phase 2 wrote the engine `Clock` on running-resume when backoff was non-zero. Now `WorkflowProjection.scheduleActivity` sets it from `workflow.dispatch.republish-after-ms`, and `ActivityRetries` sets it on retry schedule and promotion. Null means due now. |
+| `V3__step_deadline_at.sql` | `workflow_step.deadline_at` | Phase 3 wrote the engine `Clock` on step-start and running-resume. Now `WorkflowProjection.scheduleActivity` sets it from the schedule command's start-to-close timeout, and `ActivityRetries.promote` refreshes it. Null means no timeout. `TimeoutPoller` reads it. |
 
 #### Why these columns exist now
 
@@ -618,7 +754,9 @@ There is **no** `idx_workflow_step_instance`. `UNIQUE (workflow_instance_id, nam
 | `status` index on instance | Unused at runtime | Phase 2 scanner is `WHERE status IN ('PENDING','RUNNING')` |
 | `input_json` / `output_json` on steps | `input_json` stays null in Phase 1; `output_json` holds stub output | Avoids a later "nowhere to put activity I/O" migration |
 
-#### Step write protocol
+#### Step write protocol (Phase 1)
+
+Phase 1 wrote steps in the transactions below. Phase 14's `WorkflowProjection` replaced this protocol. A compensation row is inserted when its activity is scheduled, not as a batch of `PENDING` rows when the forward step fails.
 
 | When | `status` | `attempt` | `input_json` | `output_json` | `error` | `started_at` | `completed_at` |
 |---|---|---|---|---|---|---|---|
@@ -644,14 +782,23 @@ Phase 1 had no history table. Phase 13 added `workflow_event`, and since Phase 1
 
 Storage math: one order workflow ≈ 5–10 KB. A million historical workflows is on the order of 10 GB. Irrelevant for Phase 1. No partitioning, archival, or Elasticsearch.
 
-### Enums (**Phase 1**)
+### Enums
+
+Phase 1 had four values on each enum. The live enums are:
 
 ```java
-public enum WorkflowStatus { PENDING, RUNNING, COMPLETED, FAILED }
-public enum StepStatus     { PENDING, RUNNING, COMPLETED, FAILED }
+public enum WorkflowStatus {
+    PENDING, RUNNING, COMPLETED, FAILED,
+    COMPENSATING, COMPENSATED,      // Phase 7
+    CONTINUED_AS_NEW,               // Phase 19
+    CANCELED, TERMINATED            // Phase 23. CANCELED has one L.
+}
+public enum StepStatus {
+    PENDING, RUNNING, COMPLETED, FAILED, COMPENSATED
+}
 ```
 
-Do not add `TIMED_OUT` as a status. Phase 23 adds instance `CANCELED` (one L) and `TERMINATED`.
+There is no `TIMED_OUT`, `CANCELED`, or `SKIPPED` step status. Instance `CANCELED` and `TERMINATED` are the only cancel-family statuses. The live check constraints are `V15` for `workflow_instance`, `visibility_task`, and `workflow_visibility` (the nine instance statuses) and `V4` for `workflow_step` (the five step statuses). `V1__init.sql` still shows the original four-value check. Later migrations replaced the instance check. Do not treat the `V1` text as the live constraint.
 
 ### Order definition (**Phase 1**)
 
@@ -677,9 +824,9 @@ public final class OrderWorkflowDefinition implements WorkflowDefinition {
 }
 ```
 
-`position` is the index in this list (`0..4`). Unknown `type` on POST → HTTP 400. Only `ORDER` is registered in Phase 1.
+`position` is the index in this list (`0..4`). Unknown `type` on POST is HTTP 400. The snippet above is the Phase 1 shape. The live `OrderWorkflowDefinition` pairs each forward name with `COMPENSATE_<name>`, returns `order-workflows` and `order-activities`, and still reports `version()` 1. The default profile registers `ORDER`. `TIMER_SIGNAL`, `PARENT_CHILD`, `CHILD_ECHO`, `CONTINUE_RUN`, `SIGNAL_CONTINUE`, and `TIMER_CONTINUE` are registered only when `spring.profiles.active` includes `test`.
 
-### Critical interfaces (illustrative; implement after approval)
+### Critical interfaces (historical shape; the types exist)
 
 Definitions stay in **`engine`** (`com.workflowengine.domain`). They are not worker contract types:
 
@@ -718,23 +865,9 @@ public record ActivityResult(
 ) {}
 ```
 
-`engine` runtime port (not in `engine-api`; Phase 5 will not implement this with Kafka):
+Phase 1's engine port was a synchronous `ActivityInvoker`. Phase 5 did not implement that interface with Kafka. The class is gone. The worker's `WorkerActivityInvoker` looks up `Activity` by name. A miss returns `ActivityResult(false, null, "UNKNOWN_ACTIVITY:" + stepName)` and does not throw. `Activity.execute` throwing becomes `ACTIVITY_EXCEPTION:…`. Neither throws to the Kafka listener. Stubs interpret `failAt`. The invoker does not.
 
-```java
-public interface ActivityInvoker {
-    ActivityResult invoke(ActivityContext context);
-}
-```
-
-`InProcessActivityInvoker`:
-
-- Looks up `Activity` by `stepName`.
-- On miss: returns `ActivityResult(false, null, "UNKNOWN_ACTIVITY:" + stepName)` — does **not** throw.
-- On `Activity.execute` throwing: catches, returns `ActivityResult(false, null, "ACTIVITY_EXCEPTION:" + exception class + optional message)`.
-- Never throws to `WorkflowExecutor` for lookup misses or stub/business failures.
-- Does not interpret `failAt`. Stubs do.
-
-`WorkflowExecutor` treats any `success=false` as the step-fail transaction above. Persistence and optimistic-lock failures on the **executor thread** are infrastructure, not step `FAILED`: do not retry the activity, do not mark the step `FAILED`, log and stop. See [Executor-thread infrastructure failures](#executor-thread-infrastructure-failures-phase-1).
+A `success=false` result is an activity failure the workflow function observes. It is not an automatic instance `FAILED` from the engine. Persistence and optimistic-lock failures on the executor thread are infrastructure: log and stop, do not mark the step `FAILED`. See [Executor-thread infrastructure failures](#executor-thread-infrastructure-failures-phase-1).
 
 ### Inter-step I/O (**Phase 1**)
 
@@ -761,7 +894,7 @@ Admit-then-run means most executor work has **no** HTTP request to fail.
 | Where | What | Client sees |
 |---|---|---|
 | Request thread (POST/GET) | Validation, admit transaction, unique-violation reload, GET load, no shard for a new key | `400` / `404` / `413` / `503` (database unreachable, or this process holds no shard for a new key) / `500` (unexpected on that request). Generic body; no SQL. An existing idempotency key is still `200`. |
-| Executor / `TaskExecutor` thread | Persistence failure, `@Version` conflict, unexpected runtime while applying a transition | Log at ERROR with `workflowId`. **Stop.** Do not retry the activity. Do not convert to step `FAILED`. Instance stays at the last **committed** leftover (`PENDING` never-started, or `RUNNING` mid-step) from the [Phase 1 leftover table](#phase-1-non-guarantees--leftovers-the-later-scanner-must-see). Subsequent `GET` is **`200`** with that leftover. Phase 2 may resume it. |
+| Executor / scheduler thread | Persistence failure, `@Version` conflict, unexpected runtime while applying a transition | Log at ERROR with `workflowId`. **Stop.** Do not convert the infrastructure failure into step `FAILED`. Subsequent `GET` is **`200`** with the last committed rows. The [crash contract](#crash-contract) is what a later pass may republish. |
 
 A controller that calls `executor.run()` on the request thread violates admit-then-run and is out of spec.
 
@@ -779,12 +912,14 @@ Demo-only. Each stub: if the workflow input JSON has `"failAt":"<this stub's nam
 
 ### Consistency model by phase
 
+Each row is that phase as it shipped. The running system is the [current contract](#current-contract), not the Phase 1 row.
+
 | Phase | Writers | SoT | Activity execution | Admission | Failure story |
 |---|---|---|---|---|---|
 | **Phase 1** | One engine process (many Tomcat threads) | Postgres | In-process, **after** each `RUNNING` commit, on a `TaskExecutor` thread | Required key; unique violation → reload → `200`; only INSERT winner starts executor | Crash mid-step leaves committed `RUNNING`; no resume |
 | **Phase 2** | One engine process | Postgres | In-process; recovery may re-invoke `RUNNING` steps and start `PENDING` instances | Same | At-least-once steps; stubs still non-idempotent (documented). Terminal `FAILED` is **not** retried until a retry policy exists. |
 | **Phase 3** | One engine process | Postgres | In-process. A poller may fail a `RUNNING` step while `execute` is still on the executor thread | Same | Due `deadline_at` → `FAILED` with error `TIMED_OUT`. Not retried. Late completion is discarded. |
-| **Phase 5** | Engine + one worker | Postgres (orchestration), Kafka (transport) | Async, at-least-once delivery | Same | Lost messages recovered by scanner; **Planned** outbox if persist-then-publish drops a publish |
+| **Phase 5** | Engine + one worker | Postgres (orchestration), Kafka (transport) | Async, at-least-once delivery | Same | Lost messages recovered by the scanner. An outbox would replace that path. It was not built. |
 | **Phase 6** | Engine + one worker | Postgres (orchestration and a separate worker database), Kafka (transport) | Worker skips execute when `(workflowId, step, attempt)` is already stored, and republishes that result | Same | Effectively-once for a finished attempt. A crash before that row is committed can still execute again |
 | **Phase 9** (optional, current-state only) | N engines | Postgres rows | Workers only; engines never run stubs | Same + row claim | `@Version` + `SKIP LOCKED` on the current rows. Not the clone's scale story |
 | **Phase 13+** | History owner per shard (Phase 21) | Append-only history; rows are a projection | Workflow tasks return commands; activities stay at-least-once (Phase 6) | Same admit key until a later API says otherwise | A command that disagrees with recorded history fails the workflow task |
@@ -796,7 +931,9 @@ Demo-only. Each stub: if the workflow input JSON has `"failAt":"<this stub's nam
 
 Do not put a distributed transaction around (1) and (2).
 
-### Phase 1 happy path
+### Phase 1 happy path (historical)
+
+The sequence below is the in-process executor. Phase 5 replaced `InProcessActivityInvoker` with Kafka. The live path is a workflow task, then an activity task. See [Phase 14](#phase-14--workflow-tasks-implemented).
 
 ```mermaid
 sequenceDiagram
@@ -889,18 +1026,19 @@ sequenceDiagram
   Note over Client: GET by id from here
 ```
 
-If the first request won the INSERT, it may also have submitted the executor before dying. The retry **must not** submit a second executor. If the process died after COMMIT and before submit, the instance stays `PENDING` — a Phase 1 leftover. Retry still returns `200` and the id; progress waits for Phase 2.
+If the first request won the INSERT, it may also have submitted the dispatcher before dying. The retry does not submit a second time. If the process died after COMMIT and before submit, the instance stays `PENDING`. Phase 1 left that row stuck. The scanner now publishes the outstanding workflow task. Retry still returns `200` and the id.
 
-**Phase 1 guarantees:**
+**What Phase 1 guaranteed, and what replaced it:**
 
-- The admit commit makes the id durable. Retry with the same required key returns that id.
-- Anything committed before a crash is visible after restart.
-- A second DB connection can observe `step=RUNNING` **while** `Activity.execute` is still running (the durability test).
-- A completed workflow stays completed across restart.
-- A failed workflow stays failed.
-- We will **not** automatically continue or retry. Startup does not scan. Idempotent `200` does not start the executor.
+- The admit commit makes the id durable. Retry with the same required key returns that id. Still true.
+- Anything committed before a crash is visible after restart. Still true.
+- A second DB connection can observe `step=RUNNING` while the activity is still running. Still true. Since Phase 5 that activity runs in the worker.
+- A completed or failed workflow stays terminal across restart. Still true. Phase 23 added `CANCELED` and `TERMINATED` to that set, and Phase 19 added `CONTINUED_AS_NEW`.
+- Phase 1 did not continue or retry. Startup did not scan. Phase 2 added `RecoveryScanner`. The live rows are the [crash contract](#crash-contract). Idempotent `200` still does not submit.
 
-### Leftovers recovery and the timeout poller act on
+### Leftovers Phase 2 and Phase 3 resumed (historical)
+
+The live rows are the [crash contract](#crash-contract). This table is what Phases 2 and 3 did, before Phase 14 replaced row re-invoke and Phase 23 added activity retry. It is not the current poller.
 
 | Leftover | How it happens | Phase 1 | Phase 2 / 3 |
 |---|---|---|---|
@@ -910,9 +1048,9 @@ If the first request won the INSERT, it may also have submitted the executor bef
 | Instance `FAILED`, some `COMPLETED`, one `FAILED`, rest `PENDING` | `failAt` or stub failure | Terminal | **Do not retry** (policy exists for `RUNNING` leftovers only) |
 | Instance `RUNNING`, all steps `COMPLETED` | Must **not** occur if workflow-complete is one transaction | Not an expected leftover | N/A if Phase 1 holds the one-transaction rule |
 
-We do **not** list "client may never learn the id" as a remaining hole: the key is required and retry is specified.
+The required idempotency key is how a client learns the id after a lost `201`. That rule still holds.
 
-This table is the Phases 2–13 contract. Since Phase 14, recovery republishes the outstanding workflow task from history, and an instance `RUNNING` with every forward row `COMPLETED` is a legal state while the closing workflow task is outstanding. See the Phase 14 crash table.
+Phase 14 replaced this table: recovery republishes the outstanding workflow task from history, and an instance `RUNNING` with every forward row `COMPLETED` is legal while the closing workflow task is outstanding. Phase 21 limits that republish to a shard this process holds. Phase 23 adds heartbeat deadlines and `WAITING` retries. The live table is the [crash contract](#crash-contract).
 
 ### Dispatch via Kafka (**implemented**, Phase 5; queues since Phase 15)
 
@@ -1069,63 +1207,46 @@ Concepts: state machine, SoT, committed visibility, idempotent admission, optimi
 
 ### Phase 2 — Crash recovery + retry with backoff (**implemented**, PR-05)
 
-**Scan target (one sentence):** resume committed `RUNNING` steps, and `PENDING` instances that never started (no step has left `PENDING`); do **not** retry terminal `FAILED` until a retry policy exists.
+Phase 2 resumed a committed `RUNNING` step by invoking it again and incrementing `attempt`, and it started a `PENDING` instance that had never left `PENDING`. It did not retry terminal `FAILED`. `next_attempt_at` (`V2`) and a `RetryPolicy` on `StepDefinition` were added here. The scanner used `idx_workflow_instance_status`. The process was still one JVM and activities were still in-process.
 
-- Scanner uses `idx_workflow_instance_status` (`PENDING` / `RUNNING`).
-- Re-invoke of a `RUNNING` step increments `attempt`.
-- Retry policy on `StepDefinition` and `next_attempt_at` are **schema/type additions in this phase**, not Phase 1.
-- `FAILED` stays terminal until that policy exists. Do not treat Phase 1 `FAILED` as retryable.
-- Tests that block a stub, kill the context, restart, and observe a second invoke.
-- Still one process, still in-process activities.
-
-Concepts: at-least-once, poison (retry cap), backoff.
+Phase 5 moved the invoke to the worker and republished the same attempt. Phase 6 stored the finished attempt. Phase 14 replaced row re-invoke with republish of the outstanding workflow task. Phase 14 removed `StepDefinition`'s `RetryPolicy` and `RETRY_EXHAUSTED`. Phase 23 put `RetryPolicy` on the schedule command. The live rows are the [crash contract](#crash-contract). `FAILED`, `COMPENSATED`, `COMPLETED`, `CONTINUED_AS_NEW`, `CANCELED`, and `TERMINATED` are still not retried. Idempotent `200` still does not submit.
 
 ### Phase 3 — Timeout poller (**implemented**, PR-06)
 
-Step timeout is a per-attempt deadline. It is not a timer step. Durable timers are history events in Phase 17.
+Phase 3 added a per-attempt deadline. It was not a timer step. Durable timers arrived as history events in Phase 17.
 
-- `StepDefinition.timeout` is a `Duration`. Null means the step never times out. Negative is rejected. Zero is already due at step-start.
-- `ORDER` sets every step to 5 minutes (`OrderWorkflowDefinition.STEP_TIMEOUT`).
-- The step-start transaction and the running-resume transaction set `workflow_step.deadline_at` to `Clock.instant()` plus that timeout. The column uses the engine clock, not PostgreSQL `now()`. `started_at` stays the database clock and is not the timeout authority. Running-resume refreshes the deadline so each attempt gets a full window.
-- `TimeoutPoller` (same JVM, startup and `workflow.timeout.interval-ms`) loads `RUNNING` instances. A `RUNNING` step whose `deadline_at` is due (`<=` the clock) is committed with the step-fail transaction: step and instance `FAILED`, error text `TIMED_OUT`, `attempt` unchanged, later steps `PENDING`, instance `output_json` null. The activity is not invoked.
-- The poller writes that transaction itself. It does not call `WorkflowDispatcher`. The inflight set would hide a workflow whose invoke is still on a `workflow-*` thread.
-- The in-flight invoke is not interrupted. When it returns, a completion or activity-failure write is discarded if the step is no longer `RUNNING`. A `@Version` conflict on that race is an executor-thread infrastructure failure: log and stop. The committed winner stands.
-- The recovery scanner does not submit a leftover whose `deadline_at` is already due. The poller fails it. If a submit is already queued and the deadline elapses before running-resume, that resume writes the same `TIMED_OUT` failure and does not invoke. Timeout wins over another attempt and over `RETRY_EXHAUSTED`.
-- `FAILED` with error `TIMED_OUT` is terminal. The recovery scanner does not select `FAILED`. There is no `TIMED_OUT` enum value and no check-constraint change.
-- Tests move a controllable `Clock`. They do not sleep for the timeout and do not compare `deadline_at` to `Instant.now()`.
+Phase 3 stored `StepDefinition.timeout` (`ORDER` was 5 minutes, `OrderWorkflowDefinition.STEP_TIMEOUT`) and wrote `workflow_step.deadline_at` from the engine `Clock` (`V3`). `started_at` stayed PostgreSQL `now()`. A due `RUNNING` step was committed as step and instance `FAILED`, error text `TIMED_OUT`, `attempt` unchanged. The activity was not interrupted. A late completion was discarded. There was no `TIMED_OUT` enum value. `RETRY_EXHAUSTED` was a Phase 2 failure text. Tests moved a controllable `Clock`.
 
-Concepts: durable time as rows plus a clock.
-
-Phase 5 result application keeps the discard rule: a late result for a step that is no longer `RUNNING` does not overwrite `FAILED`.
+Phase 14 replaced the instance-fail transaction with `ACTIVITY_TIMED_OUT` and a workflow task, and replaced `StepDefinition.timeout` with the timeout on the schedule command. Phase 23 retries that attempt when the schedule command carries a `RetryPolicy`, and appends `ACTIVITY_TIMED_OUT` only for the final attempt. A missed heartbeat uses the same event with error `HEARTBEAT_TIMEOUT`. The live clocks are [Timeouts](#timeouts). There is still no `TIMED_OUT` status. A late result whose token is no longer live appends nothing.
 
 ### Phase 4 — Harden the worker port (**Skipped**)
 
 Skipped. Review of Phase 1 found the seam already clean: `Activity` lives in `engine-api`, and `WorkflowExecutorPackageTest` keeps stub imports out of the executor. Phase 5 then replaced the in-process invoker with Kafka dispatch. The original scope is kept below for the record.
 
-Phase 1 already has `Activity` in `engine-api` and a sync `ActivityInvoker` in `engine`. Phase 4 exists only if that seam is sloppy:
+Phase 1 had `Activity` in `engine-api` and a sync `ActivityInvoker` in `engine`. The recorded scope, which was skipped, was:
 
 - contract tests for `Activity` / snapshots
 - no remaining `stub` imports outside the invoker package
 - document the Phase 5 executor rewrite (do not implement Kafka here)
 
-If Phase 1 review finds the seam already clean, this phase is a thin PR or a skip.
+Phase 1 review found the seam already clean, so this phase was skipped. The bullets above are the scope that was not built.
 
 ### Phase 5 — Kafka dispatch + one worker process (**implemented**, PR-08)
 
-- Compose gains Kafka (KRaft, no ZooKeeper).
-- Module `worker` depends on `engine-api` only and hosts the five activities. `failAt` is honored only when `spring.profiles.active=test`.
-- After the step-start commit the engine publishes `activity.tasks` and returns. `workflow_step.next_attempt_at` is the earliest republish time (`workflow.dispatch.republish-after-ms`, default 30 seconds). The publish waits for the broker ack, not for the worker.
-- The worker publishes `activity.results`. The engine applies the existing complete or fail transaction. A result for a step that is no longer `RUNNING` at that attempt is discarded.
-- Republish uses the same `attempt`. It does not increment and does not consult `RetryPolicy.maxAttempts`. The deadline still fails a stuck `RUNNING` step.
-- A crash after a mid-step complete and before the next step-start leaves instance `RUNNING`, no `RUNNING` step, and a later `PENDING` step. The scanner submits that gap and the executor starts the next step.
-- No outbox in this cut. The scanner republish replaces a lost publish. Do not add a second publish path beside it.
-- One worker JVM. No five-service split. No worker database. Stubs are still canned JSON.
+- Phase 5 added Kafka (KRaft, no ZooKeeper) to Compose.
+- Phase 5's `worker` module depended on `engine-api` only and hosted the five activities. Phase 16 added a dependency on `workflow-sdk`. `failAt` is honored only when `spring.profiles.active=test`.
+- After the step-start commit the engine published `activity.tasks` and returned. `workflow_step.next_attempt_at` was the earliest republish time (`workflow.dispatch.republish-after-ms`, default 30 seconds). The publish waited for the broker ack, not for the worker. Phase 15 changed the topic to `activity.tasks.<queue>` (`activity.tasks.order-activities` for ORDER).
+- The worker published `activity.results`. A result for a step that was no longer the outstanding attempt was discarded. That discard still holds, and Phase 15 also requires the task token.
+- Republish used the same `attempt`. It did not increment `attempt` and it did not consult `RetryPolicy.maxAttempts`. Phase 23 consults the schedule command's `RetryPolicy` only when the attempt has failed or timed out. Same-attempt republish of an `IN_FLIGHT` row is still the Phase 5 rule.
+- A crash after a mid-step complete and before the next step-start used to leave a `PENDING` gap the executor started. Phase 14 covers that gap with the outstanding workflow task.
+- This cut had no outbox. The scanner republish replaced a lost publish. Do not add a second publish path beside it. There is still no outbox table.
+- One worker JVM. No five-service split. Phase 5 had no worker database. Phase 6 added one for `activity_completion`. Stubs are still canned JSON.
 
 Concepts: at-least-once delivery, correlation by `(workflowId, step, attempt)`.
 
 ### Phase 6 — Activity idempotency + explicit at-least-once (**implemented**, PR-09)
 
-The worker database (not the engine database) stores one row per finished attempt. The correlation id is `(workflowId, stepName, attempt)`, already present on the task and the result. There is no second id and no engine-schema change.
+The worker database (not the engine database) stores one row per finished attempt. The correlation id is `(workflowId, stepName, attempt)`, already present on the task and the result. Phase 6 added no second id and no engine migration. Later phases added engine migrations for other features. `activity_completion` is still the only activity-completion store.
 
 - `activity_completion` primary key is that triple. Flyway for the worker lives in `classpath:db/worker` so the engine migrator does not see it.
 - The listener loads the row first. A hit publishes the stored success, output, and error and does not call `Activity.execute`.
@@ -1139,14 +1260,15 @@ Concepts: effectively-once for a finished attempt = at-least-once delivery + ide
 
 ### Phase 7 — Compensation / saga rollback (**implemented**, PR-10)
 
-A forward step that fails after earlier steps completed does not leave the instance `FAILED`. The failure transaction sets the instance to `COMPENSATING` and inserts one `PENDING` row per completed forward step that has a compensator, in reverse `position` order. The failed step itself is not compensated. A failure of the first step, with nothing completed, stays `FAILED`.
+Phase 7 did not leave a forward failure `FAILED` when earlier steps had completed. Its failure transaction set the instance to `COMPENSATING` and inserted one `PENDING` row per completed forward step that had a compensator, in reverse `position` order. The failed step itself was not compensated. A failure of the first step, with nothing completed, stayed `FAILED`.
 
-- Compensation rows are new steps (`COMPENSATE_CREATE_ORDER`, and so on). They use the normal `PENDING` / `RUNNING` / `COMPLETED` walk and a distinct idempotency key from the forward attempt.
-- When a compensation activity succeeds, the forward step it undoes becomes `COMPENSATED`. Its forward `output_json` stays.
-- The last compensation success and instance `COMPENSATED` commit together. Instance `output_json` stays null. `error` stays the forward failure.
-- A compensation failure or timeout sets the instance `FAILED`. Remaining compensation rows stay `PENDING`.
-- `COMPENSATING` is resumed by the recovery scanner and watched by the timeout poller. `COMPENSATED` and `FAILED` are terminal.
-- Stubs still return canned JSON. This is not a graph engine.
+- Compensation rows were new steps (`COMPENSATE_CREATE_ORDER`, and so on). They used the normal `PENDING` / `RUNNING` / `COMPLETED` walk.
+- When a compensation activity succeeded, the forward step it undid became `COMPENSATED`. Its forward `output_json` stayed.
+- Phase 7 committed the last compensation success and instance `COMPENSATED` together. Instance `output_json` stayed null. `error` stayed the forward failure.
+- A compensation failure or timeout set the instance `FAILED`. Remaining compensation rows stayed `PENDING`.
+- `COMPENSATING` was resumed by the scanner. `COMPENSATED` and `FAILED` were terminal.
+
+Phase 14 and Phase 16 replaced that batch insert. `ACTIVITY_FAILED` and `ACTIVITY_TIMED_OUT` leave the instance status alone. A compensation row is inserted when that activity is scheduled, and the instance becomes `COMPENSATING` in that same schedule. `ACTIVITY_COMPLETED` only completes the step. Instance `COMPENSATED` is set later, on `WORKFLOW_FAILED`, when every compensation row is `COMPLETED`. Otherwise `WORKFLOW_FAILED` sets `FAILED`. There are no leftover `PENDING` compensation rows after a compensation failure. The saga itself is a try/catch in `OrderWorkflowImpl`. Stubs still return canned JSON. This is not a graph engine. See [Phase 14](#phase-14--workflow-tasks-implemented).
 
 ### Phase 7 statuses
 
@@ -1205,9 +1327,9 @@ gRPC-if-Kafka-is-slow is not a phase. Workflow tasks and activity tasks, task qu
 
 Append-only events for one execution, written in one transaction. Event identity is the workflow execution plus a monotonic `event_id` starting at 1. `workflow_event` is that log. `GET` still reads `workflow_instance` and `workflow_step`, which are the projection updated in the same transaction.
 
-- Admission appends `WORKFLOW_ADMITTED`. Each later committed transition appends its own event: step start, step complete, workflow complete, step fail, compensation planned, instance `COMPENSATING` or `FAILED`, forward step `COMPENSATED`, and instance `COMPENSATED`.
-- `RecoveryScanner` reads that history, then decides from the projection. An empty history is logged and the projection is still used, so a row written before this table existed can resume. Phase 14 replaces this: the scanner republishes the outstanding workflow task, and the worker decides by replaying history.
-- Nothing replays workflow code in this phase. A republish that does not change a row appends nothing. Phase 14 is the phase that replays.
+- Phase 13 appended `WORKFLOW_ADMITTED` at admission. Each later committed transition appended its own step-level event: step start, step complete, workflow complete, step fail, compensation planned, instance `COMPENSATING` or `FAILED`, forward step `COMPENSATED`, and instance `COMPENSATED`. Those type names are not in `HistoryEventType`. Phase 14 replaced them. The live set is listed in [Phase 14](#phase-14--workflow-tasks-implemented).
+- Phase 13's scanner read that history and then decided from the projection. An empty history was logged and the projection was still used, so a row written before the table existed could resume. Phase 14 replaced that: the scanner republishes the outstanding workflow task, and the worker decides by replaying history.
+- Nothing replayed workflow code in this phase. A republish that did not change a row appended nothing. Phase 14 is the phase that replays.
 
 ### Phase 14 — Workflow tasks (**implemented**)
 
@@ -1215,17 +1337,17 @@ Depends on Phase 13. History is now the source of truth. `workflow_instance` and
 
 **Decision loop**
 
-1. The engine appends `WORKFLOW_TASK_SCHEDULED` whenever the workflow must decide. That happens at admission, after an activity result or timeout, and after a failed or timed-out workflow task. At most one workflow task is outstanding per execution. A task is identified by `(workflowId, scheduledEventId, attempt)`.
+1. The engine appends `WORKFLOW_TASK_SCHEDULED` whenever the workflow must decide. That happens at admission, after an activity result or a final activity timeout, after a failed or timed-out workflow task, and, since Phases 17 and 23, after a signal, a fired timer, or a cancel request when no task is outstanding. At most one workflow task is outstanding per execution. A task is identified by `(workflowId, scheduledEventId, attempt)`. Since Phase 15 the completion must also present the task token.
 2. After commit, the engine publishes a `WorkflowTask`. Since Phase 15 the topic is `workflow.tasks.<queue>` (`workflow.tasks.order-workflows` for ORDER, or the worker's sticky queue). The task carries the type, `definitionVersion`, input, the task token, and the history up to and including its own `WORKFLOW_TASK_SCHEDULED`. A sticky delivery carries only the events after the prefix that worker cached. A child or a continued run is published the same way, on its own queue and token, with that run's history only. The run lives on its parent's stored shard.
 3. The worker (`WorkflowTaskListener`, group `workflow-worker-workflow-tasks`) runs the `WorkflowDecider` for the type. Since Phase 16 that is a thin adapter over the workflow function (`OrderWorkflowImpl` in production). The SDK replays the function from the beginning on a workflow-sdk thread and returns every command, up to the first activity or child whose result is not in history yet. On a sticky delivery the listener first appends the new events to `StickyHistoryCache` and the SDK replays that full list. The cache key is the run id. The listener publishes a `WorkflowTaskCompletion` on `workflow.task.results`, echoing the task token and naming the worker's sticky queue.
-4. The engine (`WorkflowTaskResultListener`, group `workflow-engine-workflow-tasks-` plus this server's owner id) acknowledges a completion for a shard it does not hold and appends nothing. The owner fences the stored shard, then locks the instance. A completion whose task token is unknown is discarded. `CommandMatcher` compares command `i` with recorded command event `i`. The command events are `ACTIVITY_SCHEDULED`, `TIMER_STARTED`, `MARKER_RECORDED`, `WORKFLOW_COMPLETED`, `WORKFLOW_FAILED`, `CHILD_WORKFLOW_STARTED`, and `WORKFLOW_CONTINUED_AS_NEW`. A marker, a timer, and a child start do not close the workflow.
+4. The engine (`WorkflowTaskResultListener`, group `workflow-engine-workflow-tasks-` plus this server's owner id) acknowledges a completion for a shard it does not hold and appends nothing. The owner fences the stored shard, then locks the instance. A completion whose task token is unknown is discarded. `CommandMatcher` compares command `i` with recorded command event `i`. The command events are `ACTIVITY_SCHEDULED`, `TIMER_STARTED`, `MARKER_RECORDED`, `WORKFLOW_COMPLETED`, `WORKFLOW_FAILED`, `WORKFLOW_CANCELED`, `CHILD_WORKFLOW_STARTED`, and `WORKFLOW_CONTINUED_AS_NEW`. A marker, a timer, and a child start do not close the workflow. `WORKFLOW_CANCELED` does (Phase 23).
 5. On acceptance, one transaction appends `WORKFLOW_TASK_COMPLETED`, then one event per new command. A child start and continue-as-new also admit the new run in that transaction, on the parent's shard. If a result the worker did not see arrived after the task's scheduled event, it also appends a follow-up `WORKFLOW_TASK_SCHEDULED`. After commit, the engine publishes each new activity task and each scheduled workflow task. The new run's token is minted on that first route, inside a fenced transaction.
 6. An activity result (`activity.results`) is applied only by the shard owner, and only when the token is live. It appends `ACTIVITY_COMPLETED` or `ACTIVITY_FAILED`, and `WORKFLOW_TASK_SCHEDULED` when no task is outstanding. A child result is the same kind of external event for the parent, on that same shard.
 
 
-Commands (`com.workflowengine.api.workflow`, JDK-only): `SCHEDULE_ACTIVITY(activityName, startToCloseTimeoutMillis)`, `START_TIMER(timerId, durationMillis)`, `COMPLETE_WORKFLOW(resultJson)`, `FAIL_WORKFLOW(error)`, `RECORD_MARKER(changeId, version)`, `START_CHILD_WORKFLOW(workflowType, inputJson, workflowId)`, and `CONTINUE_AS_NEW(inputJson)`. `WorkflowCommand` is a tagged union of one attributes record per type. Signals and timer firings are external events, not commands.
+Commands (`WorkflowCommandType`): `SCHEDULE_ACTIVITY`, `COMPLETE_WORKFLOW`, `FAIL_WORKFLOW`, `START_TIMER`, `RECORD_MARKER`, `START_CHILD_WORKFLOW`, `CONTINUE_AS_NEW`, and `CANCEL_WORKFLOW`. `SCHEDULE_ACTIVITY` carries the activity name, start-to-close timeout, optional heartbeat timeout, and optional `RetryPolicy` (`ScheduleActivityAttributes`). ORDER uses the two-argument form: name and start-to-close only. `WorkflowCommand` is a tagged union of one attributes record per type. Signals, timer firings, a cancel request, and a terminate are external events, not commands.
 
-Events (`HistoryEventType`): `WORKFLOW_ADMITTED`, `WORKFLOW_TASK_SCHEDULED`, `WORKFLOW_TASK_COMPLETED`, `WORKFLOW_TASK_FAILED`, `WORKFLOW_TASK_TIMED_OUT`, `ACTIVITY_SCHEDULED`, `ACTIVITY_COMPLETED`, `ACTIVITY_FAILED`, `ACTIVITY_TIMED_OUT`, `WORKFLOW_COMPLETED`, `WORKFLOW_FAILED`, `MARKER_RECORDED`, `CHILD_WORKFLOW_STARTED`, `CHILD_WORKFLOW_COMPLETED`, `CHILD_WORKFLOW_FAILED`, and `WORKFLOW_CONTINUED_AS_NEW`. The Phase 13 step-level event types are replaced. A result or task event names its scheduling event in `scheduled_event_id`. A marker stores its change id in `step_name` and its version in `attempt`. A child event stores the other run in `related_workflow_id`.
+Events (`HistoryEventType`), the live set: `WORKFLOW_ADMITTED`, `WORKFLOW_TASK_SCHEDULED`, `WORKFLOW_TASK_COMPLETED`, `WORKFLOW_TASK_FAILED`, `WORKFLOW_TASK_TIMED_OUT`, `ACTIVITY_SCHEDULED`, `ACTIVITY_COMPLETED`, `ACTIVITY_FAILED`, `ACTIVITY_TIMED_OUT`, `WORKFLOW_COMPLETED`, `WORKFLOW_FAILED`, `TIMER_STARTED`, `TIMER_FIRED`, `WORKFLOW_SIGNALED`, `MARKER_RECORDED`, `CHILD_WORKFLOW_STARTED`, `CHILD_WORKFLOW_COMPLETED`, `CHILD_WORKFLOW_FAILED`, `WORKFLOW_CONTINUED_AS_NEW`, `WORKFLOW_CANCEL_REQUESTED`, `WORKFLOW_CANCELED`, and `WORKFLOW_TERMINATED`. Phase 14 replaced the Phase 13 step-level event types. Later phases added the timer, signal, marker, child, continue-as-new, cancel, and terminate events. A result or task event names its scheduling event in `scheduled_event_id`. A marker stores its change id in `step_name` and its version in `attempt`. A child event stores the other run in `related_workflow_id`. Heartbeats are not events.
 
 **Rejection (non-determinism)**
 
@@ -1287,26 +1409,19 @@ The `GET` body is unchanged in shape.
 
 Phase 16 moved this saga into `OrderWorkflowImpl`. The behavior Phase 14 shipped is unchanged: five forward activities in order, each with a 5-minute start-to-close timeout; on success, complete with the last output; on failure or timeout, `COMPENSATE_<name>` for each completed activity, newest first, then `FAIL_WORKFLOW` with the original error; a failed compensation fails with that compensation's error. `OrderWorkflowDecider` is the adapter that replays the function. `OrderWorkflowDefinition` keeps only the row layout and the forward/compensation names that the projection uses. `failAt` still lives only in the worker's stubs under the `test` profile.
 
-**Crash and recovery**
+**Crash and recovery (as Phase 14 left it)**
 
-| Leftover | Behavior |
-|---|---|
-| Task committed but not published (crash, broker down) | `WorkflowExecutor` remembers in memory the tasks this process published. After a restart that record is empty, so the `RecoveryScanner` startup pass republishes every outstanding task. The periodic pass republishes a due task this process has not sent. |
-| Task published and never answered | The workflow-task timeout retries it with the next attempt. |
-| Completion published twice, or for an old attempt | Discarded (not the outstanding task). |
-| Activity `RUNNING`, `next_attempt_at` due, deadline not due | Republished at the same attempt, at most once per `republish-after-ms` per process. Phase 6 dedupe returns the stored result. |
-| Activity deadline due | `ACTIVITY_TIMED_OUT`, then a workflow task. The activity is not invoked again. |
-| Terminal execution | Never selected. Idempotent `POST` `200` never submits. |
-| Open execution admitted by Phase 13 code (no workflow-task events) | Skipped with WARN. Drop the local volume when upgrading. |
-| History and row disagree about the outstanding task | Skipped with ERROR. |
+Phase 14 republished an outstanding workflow task from history, timed out an unanswered task, discarded a stale completion, and republished a due `RUNNING` activity at the same attempt. A due activity deadline appended `ACTIVITY_TIMED_OUT`. Terminal executions were not selected. An open execution with no workflow-task history was skipped with a warning. A history/row mismatch was skipped with an error.
+
+Phase 21 limits republish, timeout, and timer fire to a shard this process holds. Phase 23 adds `HEARTBEAT_TIMEOUT` and `WAITING` retries that append nothing until the final attempt. The live table is the [crash contract](#crash-contract). Do not implement from this paragraph alone. The in-memory published set is still cleared on restart, so the owner's startup pass republishes outstanding tasks on shards it holds.
 
 The scanner reads history to find the outstanding task, which is the newest `WORKFLOW_TASK_SCHEDULED` that no completion, failure, or timeout references. It cross-checks the row.
 
 **Replaced invariants**
 
 - *"Commit last-step `COMPLETED` and instance `COMPLETED` in one transaction"* no longer holds. The last activity's result commits with a workflow task, and the close commits when that task is accepted. The window between them (instance `RUNNING` and all forward rows `COMPLETED`) is legal, because the outstanding workflow task covers it, and a lost task is repaired by recovery or by the timeout.
-- `RetryPolicy` and `RETRY_EXHAUSTED` are removed. Activity retry policy is Phase 23.
-- `StepDefinition.timeout` and `OrderWorkflowDefinition.STEP_TIMEOUT` are replaced by the timeout on the schedule command.
+- Phase 14 removed the `RetryPolicy` that had lived on `StepDefinition`, and the `RETRY_EXHAUSTED` failure text. Neither name is in the code. Phase 23 added a different `RetryPolicy` on `ScheduleActivityAttributes`. Null means one attempt.
+- Phase 14 removed `StepDefinition.timeout` and `OrderWorkflowDefinition.STEP_TIMEOUT`. The start-to-close timeout is on the schedule command (`ORDER`: `OrderWorkflow.ACTIVITY_TIMEOUT`, 5 minutes).
 
 **Known gaps left after Phase 15**
 
@@ -1415,7 +1530,7 @@ A version outside `[minSupported, maxSupported]`, including `DEFAULT_VERSION` wh
 
 **Storage and matching**
 
-`MARKER_RECORDED` is a command event, with `ACTIVITY_SCHEDULED`, `TIMER_STARTED`, `WORKFLOW_COMPLETED`, `WORKFLOW_FAILED`, `CHILD_WORKFLOW_STARTED`, and `WORKFLOW_CONTINUED_AS_NEW`. The change id is `workflow_event.step_name` (1..64 characters, replayed as `HistoryEvent.activityName`). The version is `workflow_event.attempt` (replayed as `HistoryEvent.attempt`). `WorkflowProjection` ignores the event: no step row and no status change. Command `i` must still match recorded command event `i`. A marker matches when the change id and the version match. It does not close the workflow, so later commands in that completion remain valid. Omitting a recorded marker, or emitting a different one at that position, is `NON_DETERMINISTIC`. Nothing from that completion is appended, and the execution stays open.
+`MARKER_RECORDED` is a command event, with `ACTIVITY_SCHEDULED`, `TIMER_STARTED`, `WORKFLOW_COMPLETED`, `WORKFLOW_FAILED`, `WORKFLOW_CANCELED`, `CHILD_WORKFLOW_STARTED`, and `WORKFLOW_CONTINUED_AS_NEW`. The change id is `workflow_event.step_name` (1..64 characters, replayed as `HistoryEvent.activityName`). The version is `workflow_event.attempt` (replayed as `HistoryEvent.attempt`). `WorkflowProjection` ignores the event: no step row and no status change. Command `i` must still match recorded command event `i`. A marker matches when the change id and the version match. It does not close the workflow, so later commands in that completion remain valid. Omitting a recorded marker, or emitting a different one at that position, is `NON_DETERMINISTIC`. Nothing from that completion is appended, and the execution stays open.
 
 **ORDER**
 
@@ -1775,24 +1890,26 @@ Two processes are supported when each appends only for shards it currently lease
 
 ## First Milestone: Acceptance Criteria (Phase 1)
 
-This is the implementation gate. If a PR adds anything not listed, it is out of scope.
+This was the Phase 1 gate. Later phases changed several rows. The live behavior is [Current contract](#current-contract). A new PR is not limited to this list.
 
-### In scope — must work
+### What Phase 1 required
 
-1. `docker compose up -d` starts PostgreSQL 16 with a healthcheck. No other infrastructure.
-2. `engine` Spring Boot app starts against that database, Flyway applies `V1`, Actuator **health** is UP. Other actuator endpoints are not exposed.
-3. `POST /api/v1/workflows` with `type=ORDER` and a required `idempotencyKey` returns `201`, `Location: /api/v1/workflows/{id}`, and the **admit snapshot**: `status=PENDING`, `version=0`, `currentStep=null`, five `PENDING` steps, `output=null`. Tests **must not** accept an already-advanced `201` body. PR-04 proves this by blocking the first stub: `POST` returns that admit body **while** the stub is still blocked (executor has not finished step 0).
-4. Tests poll `GET /api/v1/workflows/{id}` until `COMPLETED` (timeout ~5s). Then: five steps `COMPLETED` in `position` order 0..4, `attempt = 1`, instance `version = 10` (`11` since Phase 14), `definitionVersion = 1`, `currentStep = SEND_NOTIFICATION`, instance `output` equals the last step output.
-5. Unknown `type` or missing `idempotencyKey` → `400`. Unknown id → `404`. Body `> 64 KB` → `413`.
-6. A second `POST` with the same `idempotencyKey` returns `200` and the **same** `id`, does not create a second instance, and does not submit a second executor (invocation counters stay put if the first run already finished; if the first is in flight, still one executor). Unique-key-violation path is tested with concurrent POSTs, not only with a sequential SELECT-then-INSERT happy path.
-7. `failAt: "PROCESS_PAYMENT"` yields, after GET reaches terminal: instance `FAILED`, `currentStep=PROCESS_PAYMENT`, payment step `FAILED` with `completedAt` set, shipment and notification `PENDING` with null `startedAt`, earlier steps `COMPLETED`. `failAt: "CREATE_ORDER"` fails the first step; rest `PENDING`. Unknown `failAt` completes successfully.
-8. Process restart: after GET has observed `COMPLETED` or `FAILED`, kill the JVM, start it again, `GET` matches what was in Postgres. Version and statuses unchanged. No executor work on startup.
-9. **Durability / no-resume (required, lives in PR-03 against the executor, not only HTTP):** a stub blocks inside `execute`. On a **second DB connection / new transaction** (not the executor’s session), the corresponding step is visible as `RUNNING` and the instance as `RUNNING`. Then tear down the context (or release the stub and finish). Start a **new** Spring context against the same database: `GET`/repository load shows `RUNNING`, and the stub invocation counter does **not** increase. Inserting a `RUNNING` row by hand is **not** a substitute for this test.
-10. `@Version` increments match the transition table (happy path ends at 10). Timestamps on read-back come from the DB (`created_at` / `updated_at` / `started_at` / `completed_at` are not JVM-assigned in assertions).
-11. JUnit 5 + Testcontainers PostgreSQL cover persistence and the cases above. No Kafka Testcontainers. No CI job required.
-12. Local path documented in the Phase 1 README: compose up, run engine, curl POST, curl GET (poll). `docs/` contains this design document (copied in PR-04).
+1. Phase 1 `docker compose up -d` started PostgreSQL 16 only. Compose now also starts worker Postgres, Kafka, the engine, Caddy, and the worker.
+2. The engine starts against that database. Flyway applies every migration through `V15` (there is no `V8` or `V10`). Actuator exposes **health** only. Still true.
+3. `POST /api/v1/workflows` with `type=ORDER` and a required `idempotencyKey` returns `201`, `Location: /api/v1/workflows/{id}`, and the admit snapshot: `status=PENDING`, `version=0`, `currentStep=null`, five `PENDING` steps, `output=null`. Tests must not accept an already-advanced `201`. Still true. Since Phase 22 the call also sends a bearer token.
+4. Poll `GET` until `COMPLETED`. Five steps `COMPLETED` in position order, `attempt = 1`, `definitionVersion = 1`, `currentStep = SEND_NOTIFICATION`, instance output equals the last step output. Phase 1 ended at `version = 10`. Since Phase 14 the happy path ends at **11**.
+5. Unknown `type` or missing `idempotencyKey` is `400`. Unknown id is `404`. Body over 64 KB is `413`. Still true. A missing bearer token is `401`, and an anonymous oversized body is `401` because auth runs first.
+6. A second `POST` with the same key returns `200` and the same id, does not create a second instance, and does not submit again. Still true.
+7. Phase 1 `failAt=PROCESS_PAYMENT` ended `FAILED` at the payment step. Phase 7 compensates. The live result is `COMPENSATED` at version **11**, with compensation steps completed and the forward payment step `FAILED`. `failAt=CREATE_ORDER` is `FAILED` at version **3** (it was 2 through Phase 13). Unknown `failAt` still completes.
+8. After `GET` has observed a terminal status, a restart returns that same snapshot. Phase 1 did no work on startup. `RecoveryScanner` now republishes outstanding work. It does not retry a terminal instance.
+9. Durability still requires a second database connection to observe `RUNNING` while the activity is blocked. Phase 1's new context did not invoke again. Phase 2 re-invoked. Phase 14 republishes the same attempt. Phase 6 returns the stored result when the worker has already committed the attempt, so the stub counter does not increase. Inserting a `RUNNING` row by hand is not a substitute.
+10. `@Version` matches the [transaction model](#transaction-model): happy path **11**, not the Phase 1–13 table's 10. Read-back timestamps come from the database.
+11. Tests use JUnit and Testcontainers PostgreSQL. Kafka tests use Testcontainers Kafka since Phase 5. There is still no CI job in the repository.
+12. The Phase 1 curl against `http://localhost:8080` is historical. The current commands are in the README (`https://localhost:8443` and a bearer token).
 
 ### Explicitly out of scope for Phase 1
+
+Later phases built Kafka, the worker, recovery, timeouts, compensation, history, and the routes this list excluded. This list is the Phase 1 boundary, not a description of the tree.
 
 - Kafka, Redis, Elasticsearch, schema registry
 - Any `worker*` module or empty service
@@ -1868,15 +1985,15 @@ Deferred, **non-blocking** for Phase 1:
 - Kleppmann, *Designing Data-Intensive Applications* — SoT, at-least-once, idempotency.
 - Transactional outbox pattern — Phase 5/6 option.
 
-No Temporal trademarked protocol names are used as our types. `WorkflowExecutor`, `WorkflowInstance`, `Activity`, `ActivityInvoker` are ours and imply no wire compatibility.
+No Temporal trademarked protocol names are used as our types. `WorkflowExecutor`, `WorkflowInstance`, and `Activity` are ours and imply no wire compatibility. Phase 1's `ActivityInvoker` is gone. The worker calls `WorkerActivityInvoker`.
 
 ---
 
 ## PR Plan
 
-Incremental, independently reviewable, independently mergeable. **PR-01 through PR-04 are Phase 1.** Later PRs map to later phases and are not started until Phase 1 is accepted.
+Incremental, independently reviewable, independently mergeable. **PR-01 through PR-04 were Phase 1.** Later PRs were not opened until that phase was accepted. PR-05 through PR-26 have landed, except Phase 4 (skipped), Phases 8 and 9 (not planned), and Phases 10 and 12 (withdrawn).
 
-Do not open a PR that scaffolds unused worker services, Kafka, or a designer.
+Do not open a PR that scaffolds an unused worker module or a designer. Kafka is already the task carrier. Do not add a second one, and do not make it the source of truth.
 
 ### PR-01 — Bootstrap parent, modules, Postgres, and a bootable engine
 
@@ -1925,7 +2042,7 @@ Do not open a PR that scaffolds unused worker services, Kafka, or a designer.
 - **Title:** Step timeouts via Postgres-backed poller
 - **Files/components:** `StepDefinition.timeout`; `V3` `deadline_at`; `TimeoutPoller`; discard of a late completion; tests with a controllable clock
 - **Depends on:** PR-05
-- **Description:** Durable time. Still one process. Not timer steps. Status stays `FAILED` with error `TIMED_OUT`.
+- **Description:** Durable time, as Phase 3 shipped it: one process, not a timer step, instance `FAILED` with error `TIMED_OUT`. Phase 14 and Phase 23 replaced that close. The live rule is the [crash contract](#crash-contract): `ACTIVITY_TIMED_OUT` only when the retry policy is exhausted, and the instance status is left for the workflow.
 
 ### PR-07 — Invoker / Activity contract hardening (**Phase 4**, skip if redundant)
 

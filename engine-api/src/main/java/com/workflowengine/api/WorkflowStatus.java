@@ -19,7 +19,11 @@ public enum WorkflowStatus {
     /** Admit transaction: instance exists, no step has started. {@code current_step} is null. */
     PENDING,
 
-    /** At least one step has been started; the saga is in flight or leftover. */
+    /**
+     * The first workflow task has completed, or a step has started. The saga is
+     * in flight or leftover. A timer-only or signal-only run is {@code RUNNING}
+     * with no step row.
+     */
     RUNNING,
 
     /** Last step committed {@code COMPLETED} in the same workflow-complete transaction as this status. Terminal. */

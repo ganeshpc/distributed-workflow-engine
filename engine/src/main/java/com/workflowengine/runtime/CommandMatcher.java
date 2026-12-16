@@ -16,11 +16,19 @@ import java.util.Set;
  * <p>The worker replays the whole history and returns every command its
  * decision code produced, from the beginning. The recorded <em>command
  * events</em> are the history's {@code ACTIVITY_SCHEDULED},
- * {@code WORKFLOW_COMPLETED}, and {@code WORKFLOW_FAILED} events, in order.
- * Command {@code i} must match recorded command event {@code i}: the same
- * command type and, for an activity, the same activity name. The commands past
- * the last recorded command event <em>extend</em> history and are the only ones
- * appended.
+ * {@code MARKER_RECORDED}, {@code WORKFLOW_COMPLETED}, and
+ * {@code WORKFLOW_FAILED} events, in order. Command {@code i} must match
+ * recorded command event {@code i}: the same command type, the same activity
+ * name for an activity, and the same change id and version for a marker. A
+ * marker does not close the workflow, so commands after it in the same
+ * completion are still an extension. The commands past the last recorded
+ * command event <em>extend</em> history and are the only ones appended.
+ *
+ * <p>There is no special case for a missing marker. Workflow code that is
+ * replaying history written before {@code getVersion} existed does not emit a
+ * marker command, so the commands that follow keep their positions. Emitting
+ * a marker the history does not have at that position is
+ * {@link #NON_DETERMINISTIC}.
  *
  * <p>Rejections:
  * <ul>
@@ -99,7 +107,7 @@ public final class CommandMatcher {
         for (HistoryEvent event : recordedCommands) {
             if (event.eventType() == HistoryEventType.ACTIVITY_SCHEDULED) {
                 scheduled.add(event.activityName());
-            } else {
+            } else if (event.eventType() != HistoryEventType.MARKER_RECORDED) {
                 closed = true;
             }
         }
@@ -134,6 +142,7 @@ public final class CommandMatcher {
     static WorkflowCommandType commandTypeOf(HistoryEventType type) {
         return switch (type) {
             case ACTIVITY_SCHEDULED -> WorkflowCommandType.SCHEDULE_ACTIVITY;
+            case MARKER_RECORDED -> WorkflowCommandType.RECORD_MARKER;
             case WORKFLOW_COMPLETED -> WorkflowCommandType.COMPLETE_WORKFLOW;
             case WORKFLOW_FAILED -> WorkflowCommandType.FAIL_WORKFLOW;
             default -> null;
@@ -144,24 +153,32 @@ public final class CommandMatcher {
         if (actual.type() != commandTypeOf(expected.eventType())) {
             return false;
         }
-        if (actual.type() == WorkflowCommandType.SCHEDULE_ACTIVITY) {
-            return actual.scheduleActivity().activityName().equals(expected.activityName());
-        }
-        return true;
+        return switch (actual.type()) {
+            case SCHEDULE_ACTIVITY -> actual.scheduleActivity().activityName().equals(expected.activityName());
+            case RECORD_MARKER -> expected.attempt() != null
+                    && expected.attempt() == actual.recordMarker().version()
+                    && actual.recordMarker().changeId().equals(expected.activityName());
+            default -> true;
+        };
     }
 
     private static String describe(HistoryEvent event) {
-        return event.eventType() == HistoryEventType.ACTIVITY_SCHEDULED
-                ? "ACTIVITY_SCHEDULED(" + event.activityName() + ")"
-                : event.eventType().name();
+        return switch (event.eventType()) {
+            case ACTIVITY_SCHEDULED -> "ACTIVITY_SCHEDULED(" + event.activityName() + ")";
+            case MARKER_RECORDED -> "MARKER_RECORDED(" + event.activityName() + "," + event.attempt() + ")";
+            default -> event.eventType().name();
+        };
     }
 
     private static String describe(WorkflowCommand command) {
         if (command == null) {
             return "null";
         }
-        return command.type() == WorkflowCommandType.SCHEDULE_ACTIVITY
-                ? "SCHEDULE_ACTIVITY(" + command.scheduleActivity().activityName() + ")"
-                : command.type().name();
+        return switch (command.type()) {
+            case SCHEDULE_ACTIVITY -> "SCHEDULE_ACTIVITY(" + command.scheduleActivity().activityName() + ")";
+            case RECORD_MARKER -> "RECORD_MARKER(" + command.recordMarker().changeId()
+                    + "," + command.recordMarker().version() + ")";
+            default -> command.type().name();
+        };
     }
 }

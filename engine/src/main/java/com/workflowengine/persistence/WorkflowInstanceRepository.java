@@ -47,4 +47,25 @@ public interface WorkflowInstanceRepository extends JpaRepository<WorkflowInstan
      */
     @EntityGraph(attributePaths = "steps")
     List<WorkflowInstanceEntity> findByStatusIn(Collection<WorkflowStatus> statuses);
+
+    /**
+     * Runs whose {@code parent_workflow_id} is {@code parentWorkflowId}.
+     *
+     * <p>A continue-as-new of the child copies the parent, so this list is every
+     * run of every child the parent started, not only the first run of each.
+     *
+     * @param parentWorkflowId the run that started the children
+     * @return matching runs with steps loaded; empty when there are none
+     */
+    @EntityGraph(attributePaths = "steps")
+    List<WorkflowInstanceEntity> findByParentWorkflowId(UUID parentWorkflowId);
+
+    /**
+     * Every run in one continue-as-new chain, oldest {@code created_at} first.
+     *
+     * @param lineageId the first run's id
+     * @return the chain with steps loaded; empty when the lineage does not exist
+     */
+    @EntityGraph(attributePaths = "steps")
+    List<WorkflowInstanceEntity> findByLineageIdOrderByCreatedAtAsc(UUID lineageId);
 }

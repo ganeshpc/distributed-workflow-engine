@@ -16,7 +16,8 @@ import java.util.UUID;
  * One unfired durable timer.
  *
  * <p>Inserted when {@code TIMER_STARTED} is appended. Deleted when
- * {@code TIMER_FIRED} is appended, in that same transaction. The row is the
+ * {@code TIMER_FIRED} is appended, in that same transaction, or when the run
+ * continues as new and drops the timer. The row is the
  * poller's source of due timers; history remains the source of truth for
  * replay. {@code fireAt} is the engine clock plus the command duration.
  *

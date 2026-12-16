@@ -39,9 +39,9 @@ public interface WorkflowDefinition {
      * Returns the forward activities in projection order. Index is {@code position}.
      *
      * <p>Empty when the workflow schedules no activities (a timer and signal
-     * workflow, for example). ORDER returns five names.
+     * workflow, or a child-only probe). ORDER returns five names.
      *
-     * @return immutable list; never null
+     * @return immutable list, empty when the type schedules no activities; never null
      */
     List<StepDefinition> steps();
 

@@ -43,6 +43,8 @@ import java.util.UUID;
  * decision on the parent. This type does not publish tasks; the caller does
  * that after commit. It does not flush: a flush would also write the already
  * dirty parent and bump {@code @Version} a second time in the same transaction.
+ * {@link WorkflowHistory#persist} enqueues the new run for the visibility index;
+ * that insert waits until {@code beforeCommit} and does not add a version bump.
  * The child row is {@code persist}ed before its events so the insert order
  * satisfies the history foreign key. The new run copies the type's workflow
  * task queue onto {@code task_queue}. Its task token is not inserted here:
@@ -276,7 +278,7 @@ public class LinkedExecutions {
                 history.prepare(run, NewHistoryEvent.admitted(inputJson, parentWorkflowId, continuedFrom), databaseNow),
                 history.prepare(run, NewHistoryEvent.workflowTaskScheduled(1), databaseNow));
         entityManager.persist(run);
-        history.persist(events);
+        history.persist(run, events);
     }
 
     private String rejectChild(StartChildWorkflowAttributes attributes) {

@@ -28,10 +28,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Flyway through V11 plus JPA: five steps, unique idempotency key, unique position,
- * {@code @Version} starts at 0, {@code deadline_at} round-trips. No executor and no REST.
- * V9 adds timers and V11 adds child workflows and continue-as-new. The current
- * version is the highest migration present, which is 11.
+ * Flyway through the highest migration plus JPA: five steps, unique idempotency key,
+ * unique position, {@code @Version} starts at 0, {@code deadline_at} round-trips.
+ * No executor and no REST. V7 adds task queues, V9 adds timers, V11 adds child
+ * workflows and continue-as-new, and V12 adds the visibility index. The current
+ * version is the highest migration present.
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE, properties = {
         "spring.kafka.consumer.group-id=persistence-test-activity-results",
@@ -77,7 +78,7 @@ class WorkflowPersistenceTest {
 
     @Test
     void persistsInstanceWithFiveStepsAndReloads() {
-        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("11");
+        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("12");
 
         String idempotencyKey = "order-" + UUID.randomUUID();
         WorkflowInstanceEntity saved = persistOrderInstance(idempotencyKey);

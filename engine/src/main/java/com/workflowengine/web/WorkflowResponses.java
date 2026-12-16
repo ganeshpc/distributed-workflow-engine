@@ -2,6 +2,7 @@ package com.workflowengine.web;
 
 import com.workflowengine.api.StepSnapshot;
 import com.workflowengine.api.WorkflowSnapshot;
+import com.workflowengine.visibility.VisibilityPage;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -9,7 +10,7 @@ import tools.jackson.databind.ObjectMapper;
 import java.util.List;
 
 /**
- * Maps {@link WorkflowSnapshot} JSON strings into Jackson trees for HTTP.
+ * Maps domain snapshots and visibility pages into HTTP records.
  *
  * <p>Invalid stored JSON is an illegal state (the engine wrote it), not a
  * client 400. Package-private; only the web adapter uses this.
@@ -49,6 +50,27 @@ final class WorkflowResponses {
                 snapshot.continuedFromWorkflowId(),
                 snapshot.continuedWorkflowId()
         );
+    }
+
+    /**
+     * Copies a visibility page into the list body. Does not add input, output,
+     * or the idempotency key; those fields are not on the page.
+     *
+     * @param page index page; not null
+     * @return HTTP list body
+     */
+    static WorkflowListResponse list(VisibilityPage page) {
+        List<WorkflowListItem> items = page.workflows().stream()
+                .map(hit -> new WorkflowListItem(
+                        hit.workflowId(),
+                        hit.type(),
+                        hit.status(),
+                        hit.startTime(),
+                        hit.closeTime(),
+                        hit.taskQueue(),
+                        hit.parentWorkflowId()))
+                .toList();
+        return new WorkflowListResponse(items, page.nextPageToken());
     }
 
     /**

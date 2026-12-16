@@ -26,7 +26,8 @@ public record VisibilityPage(List<VisibilityHit> workflows, String nextPageToken
      * @param status indexed status, which may lag the projection
      * @param startTime instance {@code created_at}
      * @param closeTime close time when the indexed status is terminal; otherwise null
-     * @param taskQueue task queue, or null until Phase 15
+     * @param taskQueue workflow task queue, or null
+     * @param parentWorkflowId parent run when this execution is a child; otherwise null
      */
     public record VisibilityHit(
             UUID workflowId,
@@ -34,7 +35,8 @@ public record VisibilityPage(List<VisibilityHit> workflows, String nextPageToken
             WorkflowStatus status,
             Instant startTime,
             Instant closeTime,
-            String taskQueue
+            String taskQueue,
+            UUID parentWorkflowId
     ) {
     }
 }

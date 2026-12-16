@@ -7,6 +7,7 @@ import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -27,10 +28,17 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Flyway through V12 plus JPA: five steps, unique idempotency key, unique position,
- * {@code @Version} starts at 0, {@code deadline_at} round-trips. No executor and no REST.
+ * Flyway through the highest migration plus JPA: five steps, unique idempotency key,
+ * unique position, {@code @Version} starts at 0, {@code deadline_at} round-trips.
+ * No executor and no REST. V7 adds task queues, V9 adds timers, V11 adds child
+ * workflows and continue-as-new, and V12 adds the visibility index. The current
+ * version is the highest migration present.
  */
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE)
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE, properties = {
+        "spring.kafka.consumer.group-id=persistence-test-activity-results",
+        "workflow.dispatch.workflow-task-results-group=persistence-test-workflow-results"
+})
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @Testcontainers
 class WorkflowPersistenceTest {
 
@@ -157,11 +165,13 @@ class WorkflowPersistenceTest {
     private WorkflowInstanceEntity persistOrderInstance(String idempotencyKey) {
         WorkflowInstanceEntity instance = new WorkflowInstanceEntity();
         instance.setId(UUID.randomUUID());
+        instance.setLineageId(instance.getId());
         instance.setType("ORDER");
         instance.setDefinitionVersion(1);
         instance.setStatus(WorkflowStatus.PENDING);
         instance.setInputJson("{\"customerId\":\"cust-9\"}");
         instance.setIdempotencyKey(idempotencyKey);
+        instance.setTaskQueue("order-workflows");
 
         for (int i = 0; i < ORDER_STEPS.size(); i++) {
             instance.addStep(newStep(ORDER_STEPS.get(i), i));

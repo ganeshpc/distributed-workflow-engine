@@ -30,12 +30,14 @@ public class OpenApiConfig {
                 .description("""
                         Admit-then-run ORDER workflows. POST commits a PENDING instance \
                         and returns that admit snapshot (version 0); poll GET until \
-                        COMPLETED, FAILED, or COMPENSATED. Each execution is an append-only \
+                        COMPLETED, FAILED, COMPENSATED, or CONTINUED_AS_NEW. Each execution is an append-only \
                         history; a worker replays it to decide each step, and GET by id reads the \
                         projection of that history. GET /api/v1/workflows lists a visibility index \
                         that can lag that projection. Idempotent POST with the same key returns \
                         200 and does not start a second run. Outstanding tasks are republished \
                         after a crash. A step that stays RUNNING past its deadline fails with \
-                        error TIMED_OUT. FAILED is not retried."""));
+                        error TIMED_OUT. FAILED is not retried. A child workflow is another \
+                        run linked from the parent. Continue-as-new closes a run as \
+                        CONTINUED_AS_NEW and GET of that id returns that run, not the next one."""));
     }
 }

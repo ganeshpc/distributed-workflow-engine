@@ -1,11 +1,13 @@
 package com.workflowengine.sdk;
 
 import com.workflowengine.api.workflow.HistoryEvent;
+import com.workflowengine.api.workflow.HistoryEventType;
 import com.workflowengine.api.workflow.WorkflowCommand;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -18,9 +20,13 @@ import java.util.function.BooleanSupplier;
  * The caller thread, which is the Kafka listener or a test, decides from
  * {@link HistoryView} whether to resume the call with a recorded result or to
  * stop the thread. Stopping throws {@link DestroyWorkflowThreadError} so the
- * function unwinds without running further workflow code. The session is
- * dropped when the task returns. The worker's sticky cache stores history
- * events only; this session is not retained across tasks.
+ * function unwinds without running further workflow code. A version marker does
+ * not park: {@link #versionOf} appends {@code RECORD_MARKER} and returns, or
+ * returns {@link Workflow#DEFAULT_VERSION} with no command when the next
+ * recorded command is not that marker. A child call parks the same way an
+ * activity does. The session is dropped when the task returns. The worker's
+ * sticky cache stores history events only, keyed by run id; this session is
+ * not retained across tasks, and a new run does not reuse another run's entry.
  *
  * <p>One session belongs to one task. The caller and the workflow thread are
  * the only threads that touch it, and they share {@link #lock}. It is not a
@@ -40,6 +46,8 @@ final class ReplaySession {
         ACTIVITY,
         /** Waiting for {@code TIMER_FIRED}. */
         TIMER,
+        /** Waiting for a child-workflow result. */
+        CHILD,
         /** Waiting for a condition, with no new command. */
         AWAIT
     }
@@ -65,13 +73,20 @@ final class ReplaySession {
     /** Commands issued so far, in order. Guarded by {@link #lock}. */
     final List<WorkflowCommand> commands = new ArrayList<>();
 
+    /**
+     * Version already chosen for a change id in this replay. A second
+     * {@code getVersion} returns this and does not append another marker.
+     * Guarded by {@link #lock}.
+     */
+    private final Map<String, Integer> versions = new HashMap<>();
+
     /** Recorded history for this task. Immutable. */
     final HistoryView history;
 
     private State state = State.RUNNING;
     private boolean stop;
     private ParkKind parkKind;
-    private HistoryView.ActivityOutcome resume;
+    private Object resume;
     private String failure;
     private Throwable failureCause;
     private Object target;
@@ -118,6 +133,86 @@ final class ReplaySession {
      */
     static ReplaySession current() {
         return CURRENT.get();
+    }
+
+    /**
+     * Resolves one {@link Workflow#getVersion} call on the workflow thread.
+     *
+     * <p>Looks only at the next unconsumed command event. A marker later in
+     * history is invisible, so an early call cannot jump to a version that was
+     * recorded further down the command list. No clock is read. A timer or a
+     * child start at this position means history was written before the marker
+     * and the call returns {@link Workflow#DEFAULT_VERSION}.
+     *
+     * @param changeId change id already validated by {@link Workflow#getVersion}
+     * @param minSupported inclusive lower bound
+     * @param maxSupported version to record when this call extends history
+     * @return the version the workflow must branch on
+     * @throws IllegalStateException if called off the workflow thread, or the
+     * recorded marker has no version
+     * @throws UnsupportedWorkflowVersion if the version is outside the range
+     */
+    static int versionOf(String changeId, int minSupported, int maxSupported) {
+        ReplaySession session = current();
+        if (session == null) {
+            throw new IllegalStateException("Workflow.getVersion called outside workflow replay");
+        }
+        return session.version(changeId, minSupported, maxSupported);
+    }
+
+    /**
+     * Chooses the version for {@code changeId} and, when this position records
+     * one, appends the marker command.
+     *
+     * @param changeId validated change id
+     * @param minSupported inclusive lower bound
+     * @param maxSupported version recorded on a new decision
+     * @return the chosen version
+     */
+    private int version(String changeId, int minSupported, int maxSupported) {
+        rejectControl();
+        synchronized (lock) {
+            if (stop) {
+                throw new DestroyWorkflowThreadError();
+            }
+            Integer cached = versions.get(changeId);
+            if (cached != null) {
+                UnsupportedWorkflowVersion.check(changeId, cached, minSupported, maxSupported);
+                return cached;
+            }
+            int chosen;
+            HistoryEvent next = history.commandAt(commands.size());
+            if (next != null && next.eventType() == HistoryEventType.MARKER_RECORDED
+                    && changeId.equals(next.activityName())) {
+                if (next.attempt() == null) {
+                    throw new IllegalStateException("MARKER_RECORDED " + changeId + " has no version");
+                }
+                chosen = next.attempt();
+                UnsupportedWorkflowVersion.check(changeId, chosen, minSupported, maxSupported);
+                commands.add(WorkflowCommand.recordMarker(changeId, chosen));
+            } else if (next != null) {
+                chosen = Workflow.DEFAULT_VERSION;
+                UnsupportedWorkflowVersion.check(changeId, chosen, minSupported, maxSupported);
+            } else {
+                chosen = maxSupported;
+                UnsupportedWorkflowVersion.check(changeId, chosen, minSupported, maxSupported);
+                commands.add(WorkflowCommand.recordMarker(changeId, chosen));
+            }
+            versions.put(changeId, chosen);
+            return chosen;
+        }
+    }
+
+    /**
+     * How many commands have been appended. Called on the workflow thread
+     * before the next command so a child id can be copied from history.
+     *
+     * @return the command count
+     */
+    int commandCount() {
+        synchronized (lock) {
+            return commands.size();
+        }
     }
 
     /**
@@ -177,12 +272,24 @@ final class ReplaySession {
             if (stop || state == State.DESTROY) {
                 throw new DestroyWorkflowThreadError();
             }
-            HistoryView.ActivityOutcome outcome = resume;
+            HistoryView.ActivityOutcome outcome = (HistoryView.ActivityOutcome) resume;
             resume = null;
             state = State.RUNNING;
             lock.notifyAll();
             return outcome;
         }
+    }
+
+    /**
+     * Parks until the caller resumes this child call or stops the task.
+     *
+     * <p>Same handshake as {@link #awaitActivity()}. The recorded child result
+     * is what the caller passes to {@link #resume}.
+     *
+     * @return the recorded child result, when the caller resumed the call
+     */
+    HistoryView.ChildOutcome awaitChild() {
+        return (HistoryView.ChildOutcome) parkReturning(ParkKind.CHILD);
     }
 
     /**
@@ -251,7 +358,7 @@ final class ReplaySession {
      *
      * @param outcome recorded result; not null
      */
-    void resume(HistoryView.ActivityOutcome outcome) {
+    void resume(Object outcome) {
         resume = outcome;
         state = State.RUNNING;
         lock.notifyAll();
@@ -455,6 +562,15 @@ final class ReplaySession {
     }
 
     /**
+     * Rejects {@link Workflow} calls from a signal handler or a query.
+     *
+     * @throws IllegalStateException with message {@code QUERY_MUTATION} when blocked
+     */
+    void rejectIfBlocked() {
+        rejectControl();
+    }
+
+    /**
      * Delivers undelivered signals in history order, up to but not including {@code exclusiveEventId}.
      *
      * @param exclusiveEventId boundary event id; null delivers every remaining signal in this task
@@ -509,6 +625,16 @@ final class ReplaySession {
      * @param kind why this call is waiting
      */
     private void awaitPark(ParkKind kind) {
+        parkReturning(kind);
+    }
+
+    /**
+     * Parks until the caller resumes or stops the thread, and returns the resume value.
+     *
+     * @param kind why this call is waiting
+     * @return the object passed to {@link #resume}, or null for a timer
+     */
+    private Object parkReturning(ParkKind kind) {
         rejectControl();
         synchronized (lock) {
             if (stop) {
@@ -529,10 +655,12 @@ final class ReplaySession {
             if (stop || state == State.DESTROY) {
                 throw new DestroyWorkflowThreadError();
             }
+            Object outcome = resume;
             resume = null;
             parkKind = null;
             state = State.RUNNING;
             lock.notifyAll();
+            return outcome;
         }
     }
 

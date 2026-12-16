@@ -13,12 +13,15 @@ import java.lang.reflect.Method;
  * <p>The caller thread has already started this on a pooled {@code workflow-sdk-}
  * thread and is waiting in {@link ReplayDriver}. This type constructs the
  * workflow implementation, invokes its {@link WorkflowMethod}, and maps the
- * result: a normal return appends {@code COMPLETE_WORKFLOW}, a
- * {@link WorkflowFailure} or an uncaught {@link ActivityFailure} appends
- * {@code FAIL_WORKFLOW}, and any other exception becomes a workflow-task
- * failure with no commands. {@link DestroyWorkflowThreadError} means replay
- * stopped at an unresolved or mismatched command; the commands already
- * recorded stay, and nothing is closed.
+ * result: a normal return appends {@code COMPLETE_WORKFLOW}. A
+ * {@link WorkflowFailure}, an uncaught {@link ActivityFailure}, or an uncaught
+ * {@link ChildWorkflowFailure} appends {@code FAIL_WORKFLOW}.
+ * {@link ContinueAsNew} appends {@code CONTINUE_AS_NEW}.
+ * {@link UnsupportedWorkflowVersion} fails the workflow task with its message
+ * and no commands. Any other exception becomes a workflow-task failure with
+ * no commands. {@link DestroyWorkflowThreadError} means replay stopped at an
+ * unresolved or mismatched command; the commands already recorded stay, and
+ * nothing is closed.
  *
  * <p>Not thread-safe. One instance runs on one workflow thread and then is
  * discarded. The thread-local session is removed before the thread returns
@@ -95,8 +98,19 @@ final class WorkflowInvocation {
             }
             return;
         }
-        if (session.queryName() != null && (cause instanceof WorkflowFailure || cause instanceof ActivityFailure)) {
+        if (session.queryName() != null && (cause instanceof WorkflowFailure
+                || cause instanceof ActivityFailure
+                || cause instanceof ChildWorkflowFailure
+                || cause instanceof ContinueAsNew)) {
             session.answerQuery();
+            return;
+        }
+        if (cause instanceof ContinueAsNew continued) {
+            close(WorkflowCommand.continueAsNew(continued.getInputJson()));
+            return;
+        }
+        if (cause instanceof UnsupportedWorkflowVersion unsupported) {
+            session.finishFailure(unsupported.getMessage(), unsupported);
             return;
         }
         if (cause instanceof WorkflowFailure failure) {
@@ -104,6 +118,10 @@ final class WorkflowInvocation {
             return;
         }
         if (cause instanceof ActivityFailure failure) {
+            close(WorkflowCommand.failWorkflow(failure.getError()));
+            return;
+        }
+        if (cause instanceof ChildWorkflowFailure failure) {
             close(WorkflowCommand.failWorkflow(failure.getError()));
             return;
         }

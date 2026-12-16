@@ -27,7 +27,9 @@ import java.util.concurrent.TimeUnit;
  * including its sticky queue when {@code consume-sticky} is on. A normal task
  * carries full history. A sticky task ({@code partialHistory}) carries only
  * the new events; {@link StickyHistoryCache} appends them to the cached
- * prefix and the decider replays the full list. A cache miss publishes
+ * prefix. The decider is the SDK adapter, which replays that full list
+ * (cached prefix plus the new events) from the first event. It does not
+ * resume a parked workflow thread. A cache miss publishes
  * {@code cacheMiss} and does not decide. The engine then sends the same
  * attempt to the normal queue with full history and appends nothing.
  *
@@ -38,9 +40,13 @@ import java.util.concurrent.TimeUnit;
  * a failure completion ({@code UNKNOWN_WORKFLOW_TYPE:} or
  * {@code DECIDER_EXCEPTION:}). The token is not logged.
  *
- * <p>Runs on the Kafka listener thread. The offset is acknowledged after the
- * result publish returns. A publish failure propagates so the task is
- * redelivered. Spring singleton; the decider map is immutable.
+ * <p>Runs on the Kafka listener thread for the workflow queues this worker
+ * serves, consumer group {@code workflow-worker-workflow-tasks}, separate
+ * from the activity listener so a long activity does not delay decisions.
+ * The listener blocks until the decider returns. The ORDER function itself
+ * runs on a {@code workflow-sdk-} thread, not on this one. The offset is
+ * acknowledged after the result publish returns. A publish failure propagates
+ * so the task is redelivered. Spring singleton; the decider map is immutable.
  */
 @Component
 @Slf4j

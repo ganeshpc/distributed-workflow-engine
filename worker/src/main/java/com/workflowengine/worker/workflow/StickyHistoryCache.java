@@ -23,8 +23,9 @@ import java.util.concurrent.locks.ReentrantLock;
  * republishes the same attempt on the normal queue with the full history.
  * Entries are evicted least-recently-used once the cache exceeds
  * {@code workflow.worker.sticky-cache-size} (default 1000 executions). The
- * cache holds history only, not a suspended workflow; the decider still
- * replays from the first event.
+ * cache holds history only, not a suspended workflow. Since Phase 16 the
+ * decider is the workflow SDK, which replays the cached prefix plus the new
+ * events from the first event.
  *
  * <p>Thread-safe through one lock. Process-wide singleton. The bound is the
  * memory limit: each entry is the history of one hot execution, and the eldest

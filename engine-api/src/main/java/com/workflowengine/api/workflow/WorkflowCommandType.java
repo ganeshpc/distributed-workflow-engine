@@ -8,8 +8,9 @@ package com.workflowengine.api.workflow;
  * {@link HistoryEventType}. A later phase adds a command by adding a constant
  * here, an attributes record, a field on {@link WorkflowCommand}, and its
  * history event. Phase 17 adds a durable timer. Phase 18 adds a version
- * marker. Phase 19 adds child start and continue-as-new. Signals and timer
- * firings are external events, not commands. Immutable.
+ * marker. Phase 19 adds child start and continue-as-new. Phase 23 adds
+ * cancel. Signals, timer firings, a cancel request, and a terminate are
+ * external events, not commands. Immutable.
  */
 public enum WorkflowCommandType {
 
@@ -58,5 +59,13 @@ public enum WorkflowCommandType {
      * {@link HistoryEventType#WORKFLOW_CONTINUED_AS_NEW}. Must be the last command.
      * Pending timers on this run are dropped. The new run's history starts empty.
      */
-    CONTINUE_AS_NEW
+    CONTINUE_AS_NEW,
+
+    /**
+     * Close the execution as canceled. Recorded as
+     * {@link HistoryEventType#WORKFLOW_CANCELED}. Must be the last command.
+     * Phase 23. The workflow sends this after it has observed
+     * {@link HistoryEventType#WORKFLOW_CANCEL_REQUESTED}.
+     */
+    CANCEL_WORKFLOW
 }

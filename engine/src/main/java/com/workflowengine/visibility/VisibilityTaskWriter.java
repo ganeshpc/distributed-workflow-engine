@@ -173,7 +173,9 @@ public class VisibilityTaskWriter {
         return status == WorkflowStatus.COMPLETED
                 || status == WorkflowStatus.FAILED
                 || status == WorkflowStatus.COMPENSATED
-                || status == WorkflowStatus.CONTINUED_AS_NEW;
+                || status == WorkflowStatus.CONTINUED_AS_NEW
+                || status == WorkflowStatus.CANCELED
+                || status == WorkflowStatus.TERMINATED;
     }
 
     private static Instant toInstant(Object value) {

@@ -8,8 +8,9 @@
  * {@code POST .../signals/{name}} (appends history) and
  * {@code POST .../queries/{name}} (replays on a worker, appends nothing, any
  * server). Phase 20 adds {@code GET /api/v1/workflows}, a visibility list that
- * can lag the point read. A new key, or a signal for a shard this process does
- * not hold, is 503. There is no cancel or {@code ?wait=}.
+ * can lag the point read. Phase 23 adds {@code POST .../cancel} and
+ * {@code POST .../terminate}. A new key, or a signal, cancel, or terminate for
+ * a shard this process does not hold, is 503. There is no {@code ?wait=}.
  *
  * <p>Error bodies are generic. SQL, stack traces, and connection strings
  * never leave this package.

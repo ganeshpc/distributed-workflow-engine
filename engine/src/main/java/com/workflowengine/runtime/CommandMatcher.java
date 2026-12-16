@@ -18,16 +18,17 @@ import java.util.UUID;
  * decision code produced, from the beginning. The recorded <em>command
  * events</em> are {@code ACTIVITY_SCHEDULED}, {@code TIMER_STARTED},
  * {@code MARKER_RECORDED}, {@code WORKFLOW_COMPLETED}, {@code WORKFLOW_FAILED},
- * {@code CHILD_WORKFLOW_STARTED}, and {@code WORKFLOW_CONTINUED_AS_NEW}, in
- * order. Command {@code i} must match recorded command event {@code i}: the
- * same command type, the same activity name for an activity, the same timer id
- * and duration for a timer, the same change id and version for a marker, and
- * the same child type and child id for a child start. The timer fire time is
- * not compared. Input JSON is not compared, because JSONB may rewrite
- * whitespace, the same way an activity timeout is not compared. A marker, a
- * timer, and a child start do not close the workflow, so commands after them
- * in the same completion are still an extension. The commands past the last
- * recorded command event <em>extend</em> history and are the only ones appended.
+ * {@code WORKFLOW_CANCELED}, {@code CHILD_WORKFLOW_STARTED}, and
+ * {@code WORKFLOW_CONTINUED_AS_NEW}, in order. Command {@code i} must match
+ * recorded command event {@code i}: the same command type, the same activity
+ * name for an activity, the same timer id and duration for a timer, the same
+ * change id and version for a marker, and the same child type and child id
+ * for a child start. The timer fire time, the heartbeat timeout, and the
+ * retry policy are not compared. Input JSON is not compared, because JSONB
+ * may rewrite whitespace. A marker, a timer, and a child start do not close
+ * the workflow, so commands after them in the same completion are still an
+ * extension. The commands past the last recorded command event <em>extend</em>
+ * history and are the only ones appended.
  *
  * <p>There is no special case for a missing marker. Workflow code that is
  * replaying history written before {@code getVersion} existed does not emit a
@@ -121,7 +122,7 @@ public final class CommandMatcher {
                         children.add(event.relatedWorkflowId().toString());
                     }
                 }
-                case WORKFLOW_COMPLETED, WORKFLOW_FAILED, WORKFLOW_CONTINUED_AS_NEW -> closed = true;
+                case WORKFLOW_COMPLETED, WORKFLOW_FAILED, WORKFLOW_CANCELED, WORKFLOW_CONTINUED_AS_NEW -> closed = true;
                 case MARKER_RECORDED -> {
                     // A marker occupies a command position and does not close the run.
                 }
@@ -175,6 +176,7 @@ public final class CommandMatcher {
             case MARKER_RECORDED -> WorkflowCommandType.RECORD_MARKER;
             case WORKFLOW_COMPLETED -> WorkflowCommandType.COMPLETE_WORKFLOW;
             case WORKFLOW_FAILED -> WorkflowCommandType.FAIL_WORKFLOW;
+            case WORKFLOW_CANCELED -> WorkflowCommandType.CANCEL_WORKFLOW;
             case CHILD_WORKFLOW_STARTED -> WorkflowCommandType.START_CHILD_WORKFLOW;
             case WORKFLOW_CONTINUED_AS_NEW -> WorkflowCommandType.CONTINUE_AS_NEW;
             default -> null;
@@ -227,6 +229,7 @@ public final class CommandMatcher {
                     + "," + command.recordMarker().version() + ")";
             case START_CHILD_WORKFLOW -> "START_CHILD_WORKFLOW(" + command.startChild().workflowType() + ","
                     + command.startChild().workflowId() + ")";
+            case CANCEL_WORKFLOW -> "CANCEL_WORKFLOW";
             default -> command.type().name();
         };
     }

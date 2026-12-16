@@ -20,8 +20,9 @@ import java.util.UUID;
  * for {@code MARKER_RECORDED}
  * @param scheduledEventId scheduling event this one answers
  * @param attempt workflow-task attempt on {@code WORKFLOW_TASK_*} events, or the
- * marker version on {@code MARKER_RECORDED}; ignored for activity events, whose
- * attempt comes from the projection row
+ * marker version on {@code MARKER_RECORDED}, or the final attempt on an
+ * activity result when Phase 23 retried it; null on an activity event keeps
+ * the projection row's current attempt
  * @param payloadJson input, activity output, workflow result, signal body, child input, or next-run input
  * @param error failure text
  * @param detail human-readable explanation, not replayed
@@ -146,8 +147,25 @@ public record NewHistoryEvent(
      * @return draft
      */
     public static NewHistoryEvent activityCompleted(String activityName, Long scheduledEventId, String outputJson) {
+        return activityCompleted(activityName, scheduledEventId, outputJson, null);
+    }
+
+    /**
+     * The activity returned success on {@code attempt}.
+     *
+     * <p>Phase 23 passes the final attempt. Null leaves the projection's
+     * current attempt in place, which is 1 when the activity was not retried.
+     *
+     * @param activityName activity that ran
+     * @param scheduledEventId its {@code ACTIVITY_SCHEDULED} id
+     * @param outputJson its output JSON
+     * @param attempt final attempt; null keeps the projection value
+     * @return draft
+     */
+    public static NewHistoryEvent activityCompleted(
+            String activityName, Long scheduledEventId, String outputJson, Integer attempt) {
         return new NewHistoryEvent(HistoryEventType.ACTIVITY_COMPLETED,
-                activityName, scheduledEventId, null, outputJson, null, null, null, null, null, null, null, null);
+                activityName, scheduledEventId, attempt, outputJson, null, null, null, null, null, null, null, null);
     }
 
     /**
@@ -161,8 +179,23 @@ public record NewHistoryEvent(
      */
     public static NewHistoryEvent activityFailed(
             String activityName, Long scheduledEventId, String outputJson, String error) {
+        return activityFailed(activityName, scheduledEventId, outputJson, error, null);
+    }
+
+    /**
+     * The activity's final attempt failed.
+     *
+     * @param activityName activity that ran
+     * @param scheduledEventId its {@code ACTIVITY_SCHEDULED} id
+     * @param outputJson optional output JSON; may be null
+     * @param error failure text
+     * @param attempt final attempt; null keeps the projection value
+     * @return draft
+     */
+    public static NewHistoryEvent activityFailed(
+            String activityName, Long scheduledEventId, String outputJson, String error, Integer attempt) {
         return new NewHistoryEvent(HistoryEventType.ACTIVITY_FAILED,
-                activityName, scheduledEventId, null, outputJson, error, null, null, null, null, null, null, null);
+                activityName, scheduledEventId, attempt, outputJson, error, null, null, null, null, null, null, null);
     }
 
     /**
@@ -174,8 +207,21 @@ public record NewHistoryEvent(
      * @return draft
      */
     public static NewHistoryEvent activityTimedOut(String activityName, Long scheduledEventId, String error) {
+        return activityTimedOut(activityName, scheduledEventId, error, null);
+    }
+
+    /**
+     * The activity's final attempt passed a deadline.
+     *
+     * @param activityName activity that timed out
+     * @param scheduledEventId its {@code ACTIVITY_SCHEDULED} id
+     * @param error {@code TIMED_OUT} or {@code HEARTBEAT_TIMEOUT}
+     * @param attempt final attempt; null keeps the projection value
+     * @return draft
+     */
+    public static NewHistoryEvent activityTimedOut(String activityName, Long scheduledEventId, String error, Integer attempt) {
         return new NewHistoryEvent(HistoryEventType.ACTIVITY_TIMED_OUT,
-                activityName, scheduledEventId, null, null, error, null, null, null, null, null, null, null);
+                activityName, scheduledEventId, attempt, null, error, null, null, null, null, null, null, null);
     }
 
     /**
@@ -300,5 +346,35 @@ public record NewHistoryEvent(
     public static NewHistoryEvent markerRecorded(String changeId, int version) {
         return new NewHistoryEvent(HistoryEventType.MARKER_RECORDED,
                 changeId, null, version, null, null, null, null, null, null, null, null, null);
+    }
+
+    /**
+     * A client cancel request. Does not close the execution.
+     *
+     * @return draft
+     */
+    public static NewHistoryEvent cancelRequested() {
+        return new NewHistoryEvent(HistoryEventType.WORKFLOW_CANCEL_REQUESTED,
+                null, null, null, null, null, null, null, null, null, null, null, null);
+    }
+
+    /**
+     * The workflow closed itself as canceled.
+     *
+     * @return draft
+     */
+    public static NewHistoryEvent workflowCanceled() {
+        return new NewHistoryEvent(HistoryEventType.WORKFLOW_CANCELED,
+                null, null, null, null, null, null, null, null, null, null, null, null);
+    }
+
+    /**
+     * A client terminated the execution. This is the last event.
+     *
+     * @return draft
+     */
+    public static NewHistoryEvent workflowTerminated() {
+        return new NewHistoryEvent(HistoryEventType.WORKFLOW_TERMINATED,
+                null, null, null, null, null, null, null, null, null, null, null, null);
     }
 }

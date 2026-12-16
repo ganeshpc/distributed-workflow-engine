@@ -221,6 +221,19 @@ public class TaskAttempts {
     }
 
     /**
+     * Deletes every outstanding token for one execution.
+     *
+     * <p>Phase 23 terminate. A completion that arrives later is an unknown
+     * token and appends nothing. Does not append history.
+     *
+     * @param workflowId execution id
+     */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void consumeAll(UUID workflowId) {
+        attempts.deleteAll(attempts.findByWorkflowInstanceId(workflowId));
+    }
+
+    /**
      * Records that {@code stickyQueue} has cached history through {@code seenEventId}.
      *
      * <p>The schedule-to-start timeout is the engine's configured value, not a

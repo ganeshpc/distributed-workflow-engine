@@ -37,7 +37,8 @@ import java.util.UUID;
  * and when it times out. At most one workflow task is outstanding.
  * Phase 19 adds the child and continue-as-new links ({@code parent_workflow_id},
  * {@code lineage_id}, {@code continued_from_workflow_id}, {@code continued_workflow_id}).
- * {@code CONTINUED_AS_NEW} is terminal.
+ * {@code CONTINUED_AS_NEW} is terminal. Phase 23 adds {@code cancel_requested}
+ * and the terminal statuses {@code CANCELED} and {@code TERMINATED}.
  *
  * <p>{@code version} is JPA {@code @Version} only. Do not increment it in SQL.
  * Every transaction that appends history changes {@code last_event_id}, so the
@@ -123,6 +124,14 @@ public class WorkflowInstanceEntity {
     /** Error from the {@code FAIL_WORKFLOW} command once the execution closed failed; otherwise null. */
     @Column(name = "error", columnDefinition = "text")
     private String error;
+
+    /**
+     * True after {@code WORKFLOW_CANCEL_REQUESTED} has been appended. Phase 23
+     * projection of that event. A second cancel sees this flag and appends
+     * nothing. Not cleared when the execution later closes as {@code CANCELED}.
+     */
+    @Column(name = "cancel_requested", nullable = false)
+    private boolean cancelRequested;
 
     /**
      * Id of the newest {@code workflow_event} row for this execution, or 0

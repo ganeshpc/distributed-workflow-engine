@@ -174,6 +174,7 @@ class OrderVersioningTest {
             case FAIL_WORKFLOW -> "FAIL";
             case START_CHILD_WORKFLOW -> "CHILD:" + command.startChild().workflowType();
             case CONTINUE_AS_NEW -> "CONTINUE";
+            case CANCEL_WORKFLOW -> "CANCEL";
         };
     }
 

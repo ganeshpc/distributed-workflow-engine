@@ -42,10 +42,21 @@ public interface WorkflowTimerRepository extends JpaRepository<WorkflowTimerEnti
      * Every unfired timer on one run.
      *
      * <p>Continue-as-new deletes these without appending {@code TIMER_FIRED}.
-     * The new run does not inherit them.
+     * The new run does not inherit them. Terminate deletes them the same way.
      *
      * @param workflowInstanceId execution id
      * @return unfired timers; never null
      */
     List<WorkflowTimerEntity> findByWorkflowInstanceId(UUID workflowInstanceId);
+
+    /**
+     * Deletes every timer for one execution.
+     *
+     * <p>Phase 23 terminate. A timer that is already gone is a no-op. Must run
+     * in the caller's transaction so the delete commits with {@code WORKFLOW_TERMINATED}.
+     * Continue-as-new uses {@link #findByWorkflowInstanceId} and deletes that list.
+     *
+     * @param workflowInstanceId execution id
+     */
+    void deleteByWorkflowInstanceId(UUID workflowInstanceId);
 }

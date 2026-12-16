@@ -71,11 +71,15 @@ import java.util.UUID;
  * finds no row, and appends nothing.
  *
  * <p>Parent close policy is abandon. A running child is left running when its
- * parent closes. A later child result is not appended to a terminal parent,
- * including a parent that has {@code CONTINUED_AS_NEW}. The child notifies
- * the run that started it. A later run of that parent does not inherit the
- * in-flight child. That limit stays until continue-as-new of a parent must
- * keep waiting on children it already started.
+ * parent closes, including when Phase 23 cancels or terminates the parent.
+ * The child sees no cancel request and no terminate event. Terminate of the
+ * parent is one fenced transaction on the shared shard: this type is not
+ * called, and the child row is not locked. A later child result is not
+ * appended to a terminal parent, including a parent that has
+ * {@code CONTINUED_AS_NEW}, {@code CANCELED}, or {@code TERMINATED}. The child
+ * notifies the run that started it. A later run of that parent does not
+ * inherit the in-flight child. That limit stays until continue-as-new of a
+ * parent must keep waiting on children it already started.
  *
  * <p>Spring singleton. The mutating methods require the caller's transaction.
  * A bad child command is rejected with a reason string and is not admitted.

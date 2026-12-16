@@ -9,7 +9,8 @@ import java.util.UUID;
 
 /**
  * Polls the repository until the instance is terminal: {@code COMPLETED},
- * {@code FAILED}, {@code COMPENSATED}, or {@code CONTINUED_AS_NEW}.
+ * {@code FAILED}, {@code COMPENSATED}, {@code CONTINUED_AS_NEW}, {@code CANCELED},
+ * or {@code TERMINATED}.
  *
  * <p>Tests must not wait on the request thread. Default callers use a ~5s
  * timeout. Thread-safe only in the sense that each call uses its own loop;
@@ -42,7 +43,9 @@ public final class WorkflowAwait {
             if (status == WorkflowStatus.COMPLETED
                     || status == WorkflowStatus.FAILED
                     || status == WorkflowStatus.COMPENSATED
-                    || status == WorkflowStatus.CONTINUED_AS_NEW) {
+                    || status == WorkflowStatus.CONTINUED_AS_NEW
+                    || status == WorkflowStatus.CANCELED
+                    || status == WorkflowStatus.TERMINATED) {
                 return latest;
             }
             try {

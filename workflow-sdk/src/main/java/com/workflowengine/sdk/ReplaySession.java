@@ -100,6 +100,7 @@ final class ReplaySession {
     private boolean blocked;
     private int deliveredSignals;
     private int timerSequence;
+    private int detachedDepth;
 
     /**
      * Binds the session to one task's history. Not a query.
@@ -227,6 +228,69 @@ final class ReplaySession {
      */
     void clear() {
         CURRENT.remove();
+    }
+
+    /**
+     * Throws {@link CanceledFailure} when cancellation is visible before the next command.
+     *
+     * <p>Called on the workflow thread before a command is recorded. Inside
+     * {@link #runDetached} this does nothing, so cleanup can schedule activities.
+     * A stop already requested by the caller unwinds with
+     * {@link DestroyWorkflowThreadError} instead.
+     */
+    void observeCancellation() {
+        rejectControl();
+        if (detachedDepth > 0) {
+            return;
+        }
+        int index;
+        synchronized (lock) {
+            if (stop) {
+                throw new DestroyWorkflowThreadError();
+            }
+            index = commands.size();
+        }
+        if (history.cancelVisible(index)) {
+            throw new CanceledFailure();
+        }
+    }
+
+    /**
+     * Whether {@link #observeCancellation} would throw at the next command.
+     *
+     * <p>Does not change replay position. Called on the workflow thread.
+     *
+     * @return true when a cancel request is visible before the next command
+     */
+    boolean cancelRequested() {
+        rejectControl();
+        if (detachedDepth > 0) {
+            return false;
+        }
+        int index;
+        synchronized (lock) {
+            index = commands.size();
+        }
+        return history.cancelVisible(index);
+    }
+
+    /**
+     * Runs {@code cleanup} without observing cancellation.
+     *
+     * <p>Called on the workflow thread. Activity and timer calls inside
+     * {@code cleanup} do not throw {@link CanceledFailure}. Nested calls add
+     * up. The depth is restored when {@code cleanup} returns or throws.
+     *
+     * @param cleanup deterministic cleanup; not null
+     */
+    void runDetached(Runnable cleanup) {
+        rejectControl();
+        detachedDepth++;
+        try {
+            cleanup.run();
+        } finally {
+            detachedDepth--;
+        }
     }
 
     /**
@@ -482,6 +546,7 @@ final class ReplaySession {
         }
         HistoryEvent recorded = history.commandAt(index);
         deliverSignalsBefore(recorded == null ? null : recorded.eventId());
+        observeCancellation();
         String timerId = Integer.toString(++timerSequence);
         addCommand(WorkflowCommand.startTimer(timerId, durationMillis));
         awaitPark(ParkKind.TIMER);
@@ -498,6 +563,7 @@ final class ReplaySession {
     void awaitCondition(BooleanSupplier condition) {
         rejectControl();
         deliverSignalsBefore(null);
+        observeCancellation();
         if (condition.getAsBoolean()) {
             return;
         }

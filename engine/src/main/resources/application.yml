@@ -53,6 +53,9 @@ workflow:
     query-topic-prefix: workflow.queries.
     query-results-topic: workflow.query.results
     query-results-group: workflow-engine-query-results-${workflow.shard.owner-id}
+    heartbeat-topic: activity.heartbeats
+    heartbeat-results-topic: activity.heartbeat.results
+    heartbeat-group: workflow-engine-heartbeats-${workflow.shard.owner-id}
     republish-after-ms: 30000
   matching:
     sticky-schedule-to-start-ms: 5000

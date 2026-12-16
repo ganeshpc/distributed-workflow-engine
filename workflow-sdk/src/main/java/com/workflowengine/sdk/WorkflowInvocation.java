@@ -17,6 +17,8 @@ import java.lang.reflect.Method;
  * {@link WorkflowFailure}, an uncaught {@link ActivityFailure}, or an uncaught
  * {@link ChildWorkflowFailure} appends {@code FAIL_WORKFLOW}.
  * {@link ContinueAsNew} appends {@code CONTINUE_AS_NEW}.
+ * {@link CanceledFailure}, and a normal return while cancellation is still
+ * visible, append {@code CANCEL_WORKFLOW}.
  * {@link UnsupportedWorkflowVersion} fails the workflow task with its message
  * and no commands. Any other exception becomes a workflow-task failure with
  * no commands. {@link DestroyWorkflowThreadError} means replay stopped at an
@@ -101,7 +103,8 @@ final class WorkflowInvocation {
         if (session.queryName() != null && (cause instanceof WorkflowFailure
                 || cause instanceof ActivityFailure
                 || cause instanceof ChildWorkflowFailure
-                || cause instanceof ContinueAsNew)) {
+                || cause instanceof ContinueAsNew
+                || cause instanceof CanceledFailure)) {
             session.answerQuery();
             return;
         }
@@ -111,6 +114,10 @@ final class WorkflowInvocation {
         }
         if (cause instanceof UnsupportedWorkflowVersion unsupported) {
             session.finishFailure(unsupported.getMessage(), unsupported);
+            return;
+        }
+        if (cause instanceof CanceledFailure) {
+            close(WorkflowCommand.cancel());
             return;
         }
         if (cause instanceof WorkflowFailure failure) {
@@ -136,6 +143,10 @@ final class WorkflowInvocation {
      * @param result its return value; null for {@code void} or a null string
      */
     private void complete(Method method, Object result) {
+        if (session.cancelRequested()) {
+            close(WorkflowCommand.cancel());
+            return;
+        }
         Class<?> type = method.getReturnType();
         if (type == void.class) {
             close(WorkflowCommand.completeWorkflow(null));

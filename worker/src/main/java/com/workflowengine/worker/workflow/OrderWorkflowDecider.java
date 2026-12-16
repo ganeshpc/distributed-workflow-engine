@@ -15,9 +15,11 @@ import java.util.List;
  * {@link OrderWorkflowImpl}. This type only checks the definition version and
  * asks {@link WorkflowRuntime} to replay that function. The runtime runs the
  * function on a workflow-sdk thread, not on the Kafka listener thread, and
- * returns every command the function issued. A worker failure from the
- * function is rethrown so {@link WorkflowTaskListener} reports it and the
- * engine retries the task without closing the execution.
+ * returns every command the function issued. The listener has already turned
+ * a sticky partial history into the cached prefix plus the new events;
+ * this type replays that full list and does not read {@link StickyHistoryCache}.
+ * A worker failure from the function is rethrown so {@link WorkflowTaskListener}
+ * reports it and the engine retries the task without closing the execution.
  *
  * <p>Stateless Spring singleton. Concurrent tasks are safe. The replay itself
  * rejects a clock, randomness, and I/O inside the function.

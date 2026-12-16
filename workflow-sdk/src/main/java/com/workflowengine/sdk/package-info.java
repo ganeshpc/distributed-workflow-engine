@@ -25,8 +25,10 @@
  * Any other exception fails the workflow task ({@code WORKER_FAILURE}) and
  * does not close the execution. The workflow thread is one of a bounded pool
  * ({@link com.workflowengine.sdk.WorkflowRuntime#MAX_WORKFLOW_THREADS}) and is
- * released when the task returns. There is no sticky cache in this phase;
- * Phase 15 may keep a hot thread across tasks. Timers, signals, queries
+ * released when the task returns. This package does not cache a parked
+ * thread. The worker's sticky cache stores history only and passes the
+ * cached prefix plus the new events into each task; replay still starts
+ * from the first event of that list. Timers, signals, queries
  * (Phase 17), versioning (Phase 18), child workflows (Phase 19), and
  * cancellation or activity retry (Phase 23) are not in this package yet.
  * New commands should enter through {@link com.workflowengine.sdk.Workflow}

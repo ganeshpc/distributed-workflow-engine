@@ -30,7 +30,7 @@ Honesty labels used in `docs/architecture.md`:
 - **Planned** — later increment. Do not start unless the user asked for that phase.
 - **Theoretical** — discussed, and not part of the Temporal-clone destination unless a later revision promotes it.
 
-Current code is Phase 16: history in `workflow_event` is the source of truth, and `workflow_instance` / `workflow_step` are a projection that `WorkflowProjection` updates in the same transaction as each event. The engine schedules a workflow task (`workflow.tasks`). The worker replays the ORDER saga as the Java function `OrderWorkflowImpl` on a `workflow-sdk-` thread (pool of 8). Activity calls park until the recorded result is applied, or stop at the first command history does not contain yet. The worker returns every command (`workflow.task.results`). `CommandMatcher` appends only commands that match or extend recorded history. A mismatch appends `WORKFLOW_TASK_FAILED` (`NON_DETERMINISTIC`) and a retry, and nothing for the commands. An exception that is not `ActivityFailure` or `WorkflowFailure` fails the workflow task (`WORKER_FAILURE`) and does not close the execution. Activities still use `activity.tasks` / `activity.results`, and the worker still stores a finished attempt so a redelivery of the same `(workflowId, step, attempt)` publishes the stored result. Compensation is a try/catch in `OrderWorkflowImpl`. `FAILED`, `COMPENSATED`, and `COMPLETED` are not retried. `RecoveryScanner` republishes the outstanding workflow task from history, and `TimeoutPoller` times out activities and workflow tasks. There is no sticky workflow cache (Phase 15). The next clone phases are Phase 15 (matching) and Phase 17 (timers, signals, queries) when that phase is requested. Phases 8 and 9 are not planned (Phase 15 and Phase 21 replace them). Phases 10 and 12 are withdrawn. Phase 23 (cancellation, termination, activity heartbeats, and activity retry policy) was added to the roadmap after Phase 22. Do not scaffold signals, timer steps, a second worker, task queues, task tokens, or a designer until the phase that owns them.
+Current code is Phase 16 running on the Phase 15 delivery path: history in `workflow_event` is the source of truth, and `workflow_instance` / `workflow_step` are a projection that `WorkflowProjection` updates in the same transaction as each event. The engine schedules a workflow task on the execution's workflow task queue (`ORDER` uses `order-workflows`, topic `workflow.tasks.order-workflows`). The worker's `OrderWorkflowDecider` asks `WorkflowRuntime` to replay the ORDER saga as the Java function `OrderWorkflowImpl` on a `workflow-sdk-` thread (pool of 8). Activity calls park until the recorded result is applied, or stop at the first command history does not contain yet. The worker returns every command (`workflow.task.results`) and echoes the task token. `CommandMatcher` appends only commands that match or extend recorded history. A mismatch appends `WORKFLOW_TASK_FAILED` (`NON_DETERMINISTIC`) and a retry, and nothing for the commands. An exception that is not `ActivityFailure` or `WorkflowFailure` fails the workflow task (`WORKER_FAILURE`) and does not close the execution. Activities use the activity task queue (`order-activities`, topic `activity.tasks.order-activities`) and `activity.results`. Each outstanding attempt has a random task token in `task_attempt`. A completion whose token is unknown, stale, or reused appends nothing. Do not log the token at INFO. After a workflow-task completion the worker names its sticky queue; the next workflow task for that execution goes there with only the new events. `StickyHistoryCache` (LRU, default 1000 executions) appends those events to the cached prefix, and the SDK replays that full history from the first event. It does not keep a parked workflow thread. A cache miss, or the sticky schedule-to-start timeout (`workflow.matching.sticky-schedule-to-start-ms`, default 5000, engine clock), republishes the same attempt on the normal queue with full history and appends nothing. The worker still stores a finished attempt so a redelivery of the same `(workflowId, step, attempt)` publishes the stored result, including the token. Compensation is a try/catch in `OrderWorkflowImpl`. `FAILED`, `COMPENSATED`, and `COMPLETED` are not retried. `RecoveryScanner` republishes the outstanding workflow task from history and the matching row, onto the queue that row names. `TimeoutPoller` times out activities and workflow tasks, and redirects an expired sticky delivery. `@Version` counts stay 11 / 3 / 11. The next clone phase is Phase 17 (timers, signals, queries) when that phase is requested. Phases 8 and 9 are not planned (Phase 15 and Phase 21 replace them). Phases 10 and 12 are withdrawn. Phase 23 (cancellation, termination, activity heartbeats, and activity retry policy) was added to the roadmap after Phase 22. Do not scaffold signals, timer steps, a second worker, or a designer until the phase that owns them.
 
 
 ---
@@ -47,7 +47,7 @@ Current code is Phase 16: history in `workflow_event` is the source of truth, an
 | Tests | JUnit Jupiter (managed JUnit 6), AssertJ, Spring Boot Test, Testcontainers 2 PostgreSQL |
 | Local infra | `docker-compose.yml` — Postgres, worker Postgres, Kafka, engine, and worker |
 
-Do not add Spring Statemachine, Kafka, Redis, Elasticsearch, gRPC, Micrometer dashboards, or extra Compose services unless the matching phase is in progress.
+Do not add Spring Statemachine, Redis, Elasticsearch, gRPC, Micrometer dashboards, or extra Compose services. Kafka is already the task carrier (Phase 5) and stays the carrier after Phase 15 matching. Do not make Kafka the source of truth.
 
 ---
 
@@ -73,7 +73,7 @@ A worker module depends on `engine-api` and `workflow-sdk`, never on `engine`. T
 
 ### `workflow-sdk` (`com.workflowengine.sdk`)
 
-The Phase 16 replay runtime. Workflow code calls `Workflow.newActivityStub`. `WorkflowRuntime.decide` runs the workflow function on a `workflow-sdk-` thread and returns `WorkflowCommand`s. `ActivityFailure` is a recorded activity failure the function may catch. `WorkflowFailure` closes the execution. Any other exception is a worker failure. `WorkflowReplayer` replays a JSON history and throws `NonDeterministicWorkflowException` when the commands are not exactly the recorded ones. Do not add clocks, random values, or I/O on the workflow-thread types. The pool size is `WorkflowRuntime.MAX_WORKFLOW_THREADS` (8). Timers, signals, queries, versioning, child workflows, and cancellation are later phases; add them as further commands that park the same way, and do not implement them early.
+The Phase 16 replay runtime. Workflow code calls `Workflow.newActivityStub`. `WorkflowRuntime.decide` runs the workflow function on a `workflow-sdk-` thread and returns `WorkflowCommand`s. `ActivityFailure` is a recorded activity failure the function may catch. `WorkflowFailure` closes the execution. Any other exception is a worker failure. `WorkflowReplayer` replays a JSON history and throws `NonDeterministicWorkflowException` when the commands are not exactly the recorded ones. Do not add clocks, random values, or I/O on the workflow-thread types. The pool size is `WorkflowRuntime.MAX_WORKFLOW_THREADS` (8). The worker's `StickyHistoryCache` stores history only. A sticky task is expanded to the cached prefix plus the new events before `decide`, and every task still starts the function from the first event of that list. Timers, signals, queries, versioning, child workflows, and cancellation are later phases; add them as further commands that park the same way, and do not implement them early.
 
 ### `engine` package map
 
@@ -84,7 +84,8 @@ The Phase 16 replay runtime. Workflow code calls `Workflow.newActivityStub`. `Wo
 | `com.workflowengine.application` | Admission, get, snapshots, request-thread exceptions |
 | `com.workflowengine.domain` / `definition` | Projection layout (forward and compensation names) and registry. Not a decider. |
 | `com.workflowengine.history` | `WorkflowHistory` (append, read) and `WorkflowProjection` (event → rows) |
-| `com.workflowengine.worker` (worker module) | One worker process. Workflow-task listener, the ORDER workflow function (`.workflow`), activity listener and stubs. |
+| `com.workflowengine.worker` (worker module) | One worker process. Workflow-task listener, the ORDER workflow function (`.workflow`), sticky history cache, activity listener and stubs. |
+| `com.workflowengine.matching` | Task tokens and sticky assignment (`task_attempt`, `workflow_sticky`). Not history. |
 | `com.workflowengine.runtime` | `WorkflowExecutor`, `CommandMatcher`, `RecoveryScanner`, `TimeoutPoller`, Kafka publisher and listeners |
 | `com.workflowengine.persistence` | Entities, Spring Data, Flyway-aligned mapping |
 | `com.workflowengine.config` | Boot configuration beans |
@@ -131,7 +132,7 @@ Since Phase 14 the last activity result and the instance close are two transacti
 
 - History is the source of truth. Only `WorkflowHistory.append` writes events, and every projection change goes through `WorkflowProjection` in that transaction. Nothing that decides reads the projection.
 - Every append transaction locks the instance row (`PESSIMISTIC_WRITE`) first and appends at least one event. A discarded message appends nothing.
-- At most one workflow task is outstanding. Identity is `(workflowId, scheduledEventId, attempt)`. A completion that does not name it is discarded.
+- At most one workflow task is outstanding. Identity is `(workflowId, scheduledEventId, attempt)`, and since Phase 15 the completion must also present the task token for that attempt. A completion that does not name it, or whose token is unknown, is discarded.
 - The worker returns every command from the beginning. Command `i` must match recorded command event `i` (type, and activity name). Only the extension is appended. A rejection (`NON_DETERMINISTIC`, `BAD_COMMAND`, `WORKER_FAILURE`) appends `WORKFLOW_TASK_FAILED` plus `WORKFLOW_TASK_SCHEDULED(attempt+1)` and **nothing** for the commands. Rejections never close the execution.
 - Workflow functions and deciders are deterministic: no clock, randomness, I/O, or database. The function runs on a `workflow-sdk-` thread and is given only the task history; that runtime does not read a clock or do I/O either. Tasks are published only after the scheduling transaction commits. An unexpected exception from the function fails the workflow task and does not close the execution.
 
@@ -141,12 +142,13 @@ On process death the **recovery scanner** reads history and republishes. Idempot
 
 | Leftover | Behavior |
 |---|---|
-| Outstanding workflow task, not published by this process | Publish it (startup pass after a restart republishes every outstanding task). |
+| Outstanding workflow task, not published by this process | Publish it on the queue the matching row names (startup pass after a restart republishes every outstanding task). |
 | Outstanding workflow task past its deadline | `TimeoutPoller` appends `WORKFLOW_TASK_TIMED_OUT` and a retry with the next attempt. |
 | Step `RUNNING`, deadline still in the future, `next_attempt_at` due | Republish that activity at the same `attempt`. Do not invoke inside the engine. |
 | Step `RUNNING`, `deadline_at` due | Append `ACTIVITY_TIMED_OUT`, error `TIMED_OUT`. Do not increment `attempt`. Do not invoke. The decider decides what follows. |
 | Instance `FAILED` / `COMPENSATED` / `COMPLETED` | Leave terminal. Do not retry. There is no `TIMED_OUT` enum value. |
 | Open execution with no workflow-task history (admitted by Phase 13 code) | Skip with WARN. |
+| Sticky delivery past its schedule-to-start deadline, or a worker cache miss | Republish the same attempt on the normal queue with full history. Append nothing. |
 
 ### Timeouts (Phase 3, Phase 14)
 
@@ -391,7 +393,7 @@ Structured logs (key=value) on admit, each step transition, complete, and fail.
 
 Required fields: `workflowId`, `type`, `step`, `attempt`, `status`, `version`.
 
-- INFO: lifecycle transitions. Do not log full `input_json` / `output_json` at INFO (PII).
+- INFO: lifecycle transitions. Do not log full `input_json` / `output_json` at INFO (PII). Do not log a task token at INFO.
 - DEBUG: stub output if needed.
 - ERROR: executor-thread infrastructure failures, unexpected request-thread errors.
 - WARN: database unreachable on the request thread (`503`).
@@ -413,7 +415,7 @@ No Prometheus, Jaeger, ELK, or Zipkin in Compose until Phase 11.
 - Durability / recovery: block inside the worker `execute`; a **second DB connection** must see `RUNNING`. A **new** engine context against the same database republishes that task at the same `attempt`. The in-flight call stores the completion before that republish is read, so the stub count does not increase, and the saga still finishes at `attempt` 1. Inserting a `RUNNING` row by hand is not a substitute. A `FAILED` instance must not be retried after restart.
 - Activity idempotency: after the worker has committed the attempt, a second delivery of the same task does not increment the stub counter and publishes the stored result. Prove it with Testcontainers Kafka, including a new worker process against the same worker database.
 - Timeout: move the engine `Clock` (do not `Thread.sleep` for the deadline). An in-flight step past `deadline_at` becomes `FAILED` with error `TIMED_OUT` and a late success must not overwrite it. A restarted process past `deadline_at` must not invoke again. An unanswered workflow task past its deadline is retried with the next attempt and the late answer appends nothing.
-- Workflow tasks: a non-deterministic command fails the task and appends no command event; replaying each recorded prefix through the decider must reproduce the appended commands; a workflow task lost before publish is recovered by a restarted engine. `WorkflowReplayer` must reproduce a recorded ORDER history resource exactly, and a workflow that schedules a different activity first must fail with `NON_DETERMINISTIC`. An unexpected exception in the workflow function fails the task and leaves the execution open.
+- Workflow tasks: a non-deterministic command fails the task and appends no command event; replaying each recorded prefix through the decider must reproduce the appended commands; a workflow task lost before publish is recovered by a restarted engine. `WorkflowReplayer` must reproduce a recorded ORDER history resource exactly, and a workflow that schedules a different activity first must fail with `NON_DETERMINISTIC`. An unexpected exception in the workflow function fails the task and leaves the execution open. A completion without the live task token appends nothing. A sticky task carries only the new events; the worker replays the cached prefix plus those events through the SDK. A cache miss or an expired sticky deadline redirects the same attempt to the normal queue with full history and appends nothing.
 - Concurrent admit with the same key: one instance, one executor submit. Test the unique-violation path, not only sequential SELECT-then-INSERT.
 - Idempotent `200` must not submit a second executor.
 - HTTP: unknown type / missing key → `400`; unknown id → `404`; body `> 64 KB` → `413`.

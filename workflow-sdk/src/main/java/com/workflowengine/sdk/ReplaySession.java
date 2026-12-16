@@ -14,7 +14,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  * {@link HistoryView} whether to resume the call with a recorded result or to
  * stop the thread. Stopping throws {@link DestroyWorkflowThreadError} so the
  * function unwinds without running further workflow code. The session is
- * dropped when the task returns. Phase 15 can retain one; this phase does not.
+ * dropped when the task returns. The worker's sticky cache stores history
+ * events only; this session is not retained across tasks.
  *
  * <p>One session belongs to one task. The caller and the workflow thread are
  * the only threads that touch it, and they share {@link #lock}. It is not a

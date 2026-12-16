@@ -15,8 +15,11 @@
  * deadline, the same attempt is published to the normal queue with the full
  * history. Neither choice appends a history event.
  *
- * <p>Kafka is the carrier only. This package does not publish. It does not
- * reference the worker module. Callers in {@code runtime} and {@code application}
- * invoke it inside their own transaction.
+ * <p>Phase 23 adds {@link com.workflowengine.matching.ActivityRetries}: the
+ * heartbeat time, the last heartbeat details, and the durable retry schedule
+ * for one scheduled activity. Those rows are not history events. A retry that
+ * is still waiting survives a restart. Kafka is the carrier only. This package
+ * does not publish. It does not reference the worker module. Callers in
+ * {@code runtime} and {@code application} invoke it inside their own transaction.
  */
 package com.workflowengine.matching;

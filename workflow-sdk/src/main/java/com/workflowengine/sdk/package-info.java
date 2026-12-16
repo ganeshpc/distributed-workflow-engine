@@ -33,7 +33,10 @@
  * {@link com.workflowengine.sdk.SignalMethod}, and {@link com.workflowengine.sdk.QueryMethod}.
  * Sleep records a timer command and parks until {@code TIMER_FIRED}. Await parks
  * with no command. A query runs the handler after replay and must not call
- * {@link com.workflowengine.sdk.Workflow}. Versioning (Phase 18), child workflows
- * (Phase 19), and cancellation (Phase 23) are not in this package yet.
+ * {@link com.workflowengine.sdk.Workflow}. Phase 23 throws
+ * {@link com.workflowengine.sdk.CanceledFailure} when {@code WORKFLOW_CANCEL_REQUESTED}
+ * is visible before the next command. {@code Workflow.runDetached} schedules
+ * cleanup without that exception. Versioning (Phase 18) and child workflows
+ * (Phase 19) are not in this package yet.
  */
 package com.workflowengine.sdk;

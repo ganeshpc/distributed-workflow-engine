@@ -37,4 +37,14 @@ public interface WorkflowTimerRepository extends JpaRepository<WorkflowTimerEnti
             UUID workflowInstanceId,
             long startedEventId
     );
+
+    /**
+     * Deletes every timer for one execution.
+     *
+     * <p>Phase 23 terminate. A timer that is already gone is a no-op. Must run
+     * in the caller's transaction so the delete commits with {@code WORKFLOW_TERMINATED}.
+     *
+     * @param workflowInstanceId execution id
+     */
+    void deleteByWorkflowInstanceId(UUID workflowInstanceId);
 }

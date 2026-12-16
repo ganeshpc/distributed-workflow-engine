@@ -15,8 +15,10 @@ import java.lang.reflect.Method;
  * workflow implementation, invokes its {@link WorkflowMethod}, and maps the
  * result: a normal return appends {@code COMPLETE_WORKFLOW}, a
  * {@link WorkflowFailure} or an uncaught {@link ActivityFailure} appends
- * {@code FAIL_WORKFLOW}, and any other exception becomes a workflow-task
- * failure with no commands. {@link DestroyWorkflowThreadError} means replay
+ * {@code FAIL_WORKFLOW}. {@link CanceledFailure}, and a normal return while
+ * cancellation is still visible, append {@code CANCEL_WORKFLOW}. Any other
+ * exception becomes a workflow-task failure with no commands.
+ * {@link DestroyWorkflowThreadError} means replay
  * stopped at an unresolved or mismatched command; the commands already
  * recorded stay, and nothing is closed.
  *
@@ -95,8 +97,13 @@ final class WorkflowInvocation {
             }
             return;
         }
-        if (session.queryName() != null && (cause instanceof WorkflowFailure || cause instanceof ActivityFailure)) {
+        if (session.queryName() != null && (cause instanceof WorkflowFailure || cause instanceof ActivityFailure
+                || cause instanceof CanceledFailure)) {
             session.answerQuery();
+            return;
+        }
+        if (cause instanceof CanceledFailure) {
+            close(WorkflowCommand.cancel());
             return;
         }
         if (cause instanceof WorkflowFailure failure) {
@@ -118,6 +125,10 @@ final class WorkflowInvocation {
      * @param result its return value; null for {@code void} or a null string
      */
     private void complete(Method method, Object result) {
+        if (session.cancelRequested()) {
+            close(WorkflowCommand.cancel());
+            return;
+        }
         Class<?> type = method.getReturnType();
         if (type == void.class) {
             close(WorkflowCommand.completeWorkflow(null));

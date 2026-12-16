@@ -17,9 +17,10 @@ import java.util.Set;
  * decision code produced, from the beginning. The recorded <em>command
  * events</em> are the history's {@code ACTIVITY_SCHEDULED},
  * {@code TIMER_STARTED}, {@code WORKFLOW_COMPLETED}, and {@code WORKFLOW_FAILED}
- * events, in order. Command {@code i} must match recorded command event
- * {@code i}: the same command type, the same activity name, or the same timer
- * id and duration. The fire time is not compared. The commands past
+ * events, in order, plus {@code WORKFLOW_CANCELED} since Phase 23. Command
+ * {@code i} must match recorded command event {@code i}: the same command
+ * type, the same activity name, or the same timer id and duration. The fire
+ * time, the heartbeat timeout, and the retry policy are not compared. The commands past
  * the last recorded command event <em>extend</em> history and are the only ones
  * appended.
  *
@@ -146,6 +147,7 @@ public final class CommandMatcher {
             case TIMER_STARTED -> WorkflowCommandType.START_TIMER;
             case WORKFLOW_COMPLETED -> WorkflowCommandType.COMPLETE_WORKFLOW;
             case WORKFLOW_FAILED -> WorkflowCommandType.FAIL_WORKFLOW;
+            case WORKFLOW_CANCELED -> WorkflowCommandType.CANCEL_WORKFLOW;
             default -> null;
         };
     }
@@ -184,6 +186,9 @@ public final class CommandMatcher {
         }
         if (command.type() == WorkflowCommandType.START_TIMER) {
             return "START_TIMER(" + command.startTimer().timerId() + ")";
+        }
+        if (command.type() == WorkflowCommandType.CANCEL_WORKFLOW) {
+            return "CANCEL_WORKFLOW";
         }
         return command.type().name();
     }

@@ -1,33 +1,49 @@
 package com.workflowengine.sdk;
 
+import com.workflowengine.api.workflow.RetryPolicy;
+
 import java.time.Duration;
 
 /**
  * Options for every call through one activity stub.
  *
- * <p>Phase 16 carries the start-to-close timeout only. That value is copied
- * onto each {@code SCHEDULE_ACTIVITY} command; the engine turns it into the
- * activity's {@code deadline_at}. The timeout is not part of the
- * non-determinism comparison, but a workflow must still pass the same value
- * on every replay so a recorded history stays explainable. Phase 23 adds
- * retry and heartbeat settings beside this timeout; callers should build
- * options in one place so those fields have somewhere to land.
+ * <p>The start-to-close timeout is copied onto each {@code SCHEDULE_ACTIVITY}
+ * command; the engine turns it into the activity's {@code deadline_at}. Phase
+ * 23 adds an optional heartbeat timeout and a {@link RetryPolicy}. A null
+ * heartbeat timeout means the attempt has no heartbeat deadline. A null retry
+ * policy means one attempt, which is what {@code ORDER} sends. None of these
+ * values are part of the non-determinism comparison, but a workflow must still
+ * pass the same values on every replay so a recorded history stays explainable.
  *
  * <p>Immutable. Safe to share across workflow threads. A null or negative
- * timeout is rejected at construction and does not reach the engine.
+ * start-to-close timeout is rejected at construction and does not reach the engine.
  *
  * @param startToCloseTimeout per-attempt deadline; not null, not negative
+ * @param heartbeatTimeout how long one attempt may go without a heartbeat; null means none
+ * @param retryPolicy server-side retry; null means one attempt
  */
-public record ActivityOptions(Duration startToCloseTimeout) {
+public record ActivityOptions(Duration startToCloseTimeout, Duration heartbeatTimeout, RetryPolicy retryPolicy) {
 
     /**
-     * Rejects a missing or negative timeout.
+     * Options with only a start-to-close timeout.
      *
-     * @throws IllegalArgumentException if {@code startToCloseTimeout} is null or negative
+     * @param startToCloseTimeout per-attempt deadline; not null, not negative
+     */
+    public ActivityOptions(Duration startToCloseTimeout) {
+        this(startToCloseTimeout, null, null);
+    }
+
+    /**
+     * Rejects a missing or negative start-to-close timeout, or a negative heartbeat timeout.
+     *
+     * @throws IllegalArgumentException if a timeout is missing or negative
      */
     public ActivityOptions {
         if (startToCloseTimeout == null || startToCloseTimeout.isNegative()) {
             throw new IllegalArgumentException("startToCloseTimeout is required and must not be negative");
+        }
+        if (heartbeatTimeout != null && heartbeatTimeout.isNegative()) {
+            throw new IllegalArgumentException("heartbeatTimeout must not be negative");
         }
     }
 

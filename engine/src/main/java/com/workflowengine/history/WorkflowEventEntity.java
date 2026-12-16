@@ -99,7 +99,8 @@ public class WorkflowEventEntity {
 
     /**
      * JSON payload replay needs: workflow input on {@code WORKFLOW_ADMITTED},
-     * activity output, or the workflow result. Never logged at INFO.
+     * activity output, the workflow result, child input or result, or the input
+     * passed to the next run on {@code WORKFLOW_CONTINUED_AS_NEW}. Never logged at INFO.
      */
     @Column(name = "payload_json", columnDefinition = "jsonb")
     @ColumnTransformer(write = "?::jsonb")
@@ -108,6 +109,25 @@ public class WorkflowEventEntity {
     /** Start-to-close timeout from the schedule command on {@code ACTIVITY_SCHEDULED}; null means none. */
     @Column(name = "timeout_ms")
     private Long timeoutMs;
+
+    /**
+     * Parent run recorded on the child's {@code WORKFLOW_ADMITTED}; null on every
+     * other event and on a root run.
+     */
+    @Column(name = "parent_workflow_id")
+    private UUID parentWorkflowId;
+
+    /**
+     * The other run this event names: the child on {@code CHILD_WORKFLOW_*}, the
+     * previous run on a continued {@code WORKFLOW_ADMITTED}, the next run on
+     * {@code WORKFLOW_CONTINUED_AS_NEW}. Null when the event has no link.
+     */
+    @Column(name = "related_workflow_id")
+    private UUID relatedWorkflowId;
+
+    /** Child workflow type on {@code CHILD_WORKFLOW_STARTED}; null otherwise. */
+    @Column(name = "workflow_type", length = 64)
+    private String workflowType;
 
     /** Database insert time. Not written by the application. */
     @Setter(AccessLevel.NONE)

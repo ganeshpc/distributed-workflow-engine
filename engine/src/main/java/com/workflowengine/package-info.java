@@ -8,6 +8,9 @@
  * only the new events. Since Phase 16 the worker's replay is a Java workflow
  * function. Since Phase 18 a version marker is a command in that completion;
  * a sticky task still carries it, in the new events or in the cached prefix.
+ * Since Phase 19 a child or a continued run is a new execution on the same
+ * queues. Its history starts empty, and stickiness is not copied from the
+ * run that started it.
  * The engine keeps the instance and step rows as a projection for
  * {@code GET}. It does not own orders, inventory, payments,
  * shipments, or notifications, and it runs no workflow logic and no activity:

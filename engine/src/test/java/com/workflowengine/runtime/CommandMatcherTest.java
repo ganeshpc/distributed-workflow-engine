@@ -6,6 +6,7 @@ import com.workflowengine.api.workflow.WorkflowCommand;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -131,6 +132,26 @@ class CommandMatcherTest {
         assertThat(((CommandMatcher.Rejected) outcome).cause()).isEqualTo(CommandMatcher.NON_DETERMINISTIC);
     }
 
+    /**
+     * A marker and a child start are both command positions. The marker does
+     * not close the run, so the child that follows it is still an extension
+     * when history has not recorded the child yet.
+     */
+    @Test
+    void markerAndChildMatchPositionallyInOneHistory() {
+        UUID childId = UUID.randomUUID();
+        List<HistoryEvent> history = List.of(
+                event(1, HistoryEventType.WORKFLOW_ADMITTED, null),
+                marker(2, "parent-branch", 1),
+                childStarted(3, "CHILD_ECHO", childId));
+
+        assertThat(CommandMatcher.match(history, List.of(
+                WorkflowCommand.recordMarker("parent-branch", 1),
+                WorkflowCommand.startChild("CHILD_ECHO", "{\"echo\":1}", childId.toString()),
+                WorkflowCommand.completeWorkflow("{\"done\":true}"))))
+                .isEqualTo(new CommandMatcher.Accepted(List.of(WorkflowCommand.completeWorkflow("{\"done\":true}"))));
+    }
+
     /** The timeout is recorded but is not part of the identity comparison. */
     @Test
     void timeoutIsNotComparedOnReplay() {
@@ -143,10 +164,15 @@ class CommandMatcherTest {
     }
 
     private static HistoryEvent event(long id, HistoryEventType type, String activity) {
-        return new HistoryEvent(id, type, activity, null, 1, null, null, null);
+        return new HistoryEvent(id, type, activity, null, 1, null, null, null, null, null, null);
     }
 
     private static HistoryEvent marker(long id, String changeId, int version) {
         return new HistoryEvent(id, HistoryEventType.MARKER_RECORDED, changeId, null, version, null, null, null);
+    }
+
+    private static HistoryEvent childStarted(long id, String workflowType, UUID childId) {
+        return new HistoryEvent(id, HistoryEventType.CHILD_WORKFLOW_STARTED, null, null, null, "{\"echo\":1}",
+                null, null, null, childId, workflowType);
     }
 }

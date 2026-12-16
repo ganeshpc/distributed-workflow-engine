@@ -112,7 +112,7 @@ public class WorkflowTaskListener {
         if (toDecide == null) {
             return;
         }
-        WorkflowTaskBlockHook.honor();
+        WorkflowTaskBlockHook.honor(task.workflowType());
         WorkflowTaskCompletion completion = decide(toDecide);
         publish(completion);
         log.info("workflow task decided workflowId={} type={} eventId={} attempt={} queue={} partial={} "

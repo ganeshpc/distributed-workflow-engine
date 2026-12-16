@@ -1,21 +1,26 @@
 package com.workflowengine.sdk;
 
+import com.workflowengine.api.workflow.HistoryEvent;
+import com.workflowengine.api.workflow.HistoryEventType;
 import com.workflowengine.api.workflow.MarkerAttributes;
+import com.workflowengine.api.workflow.WorkflowCommand;
 
 /**
- * Entry point workflow code uses to schedule activities.
+ * Entry point workflow code uses to schedule work and to read a version.
  *
  * <p>Call {@link #newActivityStub} from the workflow implementation, usually
- * as a field initialized when replay constructs the object. The stub's methods
- * are the activity operations. {@link #getVersion} and {@link #patched} record
- * a version marker without parking. Later phases add timers, signals, and
- * queries (Phase 17), child workflows and continue-as-new (Phase 19), and
- * cancellation (Phase 23) as more methods here. They are not implemented yet.
+ * as a field initialized when replay constructs the object. Activity stubs,
+ * {@link #executeChild}, {@link #continueAsNew}, {@link #getVersion}, and
+ * {@link #patched} are the SDK operations a workflow function calls. A version
+ * marker does not park. A child call parks the same way an activity does.
+ * Later phases add timers, signals, and queries (Phase 17) and cancellation
+ * (Phase 23) as more methods here. They are not implemented yet.
  *
  * <p>There is no clock, random source, or I/O on this type. Workflow code that
  * calls {@code System.currentTimeMillis}, {@code Instant.now}, {@code Random},
  * {@code UUID.randomUUID}, or any external service is non-deterministic and
- * will disagree with history. Do that work inside an activity.
+ * will disagree with history. Do that work inside an activity. Do not call
+ * {@code UUID.randomUUID} for a child id: replay copies the id from history.
  *
  * <p>Stateless. Stub creation does not have to run on the workflow thread;
  * using the stub does. A bad interface fails immediately with
@@ -53,11 +58,74 @@ public final class Workflow {
     }
 
     /**
+     * Starts a child workflow and waits for its result.
+     *
+     * <p>Records {@code START_CHILD_WORKFLOW} and parks until history has
+     * {@code CHILD_WORKFLOW_COMPLETED} or {@code CHILD_WORKFLOW_FAILED} for
+     * that child. On the first decision {@code workflowId} may be null and the
+     * engine assigns the id. On replay the id is copied from the recorded
+     * start event, unless the caller passed one. A passed id must be the same
+     * on every replay. The child is a new run: its history starts empty, and
+     * the worker's sticky cache is keyed by that new run id, so it does not
+     * reuse this run's cached prefix. A version marker recorded before this
+     * call occupies the previous command position and does not change the
+     * child id rule.
+     *
+     * @param workflowType child workflow type; not blank
+     * @param inputJson child input JSON text; not blank
+     * @param workflowId stable child run id, or null to let the engine assign one
+     * @return the child's result JSON, or null when the child completed with no result
+     * @throws ChildWorkflowFailure when the child failed or compensated
+     * @throws IllegalStateException when called outside workflow replay
+     */
+    public static String executeChild(String workflowType, String inputJson, String workflowId) {
+        ReplaySession session = ReplaySession.current();
+        if (session == null) {
+            throw new IllegalStateException("child workflow called outside workflow replay");
+        }
+        String childId = workflowId;
+        HistoryEvent recorded = session.history.commandAt(session.commandCount());
+        if (workflowId == null
+                && recorded != null
+                && recorded.eventType() == HistoryEventType.CHILD_WORKFLOW_STARTED
+                && recorded.relatedWorkflowId() != null) {
+            childId = recorded.relatedWorkflowId().toString();
+        }
+        session.addCommand(WorkflowCommand.startChild(workflowType, inputJson, childId));
+        HistoryView.ChildOutcome outcome = session.awaitChild();
+        if (!outcome.succeeded()) {
+            throw new ChildWorkflowFailure(childId, outcome.error());
+        }
+        return outcome.resultJson();
+    }
+
+    /**
+     * Closes this run and starts a new one with {@code inputJson}.
+     *
+     * <p>Throws {@link ContinueAsNew}. The method does not return. The new
+     * run's history does not include this run's events; only {@code inputJson}
+     * crosses the boundary. The new run id is not this run's id, so a sticky
+     * cache entry for this run is not the new run's history.
+     *
+     * @param inputJson input JSON of the next run; not blank
+     * @throws IllegalArgumentException if {@code inputJson} is null or blank
+     * @throws ContinueAsNew always, on a non-blank input; this is the signal the SDK turns into a command
+     */
+    public static void continueAsNew(String inputJson) {
+        if (inputJson == null || inputJson.isBlank()) {
+            throw new IllegalArgumentException("continue-as-new input is required");
+        }
+        throw new ContinueAsNew(inputJson);
+    }
+
+    /**
      * Returns the version of {@code changeId} this execution must follow.
      *
      * <p>The result comes only from history or from {@code maxSupported}. The
      * call does not read a clock, configuration, or random source. It has to
-     * run on the workflow thread.
+     * run on the workflow thread. The marker is one command position. A child
+     * start or an activity scheduled after it is the next position, so the
+     * two commands coexist in one history.
      *
      * <ul>
      *   <li>No recorded command is left at this position: record
@@ -66,10 +134,11 @@ public final class Workflow {
      *   the thread.</li>
      *   <li>The next recorded command is a marker for {@code changeId}: return
      *   that version and emit the same command, so positions stay aligned.</li>
-     *   <li>The next recorded command is something else: history was written
-     *   before this call existed. Return {@link #DEFAULT_VERSION} and emit no
-     *   command. A marker later in history is not consulted. Emitting one here
-     *   would shift every later command and fail positional matching.</li>
+     *   <li>The next recorded command is something else, including a child
+     *   start: history was written before this call existed. Return
+     *   {@link #DEFAULT_VERSION} and emit no command. A marker later in history
+     *   is not consulted. Emitting one here would shift every later command
+     *   and fail positional matching.</li>
      * </ul>
      *
      * <p>A second call with the same change id in one replay returns the first

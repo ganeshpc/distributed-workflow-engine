@@ -4,9 +4,9 @@
 |---|---|
 | **Author** | Engineering |
 | **Date** | 2026-09-13 |
-| **Status** | Draft. Phases 1–3, 5–7, 13, and 14 are implemented. Phase 4 was skipped. Phases 8 and 9 are not planned. Phase 23 (cancellation, termination, heartbeats, and activity retry policy) was added after the original roadmap. The product aim is a production-ready Temporal clone. Phase 13 is the history log. Phase 14 makes history the source of truth: workers replay it and return commands. The next clone phase is Phase 15. Phases 10 and 12 are withdrawn. Where an early section still says Phase 1 is the next slice, [Incremental Roadmap](#incremental-roadmap) is the status to follow. |
+| **Status** | Draft. Phases 1–3, 5–7, and 13–15 are implemented. Phase 4 was skipped. Phases 8 and 9 are not planned. Phase 23 (cancellation, termination, heartbeats, and activity retry policy) was added after the original roadmap. The product aim is a production-ready Temporal clone. Phase 13 is the history log. Phase 14 makes history the source of truth: workers replay it and return commands. Phase 15 matches those tasks onto named queues, with opaque task tokens and sticky workflow workers. Kafka remains the carrier. The next clone phase is Phase 16. Phases 10 and 12 are withdrawn. Where an early section still says Phase 1 is the next slice, [Incremental Roadmap](#incremental-roadmap) is the status to follow. |
 | **Type** | Architecture + incremental implementation plan |
-| **Code in this revision** | Phases 1–3, 5–7, 13, and 14. History is the source of truth. A worker replays it in deterministic decision code and returns commands. Task-queue matching and worker SDKs are not in this revision. |
+| **Code in this revision** | Phases 1–3, 5–7, and 13–15. History is the source of truth. A worker replays it in deterministic decision code and returns commands. Matching puts workflow tasks and activity tasks on separate named queues, binds each outstanding attempt to an opaque token, and can keep a hot execution on one worker. Worker SDKs are not in this revision. |
 
 Honesty labels used throughout:
 
@@ -1168,11 +1168,11 @@ The source of truth for the clone is an ordered history of events for each workf
 
 Through Phase 13, `OrderWorkflowDefinition` and the `COMPENSATE_*` rows were the interpreter for the saga. Since Phase 14, the ORDER saga is decision code in the worker (`OrderWorkflowDecider`), and compensation is code in that decider; Phase 16 turns it into a workflow function. The engine does not grow a general `COMPENSATING` graph. Activity execution stays at-least-once. Phase 6's `(workflowId, stepName, attempt)` completion row remains the guard for a retried activity. Workflow decisions are once-only because they are history events.
 
-Kafka may keep carrying tasks until Phase 15 replaces that transport. A lost task is recovered by reading history, which is the role the recovery scanner has for the current rows.
+Kafka carries tasks and completions. Phase 15 did not replace that transport. It added the queue, the token, and the workflow-task versus activity-task split on top of it. A lost task is recovered by reading history and the matching rows, which is the role the recovery scanner has.
 
 ### Phase 8 — Split workers (**Not planned**, optional, not on the clone path)
 
-Not scheduled. Phase 15 task queues let any number of worker processes poll their own queues, which is the clone's way to split workers. Build this only if a worker must own its own service data before then.
+Not scheduled. Phase 15 task queues let any number of worker processes subscribe to the Kafka topics for the queues they serve, which is the clone's way to split workers. Build this only if a worker must own its own service data before then.
 
 Only when a worker must own its own service data. Same Kafka protocol. Engine unchanged. Skip a split that adds processes without an ownership boundary.
 
@@ -1198,7 +1198,7 @@ Structured logs exist from Phase 1 (`workflowId`, `type`, `step`, `attempt`, `st
 
 ### Phase 12 — Withdrawn
 
-gRPC-if-Kafka-is-slow is not a phase. Workflow tasks and activity tasks, task queues, and task tokens are Phase 15. The matching API is chosen there. Do not add a second worker protocol beside `activity.tasks` before that phase.
+gRPC-if-Kafka-is-slow is not a phase. Workflow tasks and activity tasks, task queues, and task tokens are Phase 15, and that phase kept Kafka as the carrier. Do not add a second worker protocol beside those Kafka topics.
 
 ### Phase 13 — History log (**implemented**)
 
@@ -1304,21 +1304,43 @@ The scanner reads history to find the outstanding task, which is the newest `WOR
 - `RetryPolicy` and `RETRY_EXHAUSTED` are removed. Activity retry policy is Phase 23.
 - `StepDefinition.timeout` and `OrderWorkflowDefinition.STEP_TIMEOUT` are replaced by the timeout on the schedule command.
 
-**Known gaps (for Phase 15 and later)**
+**Known gaps left after Phase 15**
 
-- There is no `WORKFLOW_TASK_STARTED` event. The timeout counts from dispatch, so a task that waits in Kafka behind a busy worker can time out. Phase 15 polling should record STARTED and time out only started tasks, with a separate schedule-to-start timeout.
-- A long run of failing retries grows history by two events per attempt. Temporal stops recording transient retries after the first. Phase 15 should do the same.
-- Every workflow task carries full history, and the worker returns every command. Sticky workers (Phase 15) should send only new events and accept only new commands.
-- Dispatch is still one Kafka topic per task kind, and there is no task token. Completions are matched by `(workflowId, scheduledEventId, attempt)`.
+- There is no `WORKFLOW_TASK_STARTED` event. The workflow-task timeout still counts from dispatch, so a task that waits in Kafka behind a busy worker can time out. Recording a start would add an event on every task and change the `@Version` counts, so Phase 15 did not add it. Sticky delivery has its own schedule-to-start timeout, and that timeout appends nothing.
+- A long run of failing retries still grows history by two events per attempt. Temporal stops recording transient retries after the first. Compacting that history would also change versions on the retry path, so it stays as Phase 14 left it.
+- A sticky task carries only the new events. The worker still returns every command from the start of history. `CommandMatcher` is unchanged. Accepting only the new commands would break that rule.
 
-### Phase 15 — Matching (**Planned**)
+### Phase 15 — Matching (**implemented**)
 
-Depends on Phase 14.
+Depends on Phase 14. Kafka stays the carrier. Postgres holds the matching state. History is unchanged, so the Phase 14 `@Version` counts stay: happy path **11**, `failAt=CREATE_ORDER` **3**, `failAt=PROCESS_PAYMENT` **11**.
 
-- Separate queues for workflow tasks and activity tasks.
-- A worker polls and receives a task token. Completion names that token.
-- A sticky workflow worker keeps replaying a hot execution until it expires.
-- This replaces one `activity.tasks` topic and one consumer group as the dispatch model. Kafka may remain the carrier. The queue, the token, and the workflow-task versus activity-task split are the product.
+**Queues**
+
+`ORDER` starts on the workflow task queue `order-workflows`. Its activities are scheduled on the activity task queue `order-activities`. The queue name is copied onto `workflow_instance.task_queue` at admission. A workflow task and an activity task are never the same delivery.
+
+Kafka topic is one per (kind, queue): `{prefix}{queue}`. The default prefixes are `workflow.tasks.` and `activity.tasks.`, so the topics are `workflow.tasks.order-workflows` and `activity.tasks.order-activities`. A sticky queue is just another workflow queue, for example `sticky-worker-1`, topic `workflow.tasks.sticky-worker-1`. A worker subscribes to the topics for the queues it serves, plus its own sticky topic unless `workflow.worker.consume-sticky` is false. Completions still use the single topics `workflow.task.results` and `activity.results`. The record key is the workflow id. The token is not logged.
+
+**Tokens**
+
+Each outstanding attempt has one row in `task_attempt`. The primary key is a random UUID string. It is not derived from the workflow id. The task carries that token. The completion must send it back. The engine loads that row first. An unknown token returns before the instance lock and appends nothing. A known token is then checked under the instance lock: it applies only when its kind, workflow, scheduled event, and attempt are the outstanding attempt. A stale token (the attempt moved on) or a reused token appends nothing and leaves `workflow_event` and `@Version` unchanged. Accepting a completion deletes the row, or replaces it when the same transaction schedules the next attempt. A restarted engine reads the row and republishes the same token to the queue the row names.
+
+**Sticky workers**
+
+When a worker completes a workflow task it names its sticky queue (`workflow.worker.sticky-queue`, default `sticky-worker-1`). The engine stores that queue and the scheduling event id of the task the worker just saw in `workflow_sticky`. The next workflow task for that execution is published to the sticky topic with `partialHistory` true and only the events after that id. The worker appends them to `StickyHistoryCache` and replays the full history. The cache is least-recently-used, capped by `workflow.worker.sticky-cache-size` (default 1000 executions). The worker still returns every command from the start; `CommandMatcher` is unchanged.
+
+The sticky route gets a schedule-to-start deadline: the engine clock plus `workflow.matching.sticky-schedule-to-start-ms` (default 5000). That value should stay shorter than `workflow.workflow-task.timeout-ms` (default 10000) so a dead sticky worker is redirected before the workflow-task timeout appends a retry. `TimeoutPoller` compares the deadline to the engine clock. When it is due, the same attempt is published to the normal queue with the full history and the sticky assignment is removed. A worker that has no cached prefix reports `cacheMiss`; the engine does the same redirect immediately. Neither path appends a history event. A worker crash with an outstanding sticky task is recovered by that deadline. An engine restart republishes the outstanding attempt to whichever queue the row currently names, because the in-memory "already published" record is empty.
+
+**Schema (`V7__task_queues.sql`, expand-only)**
+
+- `workflow_instance.task_queue` — the normal workflow queue, set at admission.
+- `task_attempt` — token, kind, queue, normal queue, identity `(workflow, kind, scheduled event, attempt)`, routing `PENDING` / `STICKY` / `NORMAL`, sticky deadline.
+- `workflow_sticky` — sticky queue, last event the worker has cached, schedule-to-start timeout.
+
+Open executions are backfilled with a token so an upgrade can republish them. The worker database's `activity_completion` gains a nullable `task_token` (`V2`) so a redelivery publishes a completion the engine will accept.
+
+**Not in this phase**
+
+No HTTP long-poll. No `WORKFLOW_TASK_STARTED`. No compaction of workflow-task retries. See the Phase 14 gaps above.
 
 ### Phase 16 — Java workflow SDK (**Planned**)
 
@@ -1423,7 +1445,7 @@ This repository is the production system. The aim is a production-ready Temporal
 
 ### 5. REST vs gRPC vs Kafka for the worker protocol
 
-**Choice:** in-process in Phase 1; Kafka transport in Phase 5; task queues, task tokens, and a workflow-task versus activity-task split in Phase 15. Phase 12's gRPC-if-slow option is withdrawn.
+**Choice:** in-process in Phase 1; Kafka transport in Phase 5; task queues, task tokens, and a workflow-task versus activity-task split in Phase 15, still carried by Kafka. Phase 12's gRPC-if-slow option is withdrawn.
 
 ### 6. JSON/YAML definitions vs Java
 
@@ -1749,12 +1771,13 @@ gRPC-if-Kafka-is-slow is not this PR. Task queues and task tokens are PR-18.
 - **Depends on:** PR-16
 - **Description:** The worker decides. The server appends only a command that matches or extends history. See [Phase 14](#phase-14--workflow-tasks-implemented).
 
-### PR-18 — Matching (**Phase 15**)
+### PR-18 — Matching (**Phase 15**, **implemented**)
 
+- **Status:** **implemented**
 - **Title:** Workflow-task and activity-task queues
-- **Files/components:** task queues; poll; task tokens; sticky workflow worker
+- **Files/components:** `V7__task_queues.sql`; `TaskAttempts`; queue-scoped Kafka topics; task tokens on `WorkflowTask`, `ActivityTask`, and completions; worker `StickyHistoryCache`
 - **Depends on:** PR-17
-- **Description:** Replaces one shared activity topic as the dispatch model.
+- **Description:** The queue, the token, and the workflow-task versus activity-task split. Kafka stays the carrier. See [Phase 15](#phase-15--matching-implemented).
 
 ### PR-19 — Java workflow SDK (**Phase 16**)
 

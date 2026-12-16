@@ -4,7 +4,7 @@ A Java 21 / Spring Boot 4.1 workflow engine. The product aim is a **production-r
 
 It coordinates a linear e-commerce **ORDER** saga (create order → reserve inventory → process payment → create shipment → send notification). Since Phase 14 the execution's **history** in `workflow_event` is the source of truth, and the decisions are made by a worker that replays that history.
 
-**Current stage: Phase 14 (workflow tasks).** The engine schedules a *workflow task* whenever the workflow must decide. The worker replays the history through deterministic decision code (`OrderWorkflowDecider`) and returns commands: schedule an activity, complete the workflow, or fail it. The engine appends a command only if it matches recorded history or extends it. A command that disagrees fails that workflow task and appends nothing for it. The instance and step rows that `GET` reads are a projection updated in the same transaction as each event. The engine and one worker process run beside Postgres, a separate worker Postgres, and Kafka. The worker runs each canned stub once per attempt. A forward failure after completed activities compensates them newest first and ends `COMPENSATED`. A failure with nothing to undo ends `FAILED`. The stubs are still canned JSON.
+**Current stage: Phase 15 (matching).** The engine schedules a *workflow task* whenever the workflow must decide. The worker replays the history through deterministic decision code (`OrderWorkflowDecider`) and returns commands: schedule an activity, complete the workflow, or fail it. The engine appends a command only if it matches recorded history or extends it. A command that disagrees fails that workflow task and appends nothing for it. Workflow tasks travel on `workflow.tasks.order-workflows` and activity tasks on `activity.tasks.order-activities`. Each task carries an opaque token; a completion that does not name the live token appends nothing. A worker that just decided an execution receives the next workflow task on its sticky queue with only the new history events, until that delivery times out and falls back to the normal queue with the full history. The instance and step rows that `GET` reads are a projection updated in the same transaction as each event. The engine and one worker process run beside Postgres, a separate worker Postgres, and Kafka. Kafka carries tasks and results. It is not the source of truth. The worker runs each canned stub once per attempt. A forward failure after completed activities compensates them newest first and ends `COMPENSATED`. A failure with nothing to undo ends `FAILED`. The stubs are still canned JSON.
 
 The design contract is [`docs/architecture.md`](docs/architecture.md). Agent rules are in [`AGENTS.md`](AGENTS.md). The class-by-class path from `POST /api/v1/workflows` is in [`engine/code-flow.md`](engine/code-flow.md).
 
@@ -24,11 +24,12 @@ The design contract is [`docs/architecture.md`](docs/architecture.md). Agent rul
 10. [What changed in Phase 2](#what-changed-in-phase-2)
 11. [What changed in Phase 3](#what-changed-in-phase-3)
 12. [What changed in Phase 14](#what-changed-in-phase-14)
-13. [Current code vs the end goal](#current-code-vs-the-end-goal)
-14. [HTTP contract](#http-contract)
-15. [Configuration](#configuration)
-16. [Tests](#tests)
-17. [Roadmap](#roadmap)
+13. [What changed in Phase 15](#what-changed-in-phase-15)
+14. [Current code vs the end goal](#current-code-vs-the-end-goal)
+15. [HTTP contract](#http-contract)
+16. [Configuration](#configuration)
+17. [Tests](#tests)
+18. [Roadmap](#roadmap)
 
 ---
 
@@ -222,6 +223,7 @@ Flyway only. `spring.jpa.hibernate.ddl-auto=none`. Migrations:
 - `V4__compensation_status.sql` — Phase 7: `COMPENSATING` / `COMPENSATED` statuses.
 - `V5__workflow_event.sql` — Phase 13: the append-only `workflow_event` history.
 - `V6__workflow_tasks.sql` — Phase 14: event `scheduled_event_id`, `payload_json`, `timeout_ms`; instance `last_event_id` and the outstanding workflow task (`workflow_task_scheduled_event_id`, `_attempt`, `_dispatch_at`, `_deadline_at`); step `scheduled_event_id`.
+- `V7__task_queues.sql` — Phase 15: `workflow_instance.task_queue`, `task_attempt` (the token), `workflow_sticky`. No new history event.
 
 JSON is `JSONB`. `started_at`, `completed_at`, `created_at`, and `updated_at` are `TIMESTAMPTZ` assigned by PostgreSQL (`now()`). `next_attempt_at` and `deadline_at` are written from the engine `Clock`. Tests must not assert equality with `Instant.now()` from the JVM.
 
@@ -293,11 +295,11 @@ Diagrams of the same path, with the class that owns each decision, are in [`engi
 
 ### B. Workflow-task loop (workflow thread, Kafka listener threads)
 
-1. `WorkflowExecutor.run` reads the outstanding workflow task and publishes a `WorkflowTask` on `workflow.tasks`. The task carries the history up to its own scheduled event. `run` appends nothing.
-2. The worker's `WorkflowTaskListener` runs `OrderWorkflowDecider`, which replays: for each forward activity it issues a schedule command, and stops at the first one without a result. If all succeeded, it completes with the last output. If one failed or timed out, it schedules `COMPENSATE_*` for the completed ones, newest first, then fails. The completion goes to `workflow.task.results`.
-3. `WorkflowTaskResultListener` calls `onWorkflowTaskCompleted`. Under the row lock, a completion that does not name the outstanding task and attempt is discarded. `CommandMatcher` accepts or rejects. Accepted new commands are appended, then activity tasks are published on `activity.tasks`.
-4. The worker's `TaskListener` runs the stub (or returns the stored result for that attempt) and publishes `ActivityCompletion` on `activity.results`.
-5. `ActivityResultListener` calls `onActivityResult`: a result for an attempt that is no longer `RUNNING` is discarded. Otherwise the result is appended and a workflow task is scheduled, and the loop goes back to step 1.
+1. `WorkflowExecutor.run` reads the outstanding workflow task and publishes a `WorkflowTask` on `workflow.tasks.<queue>`. The first task for ORDER uses `order-workflows` and carries the full history. A later task for a sticky execution uses that worker's queue and carries only the new events. `run` appends nothing.
+2. The worker's `WorkflowTaskListener` runs `OrderWorkflowDecider`, which replays: for each forward activity it issues a schedule command, and stops at the first one without a result. If all succeeded, it completes with the last output. If one failed or timed out, it schedules `COMPENSATE_*` for the completed ones, newest first, then fails. The completion, including the task token, goes to `workflow.task.results`.
+3. `WorkflowTaskResultListener` calls `onWorkflowTaskCompleted`. An unknown token is discarded before the row lock and appends nothing. A token that is not the outstanding attempt is discarded under the row lock. `CommandMatcher` accepts or rejects. Accepted new commands are appended, then activity tasks are published on `activity.tasks.order-activities`.
+4. The worker's `TaskListener` runs the stub (or returns the stored result for that attempt) and publishes `ActivityCompletion`, with the same token, on `activity.results`.
+5. `ActivityResultListener` calls `onActivityResult`: a result whose token is unknown, or for an attempt that is no longer `RUNNING`, is discarded. Otherwise the result is appended and a workflow task is scheduled, and the loop goes back to step 1.
 
 Infrastructure failures on `run` are logged and stop. Listener failures propagate, so Kafka redelivers, and the redelivery is checked again against committed history. `GET` still returns 200 with the leftover.
 
@@ -321,6 +323,7 @@ Infrastructure failures on `run` are logged and stop. Listener failures propagat
 
 - Runs once on `ApplicationReadyEvent` and every `workflow.timeout.interval-ms` (default 2000).
 - A due activity `deadline_at` appends `ACTIVITY_TIMED_OUT`. A due `workflow_task_deadline_at` appends `WORKFLOW_TASK_TIMED_OUT` and a retry.
+- When those deadlines are not due, a sticky workflow task past its schedule-to-start deadline is republished on the normal queue with full history. That republish appends nothing.
 - Does not call `WorkflowDispatcher`.
 
 ---
@@ -454,15 +457,32 @@ An execution still open from Phase 13 code has no workflow-task history and is n
 
 ---
 
+## What changed in Phase 15
+
+| Area | Phase 14 | Phase 15 |
+|---|---|---|
+| Workflow task topic | `workflow.tasks` | `workflow.tasks.order-workflows`, or `workflow.tasks.<sticky-queue>` |
+| Activity task topic | `activity.tasks` | `activity.tasks.order-activities` |
+| Completion identity | `(workflowId, scheduledEventId, attempt)` | That identity plus a random task token. A bad token appends nothing |
+| Hot execution | Every workflow task carries full history | The next task goes to the worker's sticky queue with only the new events. Timeout or a cache miss sends full history on the normal queue |
+| History / `@Version` | 11 / 3 / 11 | Unchanged. Sticky routing is not a history event |
+| Schema | `V6` | `V7__task_queues.sql` (`task_queue`, `task_attempt`, `workflow_sticky`) |
+
+Kafka is still required in Compose and on the host (`localhost:9092`). It carries the task to the worker and the completion back. Postgres remains the source of truth.
+
+The sticky cache in the worker holds at most `workflow.worker.sticky-cache-size` executions (default 1000) and drops the least recently used. Task tokens are random and are not logged.
+
+---
+
 ## Current code vs the end goal
 
 The **end goal** is a production-ready Temporal clone: history, deterministic replay, task-queue matching, and worker SDKs. Phases 1–7 are the current-state core. The clone roadmap starts at Phase 13 (history log), then workflow tasks, matching, a Java workflow SDK, and history-backed timers, signals, and queries. Phases 8 and 9 are optional current-state work and are not that path.
 
-Since Phase 14 the history in Postgres is the source of truth, and the instance and step rows are a projection. Kafka carries workflow and activity tasks until matching (Phase 15) replaces that dispatch model with task queues and task tokens.
+Since Phase 14 the history in Postgres is the source of truth, and the instance and step rows are a projection. Since Phase 15, named task queues, task tokens, and sticky workers decide where a task is delivered. Kafka still carries the bytes.
 
 ### Topology
 
-| Concern | Now (Phase 14) | Later |
+| Concern | Now (Phase 15) | Later |
 |---|---|---|
 | Processes | Engine JVM + one worker JVM | Optional split into service-owned workers (Phase 8). |
 | Compose | Postgres + Kafka | No five microservices. |
@@ -471,11 +491,11 @@ Since Phase 14 the history in Postgres is the source of truth, and the instance 
 
 ### How a step runs
 
-**Now (Phase 14):** commit-before-publish, with the decision in the worker.
+**Now (Phase 15):** commit-before-publish, with the decision in the worker. The publish goes to the queue's topic and includes the task token.
 
-1. Engine commits `WORKFLOW_TASK_SCHEDULED`, then publishes the workflow task.
-2. Worker replays history and returns commands.
-3. Engine commits `WORKFLOW_TASK_COMPLETED` and `ACTIVITY_SCHEDULED` (step `RUNNING`), then publishes the activity task. It does not wait for the worker.
+1. Engine commits `WORKFLOW_TASK_SCHEDULED` and a task token, then publishes the workflow task on `workflow.tasks.<queue>`.
+2. Worker replays history and returns commands with that token. A sticky task carries only the new events.
+3. Engine commits `WORKFLOW_TASK_COMPLETED` and `ACTIVITY_SCHEDULED` (step `RUNNING`), then publishes the activity task on `activity.tasks.order-activities`. It does not wait for the worker.
 4. Worker executes the activity, or returns the stored result for that `(workflowId, step, attempt)`.
 5. Engine commits `ACTIVITY_COMPLETED` or `ACTIVITY_FAILED` with the next workflow task, and the loop repeats.
 
@@ -510,24 +530,26 @@ The producer waits for the broker ack only. An outbox can still replace the dire
 
 **Stays:** `workflow_instance` / `workflow_step` as the projection `GET` reads. `@Version`. `definition_version`. `attempt`. `idx_workflow_instance_status`.
 
-**Already added:** `next_attempt_at`, `deadline_at`, the `workflow_event` history (Phase 13), and the workflow-task columns (Phase 14).
+**Already added:** `next_attempt_at`, `deadline_at`, the `workflow_event` history (Phase 13), the workflow-task columns (Phase 14), and task-queue matching rows (Phase 15: `task_queue`, `task_attempt`, `workflow_sticky`).
 
 **Planned with the clone:** Visibility index in Phase 20. Outbox only by replacing the direct publish path. `CANCELED` and a distinct `TIMED_OUT` status wait until a phase branches on them.
 
 ### Picture
 
 ```
-Now (Phase 14)
-  Client → Engine HTTP → admit commit (WORKFLOW_ADMITTED, WORKFLOW_TASK_SCHEDULED)
-      → workflow-* thread → workflow.tasks → worker decider replays history
-      → workflow.task.results → engine matches commands → commit → activity.tasks
+Now (Phase 15)
+  Client → Engine HTTP → admit commit (WORKFLOW_ADMITTED, WORKFLOW_TASK_SCHEDULED, task token)
+      → workflow-* thread → workflow.tasks.order-workflows (or workflow.tasks.<sticky-queue>)
+      → worker decider replays history → workflow.task.results (token required)
+      → engine matches commands → commit → activity.tasks.order-activities
       → worker stub.execute (deduped per attempt) → activity.results → engine commit + next workflow task
+      ↘ sticky schedule-to-start deadline → same attempt, full history, normal queue, no new event
       ↘ workflow task unanswered → TimeoutPoller → WORKFLOW_TASK_TIMED_OUT, attempt + 1
       ↘ activity deadline due → ACTIVITY_TIMED_OUT → decider fails or compensates
-      ↘ restart → scanner reads history, republishes the outstanding workflow task
+      ↘ restart → scanner reads history and task_attempt, republishes the same token
 
-Next (Phase 15)
-  Task queues and task tokens replace the per-kind topics; sticky workers keep a hot execution cached.
+Next (Phase 16)
+  ORDER becomes a deterministic workflow function. The engine still matches commands.
 ```
 
 If a sentence in this README and [`docs/architecture.md`](docs/architecture.md) disagree, the architecture doc wins.
@@ -580,8 +602,10 @@ workflow.timeout.interval-ms: 2000
 workflow.workflow-task.timeout-ms: 10000
 workflow.workflow-task.retry-initial-backoff-ms: 1000
 workflow.workflow-task.retry-max-backoff-ms: 60000
-workflow.dispatch.workflow-tasks-topic: workflow.tasks
+workflow.dispatch.workflow-task-topic-prefix: workflow.tasks.
+workflow.dispatch.activity-task-topic-prefix: activity.tasks.
 workflow.dispatch.workflow-task-results-topic: workflow.task.results
+workflow.matching.sticky-schedule-to-start-ms: 5000
 ```
 
 Set `workflow.recovery.enabled=false` only in tests that plant leftovers before a second process should resume them. `workflow.timeout.enabled=false` stops the poller only, including workflow-task timeouts.
@@ -604,12 +628,14 @@ Testcontainers starts its own `postgres:16`. You do not need Compose for tests.
 |---|---|
 | `WorkflowApiTest` | HTTP admit snapshot, poll to terminal, idempotency, `failAt`, 400/404/413, Scalar UI |
 | `WorkflowExecutionTest` | Version 11, recorded history, `failAt`, concurrent admit, blocked-stub admit snapshot, replay of every accepted task reproduces the appended commands |
-| `WorkflowTaskTest` | Non-deterministic command fails the task and appends nothing; stale completions discarded; worker failure and bad command retried; follow-up task |
+| `WorkflowTaskTest` | Non-deterministic command fails the task and appends nothing; stale and forged tokens append nothing; worker failure and bad command retried; follow-up task |
+| `TaskMatchingTest` | Workflow and activity tasks use different Kafka topics; a sticky task carries only new events; a dead sticky worker falls back to full history after the engine clock passes the deadline; `failAt` versions stay 3 and 11 |
+| `StickyHistoryCacheTest` | Sticky cache accepts a contiguous suffix and evicts past its cap |
 | `CommandMatcherTest` | Match-or-extend rule without Spring |
 | `WorkflowDurabilityTest` | Second connection sees `RUNNING`; new engine republishes the same attempt |
 | `WorkflowRecoveryTest` | Lost workflow task republished from history after restart; `FAILED` not retried |
 | `WorkflowTimeoutTest` | Activity deadline → `FAILED` / `TIMED_OUT`; late success discarded; restart does not re-invoke; unanswered workflow task retried with attempt 2 |
-| `WorkflowPersistenceTest` | Flyway v6, unique keys, `@Version` starts at 0 |
+| `WorkflowPersistenceTest` | Flyway through v7, unique keys, `@Version` starts at 0 |
 | `BodySizeFilterTest` | 64 KB cap without Spring |
 | `WorkflowExecutorPackageTest` | `runtime` and `history` bytecode does not name the worker module |
 | `OrderWorkflowDeciderTest` | ORDER replay: first task, extension, completion, compensation, determinism, unknown version |
@@ -636,7 +662,7 @@ Manual leftover checks (SQL plant + restart) are described in the Phase 2 PR dis
 | 11 | Planned | Observability on the history service. |
 | 13 | Done | Append-only history log in `workflow_event`. |
 | 14 | Done | Workflow tasks: a worker replays history and returns commands. |
-| 15 | Planned | Matching: task queues, task tokens, sticky workers. |
+| 15 | Done | Matching: separate queues, task tokens, sticky workers. Kafka stays the carrier. |
 | 16 | Planned | Java workflow SDK. ORDER becomes a workflow function. |
 | 17 | Planned | Durable timers, signals, and query handlers. |
 | 18 | Planned | Versioning with patch markers. |

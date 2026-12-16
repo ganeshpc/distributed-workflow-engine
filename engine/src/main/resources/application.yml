@@ -40,12 +40,14 @@ workflow:
     enabled: true
     interval-ms: 2000
   dispatch:
-    tasks-topic: activity.tasks
+    activity-task-topic-prefix: activity.tasks.
     results-topic: activity.results
-    workflow-tasks-topic: workflow.tasks
+    workflow-task-topic-prefix: workflow.tasks.
     workflow-task-results-topic: workflow.task.results
     workflow-task-results-group: workflow-engine-workflow-task-results
     republish-after-ms: 30000
+  matching:
+    sticky-schedule-to-start-ms: 5000
   workflow-task:
     timeout-ms: 10000
     retry-initial-backoff-ms: 1000

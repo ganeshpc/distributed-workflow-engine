@@ -1356,7 +1356,7 @@ Depends on Phase 14 and runs on the Phase 15 delivery path (named queues, task t
 
 **Execution model**
 
-On each workflow task the listener calls `WorkflowRuntime.decide`. That borrows one thread from a fixed pool of 8 daemon threads named `workflow-sdk-N` and runs a new instance of the workflow class there. The Kafka listener thread blocks until the call returns; the function does not run on it.
+On each workflow task the listener calls `WorkflowRuntime.decide`. That borrows one thread from a fixed pool of 8 daemon threads named `workflow-sdk-N` and runs a new instance of the workflow class there. The Kafka listener thread blocks until the call returns; the function does not run on it. That listener thread is non-daemon. The worker sets `spring.main.web-application-type` to `none`, so those threads are what keep the process up after `main` returns. They stop when the Spring context stops.
 
 The function calls an activity stub (`Workflow.newActivityStub`). The stub appends `SCHEDULE_ACTIVITY` (activity name and start-to-close timeout) and parks the workflow thread. The listener thread then looks at recorded history:
 

@@ -83,14 +83,50 @@ final class ReplayDriver {
             throw new IllegalArgumentException("workflow implementation class is required");
         }
         ReplaySession session = new ReplaySession(HistoryView.of(task.history()));
-        Future<?> future = POOL.submit(() -> {
-            BUSY.incrementAndGet();
-            try {
-                new WorkflowInvocation(session, workflowClass, task).run();
-            } finally {
-                BUSY.decrementAndGet();
-            }
-        });
+        Future<?> future = submit(session, workflowClass, task);
+        try {
+            drive(session, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(REPLAY_DEADLINE_MS));
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            session.finishFailure("interrupted", ex);
+            throw new IllegalStateException("interrupted during workflow replay", ex);
+        } finally {
+            join(future);
+        }
+        return decisionOf(session, task);
+    }
+
+    /**
+     * Replays {@code task} and runs {@code queryName} on the workflow object.
+     *
+     * <p>Same thread and deadline as {@link #decide}. The commands are not returned.
+     * Nothing in this method appends history; the caller must not either.
+     *
+     * @param workflowClass workflow implementation; not an interface
+     * @param task history to replay; not null
+     * @param queryName handler name; not blank
+     * @param queryPayload JSON payload; may be null
+     * @return the handler result, or a failure
+     */
+    static WorkflowRuntime.QueryAnswer query(
+            Class<?> workflowClass,
+            WorkflowTask task,
+            String queryName,
+            String queryPayload
+    ) {
+        if (Thread.currentThread().getName().startsWith(THREAD_PREFIX)) {
+            throw new IllegalStateException("workflow replay must not run on a workflow thread");
+        }
+        Objects.requireNonNull(workflowClass, "workflowClass");
+        Objects.requireNonNull(task, "task");
+        if (workflowClass.isInterface()) {
+            throw new IllegalArgumentException("workflow implementation class is required");
+        }
+        if (queryName == null || queryName.isBlank()) {
+            throw new IllegalArgumentException("queryName is required");
+        }
+        ReplaySession session = new ReplaySession(HistoryView.of(task.history()), queryName, queryPayload);
+        Future<?> future = submit(session, workflowClass, task);
         try {
             drive(session, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(REPLAY_DEADLINE_MS));
         } catch (InterruptedException ex) {
@@ -102,12 +138,50 @@ final class ReplayDriver {
         }
         synchronized (session.lock) {
             if (session.failure() != null) {
+                return new WorkflowRuntime.QueryAnswer(null, session.failure());
+            }
+            if (session.queryFailure() != null) {
+                return new WorkflowRuntime.QueryAnswer(null, session.queryFailure());
+            }
+            return new WorkflowRuntime.QueryAnswer(session.queryResult(), null);
+        }
+    }
+
+    /**
+     * Reads the decision after {@link #drive} has returned.
+     *
+     * @param session finished handshake
+     * @param task task being decided, for the failure log
+     * @return commands, or a worker failure
+     */
+    private static WorkflowRuntime.Decision decisionOf(ReplaySession session, WorkflowTask task) {
+        synchronized (session.lock) {
+            if (session.failure() != null) {
                 log.warn("workflow replay failed workflowId={} type={} failure={}",
                         task.workflowId(), task.workflowType(), session.failure(), session.failureCause());
                 return new WorkflowRuntime.Decision(List.of(), session.failure());
             }
             return new WorkflowRuntime.Decision(List.copyOf(session.commands), null);
         }
+    }
+
+    /**
+     * Borrows a workflow thread for {@code task}.
+     *
+     * @param session handshake; not null
+     * @param workflowClass implementation class
+     * @param task task to replay
+     * @return the pool task
+     */
+    private static Future<?> submit(ReplaySession session, Class<?> workflowClass, WorkflowTask task) {
+        return POOL.submit(() -> {
+            BUSY.incrementAndGet();
+            try {
+                new WorkflowInvocation(session, workflowClass, task).run();
+            } finally {
+                BUSY.decrementAndGet();
+            }
+        });
     }
 
     /**
@@ -136,18 +210,49 @@ final class ReplayDriver {
                 if (session.finished()) {
                     return;
                 }
-                int index = session.commands.size() - 1;
-                WorkflowCommand command = session.commands.get(index);
-                HistoryEvent recorded = session.history.commandAt(index);
-                if (recorded == null || !session.history.matches(recorded, command)
-                        || session.history.outcome(command.scheduleActivity().activityName()) == null) {
+                if (session.parkKind() == ReplaySession.ParkKind.AWAIT || !resumeParked(session)) {
                     session.destroy();
                     waitUntilFinished(session, deadlineNanos);
                     return;
                 }
-                session.resume(session.history.outcome(command.scheduleActivity().activityName()));
             }
         }
+    }
+
+    /**
+     * Resumes a parked activity or timer when history can answer it.
+     *
+     * <p>Caller holds {@link ReplaySession#lock}.
+     *
+     * @param session handshake
+     * @return false when the caller must stop the workflow thread
+     */
+    private static boolean resumeParked(ReplaySession session) {
+        if (session.commands.isEmpty()) {
+            return false;
+        }
+        int index = session.commands.size() - 1;
+        WorkflowCommand command = session.commands.get(index);
+        HistoryEvent recorded = session.history.commandAt(index);
+        if (recorded == null || !session.history.matches(recorded, command)) {
+            return false;
+        }
+        if (session.parkKind() == ReplaySession.ParkKind.ACTIVITY) {
+            HistoryView.ActivityOutcome outcome = session.history.outcome(command.scheduleActivity().activityName());
+            if (outcome == null) {
+                return false;
+            }
+            session.resume(outcome);
+            return true;
+        }
+        if (session.parkKind() == ReplaySession.ParkKind.TIMER) {
+            if (!session.history.timerFired(recorded.eventId())) {
+                return false;
+            }
+            session.resumeTimer();
+            return true;
+        }
+        return false;
     }
 
     /**

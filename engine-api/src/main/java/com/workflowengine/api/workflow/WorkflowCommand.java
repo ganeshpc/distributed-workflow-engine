@@ -14,12 +14,14 @@ package com.workflowengine.api.workflow;
  * @param scheduleActivity attributes when {@code type} is {@code SCHEDULE_ACTIVITY}; otherwise null
  * @param completeWorkflow attributes when {@code type} is {@code COMPLETE_WORKFLOW}; otherwise null
  * @param failWorkflow attributes when {@code type} is {@code FAIL_WORKFLOW}; otherwise null
+ * @param startTimer attributes when {@code type} is {@code START_TIMER}; otherwise null
  */
 public record WorkflowCommand(
         WorkflowCommandType type,
         ScheduleActivityAttributes scheduleActivity,
         CompleteWorkflowAttributes completeWorkflow,
-        FailWorkflowAttributes failWorkflow
+        FailWorkflowAttributes failWorkflow,
+        StartTimerAttributes startTimer
 ) {
 
     /**
@@ -32,9 +34,14 @@ public record WorkflowCommand(
             throw new IllegalArgumentException("type is required");
         }
         boolean matches = switch (type) {
-            case SCHEDULE_ACTIVITY -> scheduleActivity != null && completeWorkflow == null && failWorkflow == null;
-            case COMPLETE_WORKFLOW -> completeWorkflow != null && scheduleActivity == null && failWorkflow == null;
-            case FAIL_WORKFLOW -> failWorkflow != null && scheduleActivity == null && completeWorkflow == null;
+            case SCHEDULE_ACTIVITY -> scheduleActivity != null
+                    && completeWorkflow == null && failWorkflow == null && startTimer == null;
+            case COMPLETE_WORKFLOW -> completeWorkflow != null
+                    && scheduleActivity == null && failWorkflow == null && startTimer == null;
+            case FAIL_WORKFLOW -> failWorkflow != null
+                    && scheduleActivity == null && completeWorkflow == null && startTimer == null;
+            case START_TIMER -> startTimer != null
+                    && scheduleActivity == null && completeWorkflow == null && failWorkflow == null;
         };
         if (!matches) {
             throw new IllegalArgumentException("attributes do not match command type " + type);
@@ -50,7 +57,7 @@ public record WorkflowCommand(
      */
     public static WorkflowCommand scheduleActivity(String activityName, Long startToCloseTimeoutMillis) {
         return new WorkflowCommand(WorkflowCommandType.SCHEDULE_ACTIVITY,
-                new ScheduleActivityAttributes(activityName, startToCloseTimeoutMillis), null, null);
+                new ScheduleActivityAttributes(activityName, startToCloseTimeoutMillis), null, null, null);
     }
 
     /**
@@ -61,7 +68,7 @@ public record WorkflowCommand(
      */
     public static WorkflowCommand completeWorkflow(String resultJson) {
         return new WorkflowCommand(WorkflowCommandType.COMPLETE_WORKFLOW,
-                null, new CompleteWorkflowAttributes(resultJson), null);
+                null, new CompleteWorkflowAttributes(resultJson), null, null);
     }
 
     /**
@@ -72,7 +79,19 @@ public record WorkflowCommand(
      */
     public static WorkflowCommand failWorkflow(String error) {
         return new WorkflowCommand(WorkflowCommandType.FAIL_WORKFLOW,
-                null, null, new FailWorkflowAttributes(error));
+                null, null, new FailWorkflowAttributes(error), null);
+    }
+
+    /**
+     * Builds a {@code START_TIMER} command.
+     *
+     * @param timerId deterministic timer id; not blank
+     * @param durationMillis delay the engine adds to its clock; zero or positive
+     * @return the command
+     */
+    public static WorkflowCommand startTimer(String timerId, long durationMillis) {
+        return new WorkflowCommand(WorkflowCommandType.START_TIMER,
+                null, null, null, new StartTimerAttributes(timerId, durationMillis));
     }
 
     /**

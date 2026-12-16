@@ -7,17 +7,21 @@ import com.workflowengine.api.workflow.WorkflowCommandType;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Read-only index of one workflow task's history for replay.
  *
- * <p>Command events are {@code ACTIVITY_SCHEDULED}, {@code WORKFLOW_COMPLETED},
- * and {@code WORKFLOW_FAILED}, in the order the engine recorded them. That is
- * the same set {@code CommandMatcher} compares. Activity results are indexed
- * by activity name, which Phase 14 uses as the activity's identity. A later
- * result for the same name replaces the earlier one.
+ * <p>Command events are {@code ACTIVITY_SCHEDULED}, {@code TIMER_STARTED},
+ * {@code WORKFLOW_COMPLETED}, and {@code WORKFLOW_FAILED}, in the order the
+ * engine recorded them. That is the same set {@code CommandMatcher} compares.
+ * Activity results are indexed by activity name, which Phase 14 uses as the
+ * activity's identity. A later result for the same name replaces the earlier
+ * one. Signals stay in history order. A timer is fired when history contains
+ * {@code TIMER_FIRED} for its {@code TIMER_STARTED} event.
  *
  * <p>Built once per task on the caller thread and then only read. Safe to
  * share with the workflow thread. It does not read a clock or the projection.
@@ -26,10 +30,19 @@ final class HistoryView {
 
     private final List<HistoryEvent> commands;
     private final Map<String, ActivityOutcome> outcomes;
+    private final List<Signal> signals;
+    private final Set<Long> firedTimers;
 
-    private HistoryView(List<HistoryEvent> commands, Map<String, ActivityOutcome> outcomes) {
+    private HistoryView(
+            List<HistoryEvent> commands,
+            Map<String, ActivityOutcome> outcomes,
+            List<Signal> signals,
+            Set<Long> firedTimers
+    ) {
         this.commands = commands;
         this.outcomes = outcomes;
+        this.signals = signals;
+        this.firedTimers = firedTimers;
     }
 
     /**
@@ -41,6 +54,8 @@ final class HistoryView {
     static HistoryView of(List<HistoryEvent> history) {
         List<HistoryEvent> commands = new ArrayList<>();
         Map<String, ActivityOutcome> outcomes = new HashMap<>();
+        List<Signal> signals = new ArrayList<>();
+        Set<Long> firedTimers = new HashSet<>();
         for (HistoryEvent event : history) {
             if (commandType(event.eventType()) != null) {
                 commands.add(event);
@@ -50,11 +65,17 @@ final class HistoryView {
                         new ActivityOutcome(true, event.payloadJson(), null));
                 case ACTIVITY_FAILED, ACTIVITY_TIMED_OUT -> outcomes.put(event.activityName(),
                         new ActivityOutcome(false, event.payloadJson(), event.error()));
+                case WORKFLOW_SIGNALED -> signals.add(new Signal(event.eventId(), event.eventName(), event.payloadJson()));
+                case TIMER_FIRED -> {
+                    if (event.scheduledEventId() != null) {
+                        firedTimers.add(event.scheduledEventId());
+                    }
+                }
                 default -> {
                 }
             }
         }
-        return new HistoryView(List.copyOf(commands), Map.copyOf(outcomes));
+        return new HistoryView(List.copyOf(commands), Map.copyOf(outcomes), List.copyOf(signals), Set.copyOf(firedTimers));
     }
 
     /**
@@ -90,6 +111,11 @@ final class HistoryView {
         if (command.type() == WorkflowCommandType.SCHEDULE_ACTIVITY) {
             return command.scheduleActivity().activityName().equals(recorded.activityName());
         }
+        if (command.type() == WorkflowCommandType.START_TIMER) {
+            return command.startTimer().timerId().equals(recorded.eventName())
+                    && recorded.timeoutMillis() != null
+                    && recorded.timeoutMillis() == command.startTimer().durationMillis();
+        }
         return true;
     }
 
@@ -122,10 +148,41 @@ final class HistoryView {
     static WorkflowCommandType commandType(HistoryEventType type) {
         return switch (type) {
             case ACTIVITY_SCHEDULED -> WorkflowCommandType.SCHEDULE_ACTIVITY;
+            case TIMER_STARTED -> WorkflowCommandType.START_TIMER;
             case WORKFLOW_COMPLETED -> WorkflowCommandType.COMPLETE_WORKFLOW;
             case WORKFLOW_FAILED -> WorkflowCommandType.FAIL_WORKFLOW;
             default -> null;
         };
+    }
+
+    /**
+     * Whether history already contains {@code TIMER_FIRED} for the started event.
+     *
+     * @param startedEventId {@code TIMER_STARTED} event id
+     * @return true when the timer has fired in this task's history
+     */
+    boolean timerFired(long startedEventId) {
+        return firedTimers.contains(startedEventId);
+    }
+
+    /**
+     * Signals not yet delivered, in history order, stopping before
+     * {@code exclusiveEventId} when it is non-null.
+     *
+     * @param fromIndex first undelivered index in {@link #signals}
+     * @param exclusiveEventId deliver only signals with a smaller event id; null delivers the rest
+     * @return the signals to hand to handlers; never null
+     */
+    List<Signal> signalsFrom(int fromIndex, Long exclusiveEventId) {
+        List<Signal> due = new ArrayList<>();
+        for (int i = Math.max(fromIndex, 0); i < signals.size(); i++) {
+            Signal signal = signals.get(i);
+            if (exclusiveEventId != null && signal.eventId() >= exclusiveEventId) {
+                break;
+            }
+            due.add(signal);
+        }
+        return List.copyOf(due);
     }
 
     /**
@@ -136,5 +193,15 @@ final class HistoryView {
      * @param error recorded failure text for a failure or timeout, otherwise null
      */
     record ActivityOutcome(boolean succeeded, String outputJson, String error) {
+    }
+
+    /**
+     * One {@code WORKFLOW_SIGNALED} event, in history order.
+     *
+     * @param eventId history id
+     * @param name signal name; may be null when the event was malformed
+     * @param payloadJson JSON body; may be null
+     */
+    record Signal(long eventId, String name, String payloadJson) {
     }
 }

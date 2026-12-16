@@ -1,28 +1,89 @@
 package com.workflowengine.sdk;
 
+import java.time.Duration;
+import java.util.function.BooleanSupplier;
+
 /**
- * Entry point workflow code uses to schedule activities.
+ * Entry point workflow code uses to schedule activities, timers, and waits.
  *
  * <p>Call {@link #newActivityStub} from the workflow implementation, usually
- * as a field initialized when replay constructs the object. The stub's methods
- * are the only SDK operations a workflow function should call in this phase.
- * Later phases add timers, signals, and queries (Phase 17), a version marker
- * (Phase 18), child workflows and continue-as-new (Phase 19), and cancellation
- * (Phase 23) as more methods here, each recording a command and parking the
- * same way an activity stub does. They are not implemented yet.
+ * as a field initialized when replay constructs the object. {@link #sleep}
+ * records {@code START_TIMER} and parks until history contains
+ * {@code TIMER_FIRED}. {@link #await} parks with no command until the
+ * condition is true. Signal handlers ({@link SignalMethod}) and query
+ * handlers ({@link QueryMethod}) are methods on the workflow class; this type
+ * does not register them. A version marker (Phase 18), child workflows
+ * (Phase 19), and cancellation (Phase 23) are not here yet.
  *
- * <p>There is no clock, random source, or I/O on this type. Workflow code that
- * calls {@code System.currentTimeMillis}, {@code Instant.now}, {@code Random},
- * {@code UUID.randomUUID}, or any external service is non-deterministic and
- * will disagree with history. Do that work inside an activity.
+ * <p>There is no clock, random source, or I/O on this type. {@link #sleep}
+ * sends a duration, not a fire time. The engine clock computes the fire time
+ * when it appends the event. Workflow code that calls
+ * {@code System.currentTimeMillis}, {@code Instant.now}, {@code Random},
+ * {@code UUID.randomUUID}, or any external service is non-deterministic.
+ * Do that work inside an activity. A signal handler and a query handler must
+ * not call this type.
  *
  * <p>Stateless. Stub creation does not have to run on the workflow thread;
- * using the stub does. A bad interface fails immediately with
- * {@link IllegalArgumentException} instead of scheduling a command.
+ * using the stub, {@link #sleep}, and {@link #await} does. A bad interface
+ * fails immediately with {@link IllegalArgumentException}.
  */
 public final class Workflow {
 
     private Workflow() {
+    }
+
+    /**
+     * Parks until a durable timer of {@code duration} has fired.
+     *
+     * <p>The timer id is the count of timers this replay has started, starting
+     * at {@code "1"}. The same code path produces the same id. The engine
+     * stores the fire time; this method does not read a clock.
+     *
+     * @param duration how long the timer runs; not null, zero or positive
+     * @throws IllegalArgumentException if {@code duration} is null or negative
+     * @throws IllegalStateException if called outside replay, or from a signal
+     * handler or a query
+     */
+    public static void sleep(Duration duration) {
+        if (duration == null || duration.isNegative()) {
+            throw new IllegalArgumentException("sleep duration must be zero or positive");
+        }
+        session().sleep(duration.toMillis());
+    }
+
+    /**
+     * Returns when {@code condition} is true after signals in this task have
+     * been delivered to {@link SignalMethod} handlers.
+     *
+     * <p>The condition must be deterministic. When it is false, the workflow
+     * task ends with the commands issued so far and no extra command. A later
+     * task, scheduled because a signal or a timer arrived, replays from the
+     * start and evaluates the condition again.
+     *
+     * @param condition predicate over workflow fields; not null
+     * @throws IllegalArgumentException if {@code condition} is null
+     * @throws IllegalStateException if called outside replay, or from a signal
+     * handler or a query
+     */
+    public static void await(BooleanSupplier condition) {
+        if (condition == null) {
+            throw new IllegalArgumentException("condition is required");
+        }
+        session().awaitCondition(condition);
+    }
+
+    /**
+     * The session on this workflow thread.
+     *
+     * @return the session
+     * @throws IllegalStateException if this is not a workflow thread inside replay
+     */
+    private static ReplaySession session() {
+        ReplaySession session = ReplaySession.current();
+        if (session == null) {
+            throw new IllegalStateException("workflow called outside replay");
+        }
+        return session;
     }
 
     /**

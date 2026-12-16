@@ -138,6 +138,7 @@ public class WorkflowProjection {
             case ACTIVITY_SCHEDULED -> scheduleActivity(instance, event, eventId, databaseNow);
             case ACTIVITY_COMPLETED -> completeActivity(instance, event, databaseNow);
             case ACTIVITY_FAILED, ACTIVITY_TIMED_OUT -> failActivity(instance, event, databaseNow);
+            case TIMER_STARTED, TIMER_FIRED, WORKFLOW_SIGNALED -> null;
             case WORKFLOW_COMPLETED -> {
                 instance.setStatus(WorkflowStatus.COMPLETED);
                 instance.setOutputJson(event.payloadJson());

@@ -14,7 +14,8 @@ import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
  * {@code health} only.
  *
  * <p>Entity and repository scans stay on {@code com.workflowengine.persistence},
- * {@code com.workflowengine.history}, and {@code com.workflowengine.matching}.
+ * {@code com.workflowengine.history}, {@code com.workflowengine.matching}, and
+ * {@code com.workflowengine.timer}.
  * The worker jar is on the engine test classpath and owns
  * {@code activity_completion} in a different database. Scanning
  * {@code com.workflowengine.worker} would map that table onto the engine
@@ -32,17 +33,20 @@ import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
         "com.workflowengine.matching",
         "com.workflowengine.persistence",
         "com.workflowengine.runtime",
+        "com.workflowengine.timer",
         "com.workflowengine.web"
 })
 @EntityScan({
         "com.workflowengine.persistence",
         "com.workflowengine.history",
-        "com.workflowengine.matching"
+        "com.workflowengine.matching",
+        "com.workflowengine.timer"
 })
 @EnableJpaRepositories({
         "com.workflowengine.persistence",
         "com.workflowengine.history",
-        "com.workflowengine.matching"
+        "com.workflowengine.matching",
+        "com.workflowengine.timer"
 })
 public class WorkflowEngineApplication {
 

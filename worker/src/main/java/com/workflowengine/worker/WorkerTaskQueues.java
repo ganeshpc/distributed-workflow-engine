@@ -32,6 +32,7 @@ public class WorkerTaskQueues {
 
     private final String[] workflowTopics;
     private final String[] activityTopics;
+    private final String[] queryTopics;
     private final String stickyQueue;
 
     /**
@@ -39,6 +40,7 @@ public class WorkerTaskQueues {
      *
      * @param workflowPrefix prefix for workflow task topics, including the separator
      * @param activityPrefix prefix for activity task topics, including the separator
+     * @param queryPrefix prefix for query topics, including the separator
      * @param workflowQueues comma-separated workflow task queues this worker serves
      * @param activityQueues comma-separated activity task queues this worker serves
      * @param stickyQueue queue named on workflow-task completions; one worker owns it
@@ -47,6 +49,7 @@ public class WorkerTaskQueues {
     public WorkerTaskQueues(
             @Value("${workflow.dispatch.workflow-task-topic-prefix:workflow.tasks.}") String workflowPrefix,
             @Value("${workflow.dispatch.activity-task-topic-prefix:activity.tasks.}") String activityPrefix,
+            @Value("${workflow.dispatch.query-topic-prefix:workflow.queries.}") String queryPrefix,
             @Value("${workflow.worker.workflow-task-queues:order-workflows}") String workflowQueues,
             @Value("${workflow.worker.activity-task-queues:order-activities}") String activityQueues,
             @Value("${workflow.worker.sticky-queue:sticky-worker-1}") String stickyQueue,
@@ -57,6 +60,7 @@ public class WorkerTaskQueues {
         }
         this.stickyQueue = stickyQueue;
         List<String> workflow = split(workflowQueues);
+        this.queryTopics = topics(queryPrefix, workflow);
         if (consumeSticky) {
             workflow.add(stickyQueue);
         }
@@ -82,6 +86,18 @@ public class WorkerTaskQueues {
      */
     public String[] activityTopics() {
         return activityTopics.clone();
+    }
+
+    /**
+     * Query topics for the workflow queues this process serves, not the sticky queue.
+     *
+     * <p>A query carries full history, so it does not need the worker that cached
+     * a prefix. Phase 17.
+     *
+     * @return one topic per configured workflow queue
+     */
+    public String[] queryTopics() {
+        return queryTopics.clone();
     }
 
     /**

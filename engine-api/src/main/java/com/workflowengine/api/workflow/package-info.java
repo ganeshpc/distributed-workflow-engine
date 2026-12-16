@@ -27,10 +27,9 @@
  * them as JSON on {@code workflow.tasks.<queue>} and on
  * {@code workflow.task.results}. Since Phase 15 the task carries an opaque
  * token and may carry only the new events when it is delivered to a sticky
- * queue. New command kinds (timers and signals in Phase 17, continue-as-new and
- * child workflows in Phase 19) are added as a new
- * {@link com.workflowengine.api.workflow.WorkflowCommandType} constant, a new
- * attributes record, and a new nullable field on
- * {@link com.workflowengine.api.workflow.WorkflowCommand}.
+ * queue. Phase 17 adds {@code START_TIMER} the same way, plus
+ * {@link com.workflowengine.api.workflow.QueryTask}, which is not a history
+ * event. Continue-as-new and child workflows (Phase 19) follow the same
+ * command shape. A signal is an external history event, not a command.
  */
 package com.workflowengine.api.workflow;

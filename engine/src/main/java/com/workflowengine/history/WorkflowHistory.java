@@ -102,6 +102,8 @@ public class WorkflowHistory {
         row.setError(event.error());
         row.setDetail(event.detail());
         row.setTimeoutMs(event.timeoutMillis());
+        row.setEventName(event.eventName());
+        row.setFireAt(event.fireAt());
         if (step != null) {
             row.setStepName(step.getName());
             row.setStepPosition(step.getPosition());
@@ -187,7 +189,9 @@ public class WorkflowHistory {
                 row.getAttempt(),
                 row.getPayloadJson(),
                 row.getError(),
-                row.getTimeoutMs()
+                row.getTimeoutMs(),
+                row.getEventName(),
+                row.getFireAt() == null ? null : row.getFireAt().toEpochMilli()
         );
     }
 }

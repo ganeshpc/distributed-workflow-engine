@@ -4,7 +4,7 @@ A Java 21 / Spring Boot 4.1 workflow engine. The product aim is a **production-r
 
 It coordinates a linear e-commerce **ORDER** saga (create order → reserve inventory → process payment → create shipment → send notification). Since Phase 14 the execution's **history** in `workflow_event` is the source of truth, and the decisions are made by a worker that replays that history.
 
-**Current stage: Phase 21 (shard ownership), on the Phase 14 workflow-task loop.** The engine schedules a *workflow task* whenever the workflow must decide. The worker replays the history through deterministic decision code (`OrderWorkflowDecider`) and returns commands: schedule an activity, complete the workflow, or fail it. The engine appends a command only if it matches recorded history or extends it, and only when this process holds the execution's shard. A command that disagrees fails that workflow task and appends nothing for it. The instance and step rows that `GET` reads are a projection updated in the same transaction as each event. Compose still runs one engine and one worker beside Postgres, a separate worker Postgres, and Kafka. A second engine process may append only for shards it leases; tests cover that, and `replicas` stays 1 until Phase 22. The worker runs each canned stub once per attempt. A forward failure after completed activities compensates them newest first and ends `COMPENSATED`. A failure with nothing to undo ends `FAILED`. The stubs are still canned JSON.
+**Current stage: Phase 21 (shard ownership) and Phase 20 (visibility), on the Phase 14 workflow-task loop.** The engine schedules a *workflow task* whenever the workflow must decide. The worker replays the history through deterministic decision code (`OrderWorkflowDecider`) and returns commands: schedule an activity, complete the workflow, or fail it. The engine appends a command only if it matches recorded history or extends it, and only when this process holds the execution's shard. A command that disagrees fails that workflow task and appends nothing for it. The instance and step rows that `GET` by id reads are a projection updated in the same transaction as each event. That transaction also writes one visibility task, and `GET /api/v1/workflows` lists the index, which can lag. Each server indexes only the shards it holds. Compose still runs one engine and one worker beside Postgres, a separate worker Postgres, and Kafka. A second engine process may append only for shards it leases; tests cover that, and `replicas` stays 1 until Phase 22. The worker runs each canned stub once per attempt. A forward failure after completed activities compensates them newest first and ends `COMPENSATED`. A failure with nothing to undo ends `FAILED`. The stubs are still canned JSON.
 
 The design contract is [`docs/architecture.md`](docs/architecture.md). Agent rules are in [`AGENTS.md`](AGENTS.md). The class-by-class path from `POST /api/v1/workflows` is in [`engine/code-flow.md`](engine/code-flow.md).
 
@@ -24,11 +24,13 @@ The design contract is [`docs/architecture.md`](docs/architecture.md). Agent rul
 10. [What changed in Phase 2](#what-changed-in-phase-2)
 11. [What changed in Phase 3](#what-changed-in-phase-3)
 12. [What changed in Phase 14](#what-changed-in-phase-14)
-13. [Current code vs the end goal](#current-code-vs-the-end-goal)
-14. [HTTP contract](#http-contract)
-15. [Configuration](#configuration)
-16. [Tests](#tests)
-17. [Roadmap](#roadmap)
+13. [What changed in Phase 20](#what-changed-in-phase-20)
+14. [What changed in Phase 21](#what-changed-in-phase-21)
+15. [Current code vs the end goal](#current-code-vs-the-end-goal)
+16. [HTTP contract](#http-contract)
+17. [Configuration](#configuration)
+18. [Tests](#tests)
+19. [Roadmap](#roadmap)
 
 ---
 
@@ -77,6 +79,10 @@ curl -sD - -X POST http://localhost:8080/api/v1/workflows \
 
 curl -s http://localhost:8080/api/v1/workflows/<id>
 # poll until status=COMPLETED
+
+curl -s 'http://localhost:8080/api/v1/workflows?type=ORDER&status=COMPLETED&pageSize=20'
+# visibility list; it can lag the GET above. Poll until the id appears.
+# {"workflows":[{"workflowId":"<id>","type":"ORDER","status":"COMPLETED","startTime":"...","closeTime":"...","taskQueue":null}],"nextPageToken":null}
 ```
 
 Compose credentials (local only):
@@ -130,6 +136,8 @@ distributed-workflow-engine/     Maven aggregator; imports Spring Boot 4.1 BOM
 | `com.workflowengine.application` | Admit, get, snapshots. Request-thread exceptions. |
 | `com.workflowengine.domain` / `definition` | `ORDER` projection layout: forward names and their compensators. |
 | `com.workflowengine.history` | `WorkflowHistory` (append and read) and `WorkflowProjection` (event → rows). |
+| `com.workflowengine.visibility` | List index. One task per append transaction; the shard owner upserts `workflow_visibility`. |
+| `com.workflowengine.shard` | `ShardOwnership`: lease, epoch fence, renew thread. |
 | `com.workflowengine.runtime` | `WorkflowExecutor`, `CommandMatcher`, `WorkflowDispatcher`, `RecoveryScanner`, `TimeoutPoller`, Kafka publisher and listeners. |
 | `com.workflowengine.persistence` | JPA entities and Spring Data. |
 | `com.workflowengine.config` | Task executor, clock, daemon scheduler, Kafka error handling. |
@@ -198,7 +206,7 @@ The poller does not submit through `WorkflowDispatcher`. The stub is not interru
 
 ## Named transactions
 
-Each transaction locks the instance row, appends one or more history events, applies them to the projection, and commits. Tasks it scheduled are published only after the commit.
+Each transaction fences the shard lease, locks the instance row, appends one or more history events, applies them to the projection, enqueues one visibility task for that shard, and commits. The visibility insert does not add a `@Version` increment. A rejected fence rolls the task back with the history. Tasks it scheduled are published only after the commit. The list index is updated later, on the `visibility-` thread of the server that holds the shard, and can lag.
 
 | Name | Appends | Then |
 |---|---|---|
@@ -222,7 +230,8 @@ Flyway only. `spring.jpa.hibernate.ddl-auto=none`. Migrations:
 - `V4__compensation_status.sql` — Phase 7: `COMPENSATING` / `COMPENSATED` statuses.
 - `V5__workflow_event.sql` — Phase 13: the append-only `workflow_event` history.
 - `V6__workflow_tasks.sql` — Phase 14: event `scheduled_event_id`, `payload_json`, `timeout_ms`; instance `last_event_id` and the outstanding workflow task (`workflow_task_scheduled_event_id`, `_attempt`, `_dispatch_at`, `_deadline_at`); step `scheduled_event_id`.
-- `V13__shard_ownership.sql` — Phase 21: `workflow_instance.shard_id`, `workflow_event.owner_id`, and `shard_lease` (owner, epoch, engine-clock `leased_until`).
+- `V12__visibility.sql` — Phase 20: `visibility_task` (one row per append transaction) and `workflow_visibility` (one row per execution). Not the history and not the GET projection. No idempotency key and no payloads.
+- `V13__shard_ownership.sql` — Phase 21: `workflow_instance.shard_id`, `workflow_event.owner_id`, `shard_lease` (owner, epoch, engine-clock `leased_until`), and `visibility_task.shard_id` so each server indexes only shards it holds.
 
 JSON is `JSONB`. `started_at`, `completed_at`, `created_at`, and `updated_at` are `TIMESTAMPTZ` assigned by PostgreSQL (`now()`). `next_attempt_at` and `deadline_at` are written from the engine `Clock`. Tests must not assert equality with `Instant.now()` from the JVM.
 
@@ -233,7 +242,7 @@ JSON is `JSONB`. `started_at`, `completed_at`, `created_at`, and `updated_at` ar
 | `id` | Server-generated UUID. Not a client business id. |
 | `type` | Definition type (`ORDER`). |
 | `definition_version` | Copied from `OrderWorkflowDefinition.version()` at admit (currently 1). |
-| `status` | `PENDING` / `RUNNING` / `COMPLETED` / `FAILED`. |
+| `status` | `PENDING` / `RUNNING` / `COMPLETED` / `FAILED` / `COMPENSATING` / `COMPENSATED`. |
 | `input_json` | Opaque workflow input. |
 | `output_json` | Last-step output on `COMPLETED`; otherwise `NULL`. |
 | `current_step` | `NULL` if never started; running/last/failed step name otherwise. |
@@ -457,9 +466,20 @@ An execution still open from Phase 13 code has no workflow-task history and is n
 
 ---
 
+## What changed in Phase 20
+
+| Area | Phase 14 | Phase 20 |
+|---|---|---|
+| "Where are the workflows?" | `GET /api/v1/workflows/{id}` only | That point read, plus `GET /api/v1/workflows` |
+| What the list reads | — | `workflow_visibility`, fed by `visibility_task` rows written in the append transaction |
+| Consistency | `GET` matches the last commit | `GET` by id still does. The list can lag by about one indexer pass (default 1s) |
+| `@Version` | 11 / 3 / 11 | Unchanged. The visibility insert does not bump it |
+
+The indexer runs on a `visibility-` thread. It does not touch the projection. An older or redelivered task does not move a row backwards. `task_queue` is null until Phase 15. List results omit input, output, and the idempotency key. Phase 21 limits each server to tasks for shards it holds; see the next section.
+
 ## What changed in Phase 21
 
-History appends are fenced by shard. `shard_id` is `floorMod(workflowId.hashCode(), 16)` by default and is stored on the execution. `shard_lease` records the one owner and an epoch. The `shard-lease-` thread renews the lease from the engine clock. A second process uses its own Kafka consumer group, acknowledges results for shards it does not hold, and does not append. Graceful shutdown clears the owner immediately. A crash leaves the row until the lease expires. Compose still starts one engine. `@Version` on the happy path is still 11.
+History appends are fenced by shard. `shard_id` is `floorMod(workflowId.hashCode(), 16)` by default and is stored on the execution. `shard_lease` records the one owner and an epoch. The `shard-lease-` thread renews the lease from the engine clock. A second process uses its own Kafka consumer group, acknowledges results for shards it does not hold, and does not append. The same rule covers visibility: the append transaction writes one `visibility_task` after the fence, with that execution's `shard_id`, and this process indexes only shards it holds. A second server does not race the upsert. Graceful shutdown clears the owner immediately. A crash leaves the row until the lease expires. Compose still starts one engine. `@Version` on the happy path is still 11, `failAt=CREATE_ORDER` is still 3, and `failAt=PROCESS_PAYMENT` is still 11.
 
 Drop the local volume when upgrading (`docker compose down -v`). Rows from before `V13` are not given a real shard id.
 
@@ -473,7 +493,7 @@ Since Phase 14 the history in Postgres is the source of truth, and the instance 
 
 ### Topology
 
-| Concern | Now (Phase 14) | Later |
+| Concern | Now (Phases 20 and 21) | Later |
 |---|---|---|
 | Processes | Engine JVM + one worker JVM | Optional split into service-owned workers (Phase 8). |
 | Compose | Postgres + Kafka | No five microservices. |
@@ -496,7 +516,7 @@ The producer waits for the broker ack only. An outbox can still replace the dire
 
 | Now | End goal |
 |---|---|
-| Scanner reads history and republishes the outstanding workflow task, and a due `RUNNING` activity at the same attempt. | Shard owners (Phase 21) append that history. |
+| Scanner reads history for shards this process holds and republishes the outstanding workflow task, and a due `RUNNING` activity at the same attempt. The shard owner appends. | Phase 22 runs more than one engine replica in Compose. |
 | Inflight set is in-memory (one process) | Optional Phase 9 claims current-state rows. The clone uses one shard owner per execution history (Phase 21). |
 | `FAILED` is never retried, including error `TIMED_OUT` | Retry policy on `FAILED` can be turned on once backoff/`next_attempt_at` are used for that path. A distinct `TIMED_OUT` status waits until a phase branches on it. |
 
@@ -505,7 +525,7 @@ The producer waits for the broker ack only. An outbox can still replace the dire
 | Concern | Now | End goal |
 |---|---|---|
 | Time | Per-attempt `deadline_at` (ORDER: 5 minutes). Poller fails a due `RUNNING` step with `TIMED_OUT`. Backoff field exists; ORDER uses zero delay. | Phase 17: timers are history events. The poller is not that. |
-| Activity failure | Stub `failAt` or `success=false` → step-fail; instance `FAILED`; later steps stay `PENDING`. | Same forward fail, then **compensation** (Phase 7): reverse walk of completed steps, states `COMPENSATING` / `COMPENSATED`. Requires Phase 6. |
+| Activity failure | `failAt=CREATE_ORDER` ends `FAILED` at version 3 and leaves later steps `PENDING`. `failAt=PROCESS_PAYMENT` compensates completed steps and ends `COMPENSATED` at version 11. | Real side effects still use the Phase 6 completion row. Per-activity retry policy is Phase 23. |
 | Double invoke after crash | A delivery that arrives before the worker commits the attempt can run the stub again. After that row exists, the same attempt is not executed again. Stubs still have no money/stock. | Real payment and inventory calls use this store. A crash during execute, before the row commits, can still run twice. |
 | `failAt` | Worker honors it only when `spring.profiles.active=test`. | Unchanged. |
 
@@ -513,7 +533,7 @@ The producer waits for the broker ack only. An outbox can still replace the dire
 
 | Now | End goal |
 |---|---|
-| `POST` / `GET` one workflow. No list, cancel, signal, `?wait=`. | Signals and queries are Phase 17, recorded in history. `GET` of the projection is not a query handler. List and search are Phase 20. |
+| `POST`, `GET` by id, and a visibility list. No cancel, signal, `?wait=`, or lookup-by-key. | Signals and queries are Phase 17, recorded in history. `GET` of the projection is not a query handler. |
 | ORDER is hand-written deterministic decision code in the worker (`OrderWorkflowDecider`). | Phase 16 moves ORDER into a workflow function on the Java SDK. Branching is that code, not a step-row interpreter. Not BPMN, not a designer. |
 | Activity records in `engine-api`. Spring Kafka serializes them as JSON on the topics. | Workers depend on `engine-api`, not on `engine`. |
 
@@ -521,9 +541,9 @@ The producer waits for the broker ack only. An outbox can still replace the dire
 
 **Stays:** `workflow_instance` / `workflow_step` as the projection `GET` reads. `@Version`. `definition_version`. `attempt`. `idx_workflow_instance_status`.
 
-**Already added:** `next_attempt_at`, `deadline_at`, the `workflow_event` history (Phase 13), and the workflow-task columns (Phase 14).
+**Already added:** `next_attempt_at`, `deadline_at`, the `workflow_event` history (Phase 13), the workflow-task columns (Phase 14), and the visibility index (Phase 20).
 
-**Planned with the clone:** Visibility index in Phase 20. Outbox only by replacing the direct publish path. `CANCELED` and a distinct `TIMED_OUT` status wait until a phase branches on them.
+**Planned with the clone:** Outbox only by replacing the direct publish path. `CANCELED` and a distinct `TIMED_OUT` status wait until a phase branches on them. Task queues (Phase 15) fill `workflow_visibility.task_queue`, which is null today.
 
 ### Picture
 
@@ -541,6 +561,8 @@ Next (Phase 15)
   Task queues and task tokens replace the per-kind topics; sticky workers keep a hot execution cached.
 ```
 
+Phase 20 does not change that decision loop. Each append, after the shard fence, also enqueues a visibility task. The `visibility-` thread on the shard owner updates the index. `GET /api/v1/workflows` reads it and can lag the point read. A second engine does not index the same execution.
+
 If a sentence in this README and [`docs/architecture.md`](docs/architecture.md) disagree, the architecture doc wins.
 
 ---
@@ -552,11 +574,12 @@ Base path `/api/v1`. JSON. No auth (localhost).
 | Method | Path | Result |
 |---|---|---|
 | `POST` | `/api/v1/workflows` | Admit. `201` + Location + admit body, or `200` existing snapshot |
-| `GET` | `/api/v1/workflows/{id}` | Current snapshot, steps by `position` |
+| `GET` | `/api/v1/workflows/{id}` | Current snapshot, steps by `position`. Point read of the projection. |
+| `GET` | `/api/v1/workflows` | Visibility list. `type`, `status`, `startTimeFrom` (inclusive), `startTimeTo` (exclusive), `pageSize` 1..100 (default 100), opaque `nextPageToken`. No input, output, or idempotency key. Can lag `GET` by id. |
 | `GET` | `/scalar` | Interactive Scalar API reference (try-it-out) |
 | `GET` | `/v3/api-docs` | OpenAPI 3 JSON |
 
-No list, cancel, signal, GET-by-key, or `?wait=` in this phase.
+No cancel, signal, GET-by-key, or `?wait=` in this phase. A bad list filter or token is `400`.
 
 Request:
 
@@ -591,6 +614,9 @@ workflow.timeout.interval-ms: 2000
 workflow.workflow-task.timeout-ms: 10000
 workflow.workflow-task.retry-initial-backoff-ms: 1000
 workflow.workflow-task.retry-max-backoff-ms: 60000
+workflow.visibility.enabled: true
+workflow.visibility.interval-ms: 1000
+workflow.visibility.batch-size: 100
 workflow.dispatch.workflow-tasks-topic: workflow.tasks
 workflow.dispatch.workflow-task-results-topic: workflow.task.results
 workflow.shard.count: 16
@@ -600,7 +626,7 @@ workflow.shard.renew-interval-ms: 10000
 
 `workflow.shard.owner-id` defaults to a new id per process and is part of the Kafka consumer group id. `workflow.shard.prefer` is empty (this process may take every shard) or a list such as `0-7`.
 
-Set `workflow.recovery.enabled=false` only in tests that plant leftovers before a second process should resume them. `workflow.timeout.enabled=false` stops the poller only, including workflow-task timeouts.
+Set `workflow.recovery.enabled=false` only in tests that plant leftovers before a second process should resume them. `workflow.timeout.enabled=false` stops the poller only, including workflow-task timeouts. `workflow.visibility.enabled=false` stops the indexer schedule only; it does not stop append transactions from enqueueing tasks. With the schedule on, each server indexes only shards it holds.
 
 ---
 
@@ -626,9 +652,11 @@ Testcontainers starts its own `postgres:16`. You do not need Compose for tests.
 | `WorkflowRecoveryTest` | Lost workflow task republished from history after restart; `FAILED` not retried |
 | `WorkflowTimeoutTest` | Activity deadline → `FAILED` / `TIMED_OUT`; late success discarded; restart does not re-invoke; unanswered workflow task retried with attempt 2 |
 | `WorkflowPersistenceTest` | Flyway v13, unique keys, `@Version` starts at 0 |
+| `VisibilityIndexerTest` | One task per admit, no version bump, out-of-order apply, redelivery, late commit, bounded drain |
+| `VisibilityApiTest` | List by status and type after the index catches up, pagination, bad filter is 400, `GET /{id}` unchanged |
 | `BodySizeFilterTest` | 64 KB cap without Spring |
 | `WorkflowExecutorPackageTest` | `runtime` and `history` bytecode does not name the worker module |
-| `ShardOwnershipTest` | Two engines, one Postgres: one owner per shard, fenced stale append, takeover after the clock passes the lease, immediate release on shutdown |
+| `ShardOwnershipTest` | Two engines, one Postgres: one owner per shard, fenced stale append writes no visibility task past history, each server indexes only its shards, takeover after the clock passes the lease, immediate release on shutdown |
 | `OrderWorkflowDeciderTest` | ORDER replay: first task, extension, completion, compensation, determinism, unknown version |
 | `ActivityIdempotencyTest` | Second delivery of the same attempt does not execute; a restarted worker republishes the stored result |
 
@@ -658,8 +686,8 @@ Manual leftover checks (SQL plant + restart) are described in the Phase 2 PR dis
 | 17 | Planned | Durable timers, signals, and query handlers. |
 | 18 | Planned | Versioning with patch markers. |
 | 19 | Planned | Child workflows and continue-as-new. |
-| 20 | Planned | Visibility: list and search fed from history. |
-| 21 | Done | Shard ownership: one history owner per execution. Compose stays one engine replica. |
+| 20 | Done | Visibility: list and search fed from history. `GET` by id stays the projection. Each server indexes only shards it holds. |
+| 21 | Done | Shard ownership: one history owner per execution, and that owner indexes its visibility tasks. Compose stays one engine replica. |
 | 22 | Planned | Production platform: auth, TLS, namespaces, retention, CI. |
 | 23 | Planned | Cancellation, termination, activity heartbeats, per-activity retry policy. |
 

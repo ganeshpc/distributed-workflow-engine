@@ -1,6 +1,6 @@
 package com.workflowengine.runtime;
 
-import com.workflowengine.api.activity.ActivityContext;
+import com.workflowengine.api.activity.ActivityTask;
 import com.workflowengine.api.workflow.WorkflowTask;
 
 /**
@@ -8,28 +8,30 @@ import com.workflowengine.api.workflow.WorkflowTask;
  *
  * <p>Two kinds of task exist since Phase 14. A <strong>workflow task</strong>
  * asks a worker to replay history and decide; an <strong>activity task</strong>
- * asks a worker to run one activity attempt. Both are transport only: the
- * history and the projection already record that the task is outstanding, so
- * a lost publish is repaired by republishing from that record.
+ * asks a worker to run one activity attempt. Since Phase 15 each kind is
+ * delivered on the Kafka topic for its task queue. The broker is transport
+ * only: the history, the projection, and the task token already record that
+ * the task is outstanding, so a lost publish is repaired by republishing the
+ * same token from that record.
  *
  * <p>The publisher waits for the broker acknowledgement, not for the worker.
  * Implementations must be safe to call from {@code workflow-*} threads, Kafka
- * listener threads, and the scheduler.
+ * listener threads, and the scheduler. They must not log the task token.
  */
 public interface TaskPublisher {
 
     /**
-     * Sends an activity task.
+     * Sends an activity task to its queue's topic.
      *
-     * @param task context for the current attempt; not null
+     * @param task token, queue, and context for the current attempt; not null
      * @throws RuntimeException when the broker does not acknowledge the record
      */
-    void publishActivityTask(ActivityContext task);
+    void publishActivityTask(ActivityTask task);
 
     /**
-     * Sends a workflow task.
+     * Sends a workflow task to its queue's topic.
      *
-     * @param task outstanding workflow task with its history; not null
+     * @param task outstanding workflow task, including its token and queue; not null
      * @throws RuntimeException when the broker does not acknowledge the record
      */
     void publishWorkflowTask(WorkflowTask task);

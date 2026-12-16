@@ -32,7 +32,9 @@ import java.util.List;
  * The executor appends {@code WORKFLOW_TASK_TIMED_OUT} and a new
  * {@code WORKFLOW_TASK_SCHEDULED} with the next attempt; a late completion for
  * the timed-out task is discarded. This keeps a crashed decision from stalling
- * the execution.
+ * the execution. When those deadlines are not due, the same pass republishes a
+ * workflow task whose sticky schedule-to-start deadline has passed. That
+ * republish appends no event.
  *
  * <p>Depends on {@link WorkflowInstanceRepository} for the scan. It does not
  * call {@link WorkflowDispatcher}. Runs on the scheduler thread and once at
@@ -54,6 +56,8 @@ public class TimeoutPoller {
     private final boolean enabled;
 
     /**
+     * Builds the poller.
+     *
      * @param instances open-execution query with steps loaded
      * @param executor writer of the timeout transaction
      * @param clock same clock that stamped the deadlines
@@ -99,6 +103,8 @@ public class TimeoutPoller {
                 log.info("timeout due workflowId={} type={} status={} version={}",
                         instance.getId(), instance.getType(), instance.getStatus(), instance.getVersion());
                 executor.timeoutIfDue(instance.getId());
+            } else {
+                executor.republishWorkflowTaskIfNeeded(instance.getId());
             }
         }
     }

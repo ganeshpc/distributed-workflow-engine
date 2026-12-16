@@ -10,6 +10,7 @@ import com.workflowengine.history.WorkflowEventEntity;
 import com.workflowengine.history.WorkflowHistory;
 import com.workflowengine.persistence.WorkflowInstanceEntity;
 import com.workflowengine.persistence.WorkflowInstanceRepository;
+import com.workflowengine.timer.WorkflowTimerRepository;
 import jakarta.persistence.EntityManager;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
@@ -52,6 +53,12 @@ import java.util.UUID;
  * {@code workflow_sticky}, so a new run starts with an empty history on the
  * normal queue.
  *
+ * <p>Continue-as-new drops unfired {@code workflow_timer} rows for the closing
+ * run and does not copy them, or any signal, onto the new run. The new run's
+ * history starts at {@code WORKFLOW_ADMITTED}. A signal sent to the closed run
+ * id is rejected. A timer that fires after the close finds the run closed, or
+ * finds no row, and appends nothing.
+ *
  * <p>Parent close policy is abandon. A running child is left running when its
  * parent closes. A later child result is not appended to a terminal parent,
  * including a parent that has {@code CONTINUED_AS_NEW}. shortcut: the child
@@ -70,6 +77,7 @@ public class LinkedExecutions {
     private final WorkflowInstanceRepository instances;
     private final EntityManager entityManager;
     private final ObjectMapper json;
+    private final WorkflowTimerRepository timers;
 
     /**
      * Wires the linked-run writer.
@@ -79,19 +87,22 @@ public class LinkedExecutions {
      * @param instances existence check for an explicit child id
      * @param entityManager persists the new run without flushing the caller
      * @param json validates input text before it is stored as JSONB
+     * @param timers unfired timers dropped when a run continues as new
      */
     public LinkedExecutions(
             WorkflowHistory history,
             WorkflowDefinitionRegistry definitions,
             WorkflowInstanceRepository instances,
             EntityManager entityManager,
-            ObjectMapper json
+            ObjectMapper json,
+            WorkflowTimerRepository timers
     ) {
         this.history = history;
         this.definitions = definitions;
         this.instances = instances;
         this.entityManager = entityManager;
         this.json = json;
+        this.timers = timers;
     }
 
     /**
@@ -156,7 +167,9 @@ public class LinkedExecutions {
      * Appends {@code WORKFLOW_CONTINUED_AS_NEW} on {@code from} and admits the next run.
      *
      * <p>The next run copies the lineage and the parent. Its history is only
-     * admission and the first workflow task. Must run inside the transaction
+     * admission and the first workflow task. Pending timers on {@code from}
+     * are deleted here and are not started on the next run. Signals already
+     * recorded on {@code from} stay there. Must run inside the transaction
      * that holds {@code from}'s lock. Does not submit the dispatcher.
      *
      * @param from locked run that is continuing
@@ -168,6 +181,7 @@ public class LinkedExecutions {
     public UUID continueAsNew(WorkflowInstanceEntity from, String inputJson, Instant databaseNow) {
         UUID nextId = UUID.randomUUID();
         history.append(from, NewHistoryEvent.continuedAsNew(nextId, inputJson), databaseNow);
+        timers.deleteAll(timers.findByWorkflowInstanceId(from.getId()));
         admit(nextId, from.getLineageId(), from.getType(), from.getDefinitionVersion(), inputJson,
                 "can:" + from.getId(), from.getTaskQueue(), from.getParentWorkflowId(), from.getId(), databaseNow);
         log.info("workflow continued workflowId={} type={} step={} status={} version={} nextWorkflowId={}",

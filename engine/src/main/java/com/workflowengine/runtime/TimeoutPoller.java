@@ -39,8 +39,8 @@ import java.util.List;
  * <p>Depends on {@link WorkflowInstanceRepository} for the scan. It does not
  * call {@link WorkflowDispatcher}. Runs on the scheduler thread and once at
  * {@link ApplicationReadyEvent}. Spring singleton. Terminal executions are
- * never selected. A null deadline is never due. This is not a durable timer;
- * timers are history events in Phase 17.
+ * never selected. A null deadline is never due. This is not a durable timer.
+ * {@link TimerPoller} fires due rows in {@code workflow_timer}.
  *
  * <p>Failure handling: {@link WorkflowExecutor#timeoutIfDue} logs
  * infrastructure failures and the next poll retries. Disabling

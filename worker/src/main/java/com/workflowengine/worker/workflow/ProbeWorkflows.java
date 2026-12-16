@@ -3,6 +3,7 @@ package com.workflowengine.worker.workflow;
 import com.workflowengine.api.workflow.WorkflowCommand;
 import com.workflowengine.api.workflow.WorkflowTask;
 import com.workflowengine.sdk.ChildWorkflowFailure;
+import com.workflowengine.sdk.QueryMethod;
 import com.workflowengine.sdk.Workflow;
 import com.workflowengine.sdk.WorkflowFailure;
 import com.workflowengine.sdk.WorkflowInterface;
@@ -95,14 +96,31 @@ public class ProbeWorkflows {
      */
     public static final class ParentChildImpl implements ParentChild {
 
+        /** Set before the child call so a query can see the park. */
+        private String phase = "before";
+
         /** {@inheritDoc} */
         @Override
         public String run(String input) {
+            phase = "parent";
             try {
-                return Workflow.executeChild(CHILD, input, null);
+                String result = Workflow.executeChild(CHILD, input, null);
+                phase = "done";
+                return result;
             } catch (ChildWorkflowFailure failure) {
+                phase = "failed";
                 return "{\"caught\":\"" + failure.getError() + "\"}";
             }
+        }
+
+        /**
+         * Reports where replay stopped. A running child leaves this at {@code parent}.
+         *
+         * @return the phase
+         */
+        @QueryMethod
+        public String phase() {
+            return phase;
         }
     }
 
@@ -259,6 +277,25 @@ public class ProbeWorkflows {
                 throw new IllegalStateException(decision.failure());
             }
             return decision.commands();
+        }
+
+        /**
+         * {@inheritDoc}
+         *
+         * @throws IllegalArgumentException when the query name is unknown
+         * @throws IllegalStateException when replay or the handler fails
+         */
+        @Override
+        public String answerQuery(WorkflowTask task, String queryName, String queryPayloadJson) {
+            WorkflowRuntime.QueryAnswer answer = WorkflowRuntime.query(
+                    workflowClass, task, queryName, queryPayloadJson);
+            if (answer.failure() != null) {
+                if (answer.failure().startsWith("UNKNOWN_QUERY")) {
+                    throw new IllegalArgumentException(answer.failure());
+                }
+                throw new IllegalStateException(answer.failure());
+            }
+            return answer.result();
         }
     }
 }

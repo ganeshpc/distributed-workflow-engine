@@ -2,7 +2,6 @@ package com.workflowengine.sdk;
 
 import com.workflowengine.api.workflow.HistoryEvent;
 import com.workflowengine.api.workflow.WorkflowCommand;
-import com.workflowengine.api.workflow.WorkflowCommandType;
 import com.workflowengine.api.workflow.WorkflowTask;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.json.JsonMapper;
@@ -19,8 +18,9 @@ import java.util.stream.Collectors;
  *
  * <p>This is the test utility for determinism. {@link #replay} runs the class
  * the same way the worker does, then requires the commands to equal the
- * recorded command events: same type, same activity name, same marker change
- * id and version, same completion payload, and same failure text. A difference throws
+ * recorded command events: same type, same activity name, same timer id and
+ * duration, same marker change id and version, same child type and id, same
+ * completion payload, and same failure text. A difference throws
  * {@link NonDeterministicWorkflowException}. The live worker does not use
  * this check. It returns the commands and the engine records
  * {@code NON_DETERMINISTIC} itself.
@@ -104,6 +104,8 @@ public final class WorkflowReplayer {
             switch (event.eventType()) {
                 case ACTIVITY_SCHEDULED -> commands.add(
                         WorkflowCommand.scheduleActivity(event.activityName(), event.timeoutMillis()));
+                case TIMER_STARTED -> commands.add(
+                        WorkflowCommand.startTimer(event.eventName(), event.timeoutMillis()));
                 case MARKER_RECORDED -> commands.add(marker(event));
                 case WORKFLOW_COMPLETED -> commands.add(WorkflowCommand.completeWorkflow(event.payloadJson()));
                 case WORKFLOW_FAILED -> commands.add(WorkflowCommand.failWorkflow(event.error()));
@@ -151,6 +153,7 @@ public final class WorkflowReplayer {
     private static String describe(WorkflowCommand command) {
         return switch (command.type()) {
             case SCHEDULE_ACTIVITY -> "SCHEDULE_ACTIVITY(" + command.scheduleActivity().activityName() + ")";
+            case START_TIMER -> "START_TIMER(" + command.startTimer().timerId() + ")";
             case RECORD_MARKER -> "RECORD_MARKER(" + command.recordMarker().changeId()
                     + "," + command.recordMarker().version() + ")";
             case COMPLETE_WORKFLOW -> "COMPLETE_WORKFLOW(" + command.completeWorkflow().resultJson() + ")";

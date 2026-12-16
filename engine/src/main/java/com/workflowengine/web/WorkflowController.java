@@ -70,6 +70,7 @@ public class WorkflowController {
      * @param request JSON body; {@code type}, {@code idempotencyKey}, object {@code input}
      * @return admit body on create, existing snapshot on idempotent retry
      * @throws InvalidStartWorkflowException mapped to 400
+     * @throws com.workflowengine.shard.ShardNotOwnedException mapped to 503 when this process holds no shard for a new key
      */
     @PostMapping
     @Operation(
@@ -96,7 +97,7 @@ public class WorkflowController {
             ),
             @ApiResponse(responseCode = "400", description = "Unknown type, missing key, or invalid input"),
             @ApiResponse(responseCode = "413", description = "Body larger than 64 KB"),
-            @ApiResponse(responseCode = "503", description = "Database unreachable on this request thread")
+            @ApiResponse(responseCode = "503", description = "Database unreachable, or this process holds no shard for a new key")
     })
     public ResponseEntity<WorkflowResponse> start(@RequestBody StartWorkflowRequest request) {
         AdmissionResult admission = startWorkflowService.start(toCommand(request));
@@ -189,27 +190,33 @@ public class WorkflowController {
     /**
      * Records a signal and schedules a workflow task when none is outstanding.
      *
-     * <p>The body is JSON and is not logged. A closed execution is 409. An
-     * unknown id is 404. Runs on the request thread and returns after the
-     * append commits; it does not wait for the workflow to observe the signal.
+     * <p>The body is JSON and is not logged. An unknown id is 404. The stored
+     * shard is fenced before the closed check. A closed execution is 409 when
+     * this process holds that shard. A process that does not hold it is 503,
+     * appends nothing, and does not acquire the shard. Runs on the request
+     * thread and returns after the append commits; it does not wait for the
+     * workflow to observe the signal.
      *
      * @param id workflow id
      * @param name signal name, 1..128 characters
      * @param body JSON payload; required
      * @throws com.workflowengine.application.WorkflowNotFoundException unknown id, 404
-     * @throws com.workflowengine.application.WorkflowClosedException closed execution, 409
+     * @throws com.workflowengine.application.WorkflowClosedException closed execution the owner sees, 409
+     * @throws com.workflowengine.shard.ShardNotOwnedException this process does not hold the shard, 503
      * @throws com.workflowengine.application.BadWorkflowRequestException invalid name or body, 400
      */
     @PostMapping("/{id}/signals/{name}")
     @ResponseStatus(HttpStatus.ACCEPTED)
     @Operation(summary = "Signal a workflow", description = "Appends the signal to history and "
-            + "schedules a workflow task when none is outstanding. 409 when the execution is closed.")
+            + "schedules a workflow task when none is outstanding. 409 when the owner sees a closed "
+            + "execution. 503 when this process does not hold the shard.")
     @ApiResponses({
             @ApiResponse(responseCode = "202", description = "Signal appended"),
             @ApiResponse(responseCode = "400", description = "Invalid name or body"),
             @ApiResponse(responseCode = "404", description = "Unknown id"),
-            @ApiResponse(responseCode = "409", description = "Execution is closed"),
-            @ApiResponse(responseCode = "413", description = "Body larger than 64 KB")
+            @ApiResponse(responseCode = "409", description = "Owner sees a closed execution"),
+            @ApiResponse(responseCode = "413", description = "Body larger than 64 KB"),
+            @ApiResponse(responseCode = "503", description = "This process does not hold the shard")
     })
     public void signal(
             @PathVariable("id") UUID id,

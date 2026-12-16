@@ -1,5 +1,7 @@
 package com.workflowengine.runtime;
 
+import com.workflowengine.persistence.WorkflowInstanceRepository;
+import com.workflowengine.shard.ShardOwnership;
 import com.workflowengine.timer.WorkflowTimerEntity;
 import com.workflowengine.timer.WorkflowTimerRepository;
 import lombok.extern.slf4j.Slf4j;
@@ -27,13 +29,17 @@ import java.util.List;
  * pollers. Does not sleep for a fire time: the test clock moves, and the next
  * pass observes it. Disabling {@code workflow.timer.enabled} stops this scan
  * only. A database failure is logged by the executor and the next pass retries.
+ * Phase 21: a timer is fired only when this process owns or prefers the
+ * execution's stored shard. A non-owner leaves the row for the owner.
  */
 @Slf4j
 @Component
 public class TimerPoller {
 
     private final WorkflowTimerRepository timers;
+    private final WorkflowInstanceRepository instances;
     private final WorkflowExecutor executor;
+    private final ShardOwnership ownership;
     private final Clock clock;
     private final boolean enabled;
     private final int batchSize;
@@ -42,20 +48,26 @@ public class TimerPoller {
      * Builds the poller.
      *
      * @param timers due-timer query
+     * @param instances shard lookup for each due row
      * @param executor writer of {@code TIMER_FIRED}
+     * @param ownership skips timers on shards this process does not serve
      * @param clock same clock that stamped {@code fire_at}
      * @param enabled when false, scans are no-ops
      * @param batchSize maximum timers one pass will fire; at least 1
      */
     public TimerPoller(
             WorkflowTimerRepository timers,
+            WorkflowInstanceRepository instances,
             WorkflowExecutor executor,
+            ShardOwnership ownership,
             Clock clock,
             @Value("${workflow.timer.enabled:true}") boolean enabled,
             @Value("${workflow.timer.batch-size:100}") int batchSize
     ) {
         this.timers = timers;
+        this.instances = instances;
         this.executor = executor;
+        this.ownership = ownership;
         this.clock = clock;
         this.enabled = enabled;
         this.batchSize = Math.max(batchSize, 1);
@@ -83,6 +95,10 @@ public class TimerPoller {
         List<WorkflowTimerEntity> due = timers.findByFireAtLessThanEqualOrderByFireAtAsc(
                 clock.instant(), Limit.of(batchSize));
         for (WorkflowTimerEntity timer : due) {
+            Integer shard = instances.findShardIdById(timer.getWorkflowInstanceId()).orElse(null);
+            if (shard == null || !ownership.ownsOrPrefers(shard)) {
+                continue;
+            }
             executor.fireTimer(timer.getWorkflowInstanceId(), timer.getStartedEventId());
         }
     }

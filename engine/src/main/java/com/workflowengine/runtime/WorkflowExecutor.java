@@ -25,6 +25,8 @@ import com.workflowengine.matching.WorkflowStickyEntity;
 import com.workflowengine.persistence.WorkflowInstanceEntity;
 import com.workflowengine.persistence.WorkflowInstanceRepository;
 import com.workflowengine.persistence.WorkflowStepEntity;
+import com.workflowengine.shard.ShardNotOwnedException;
+import com.workflowengine.shard.ShardOwnership;
 import com.workflowengine.timer.WorkflowTimerEntity;
 import com.workflowengine.timer.WorkflowTimerKey;
 import com.workflowengine.timer.WorkflowTimerRepository;
@@ -43,6 +45,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -96,7 +99,14 @@ import java.util.concurrent.ConcurrentHashMap;
  * first, so one execution's history has one writer at a time, and each
  * appends at least one event, so JPA {@code @Version} increases by exactly one
  * per transaction. A discarded message appends nothing and does not change
- * {@code version}.
+ * {@code version}. Phase 21: each of those transactions fences the execution's
+ * stored shard first. A child or a continued run keeps its parent's shard, so
+ * the fence is not {@link ShardOwnership#shardOf} of the new id. A server that
+ * does not hold that shard returns without appending.
+ * {@link ShardNotOwnedException} rolls the transaction back and is not retried
+ * as a database failure. Task-token minting and sticky fallback run in that
+ * same fenced transaction. A signal from a non-owner throws
+ * {@link ShardNotOwnedException} and does not try to acquire the shard.
  *
  * <p><strong>Leftovers</strong>: a committed but unpublished task is repaired
  * from the record. {@link #run} publishes the outstanding workflow task unless
@@ -151,6 +161,7 @@ public class WorkflowExecutor {
     private final TransactionTemplate tx;
     private final EntityManager entityManager;
     private final WorkflowHistory history;
+    private final ShardOwnership ownership;
     private final LinkedExecutions linked;
     private final TaskAttempts taskAttempts;
     private final WorkflowDefinitionRegistry definitions;
@@ -187,6 +198,7 @@ public class WorkflowExecutor {
      * @param transactionManager source of the per-unit transactions
      * @param entityManager row lock on the instance
      * @param history appends events and applies them to the projection
+     * @param ownership shard lease; appends run only for the execution's stored shard
      * @param linked admits a child or a continued run inside this class's transactions
      * @param taskAttempts tokens and sticky routes, used inside this class's transactions
      * @param definitions activity task queue for a type, and the queue a new run starts on
@@ -202,6 +214,7 @@ public class WorkflowExecutor {
             PlatformTransactionManager transactionManager,
             EntityManager entityManager,
             WorkflowHistory history,
+            ShardOwnership ownership,
             LinkedExecutions linked,
             TaskAttempts taskAttempts,
             WorkflowDefinitionRegistry definitions,
@@ -214,6 +227,7 @@ public class WorkflowExecutor {
         this.tx = new TransactionTemplate(transactionManager);
         this.entityManager = entityManager;
         this.history = history;
+        this.ownership = ownership;
         this.linked = linked;
         this.taskAttempts = taskAttempts;
         this.definitions = definitions;
@@ -236,9 +250,15 @@ public class WorkflowExecutor {
      * so a later pass or the workflow-task timeout repairs it.
      */
     public void run(UUID workflowId) {
+        if (!prepareStored(workflowId)) {
+            log.info("dispatch skipped workflowId={} reason=not_owner", workflowId);
+            return;
+        }
         try {
             dispatchWorkflowTask(workflowId, true);
             republishDueActivities(workflowId);
+        } catch (ShardNotOwnedException ex) {
+            log.info("dispatch skipped workflowId={} reason=fenced detail={}", workflowId, ex.getMessage());
         } catch (RuntimeException ex) {
             log.error("executor infrastructure failure workflowId={}", workflowId, ex);
         }
@@ -253,8 +273,17 @@ public class WorkflowExecutor {
      * @param completion decoded worker response; not null
      */
     public void onWorkflowTaskCompleted(WorkflowTaskCompletion completion) {
-        Dispatch dispatch = tx.execute(status -> applyWorkflowTaskCompletion(completion));
-        afterCommit(completion.workflowId(), dispatch);
+        if (!prepareStored(completion.workflowId())) {
+            log.info("workflow task result skipped workflowId={} reason=not_owner", completion.workflowId());
+            return;
+        }
+        try {
+            Dispatch dispatch = tx.execute(status -> applyWorkflowTaskCompletion(completion));
+            afterCommit(completion.workflowId(), dispatch);
+        } catch (ShardNotOwnedException ex) {
+            log.info("workflow task result fenced workflowId={} detail={}",
+                    completion.workflowId(), ex.getMessage());
+        }
     }
 
     /**
@@ -266,8 +295,17 @@ public class WorkflowExecutor {
      * @param completion decoded worker result; not null
      */
     public void onActivityResult(ActivityCompletion completion) {
-        Dispatch dispatch = tx.execute(status -> applyActivityResult(completion));
-        afterCommit(completion.workflowId(), dispatch);
+        if (!prepareStored(completion.workflowId())) {
+            log.info("activity result skipped workflowId={} reason=not_owner", completion.workflowId());
+            return;
+        }
+        try {
+            Dispatch dispatch = tx.execute(status -> applyActivityResult(completion));
+            afterCommit(completion.workflowId(), dispatch);
+        } catch (ShardNotOwnedException ex) {
+            log.info("activity result fenced workflowId={} detail={}",
+                    completion.workflowId(), ex.getMessage());
+        }
     }
 
     /**
@@ -282,9 +320,14 @@ public class WorkflowExecutor {
      * @implNote Logs and returns on an infrastructure failure; the next poll retries.
      */
     public void timeoutIfDue(UUID workflowId) {
+        if (!prepareStored(workflowId)) {
+            return;
+        }
         try {
             Dispatch dispatch = tx.execute(status -> applyTimeouts(workflowId));
             afterCommit(workflowId, dispatch);
+        } catch (ShardNotOwnedException ex) {
+            log.info("timeout fenced workflowId={} detail={}", workflowId, ex.getMessage());
         } catch (RuntimeException ex) {
             log.error("executor infrastructure failure workflowId={} reason=timeout", workflowId, ex);
         }
@@ -344,6 +387,9 @@ public class WorkflowExecutor {
      * @return tasks to publish after commit; never null
      */
     private Dispatch applyWorkflowTaskCompletion(WorkflowTaskCompletion completion) {
+        if (!fenceStored(completion.workflowId())) {
+            return Dispatch.NONE;
+        }
         TaskAttemptEntity attempt = taskAttempts.find(completion.taskToken()).orElse(null);
         if (!workflowTokenMatches(attempt, completion)) {
             log.info("workflow task result discarded workflowId={} eventId={} attempt={} reason=token",
@@ -472,12 +518,16 @@ public class WorkflowExecutor {
     }
 
     /**
-     * Activity-result transaction.
+     * Activity-result transaction. The stored shard is fenced before the token
+     * is checked, so a stolen epoch is dropped even when the token is absent.
      *
      * @param completion worker result
      * @return the workflow task to publish after commit, if one was scheduled
      */
     private Dispatch applyActivityResult(ActivityCompletion completion) {
+        if (!fenceStored(completion.workflowId())) {
+            return Dispatch.NONE;
+        }
         TaskAttemptEntity attempt = taskAttempts.find(completion.taskToken()).orElse(null);
         if (attempt == null || attempt.getKind() != TaskKind.ACTIVITY
                 || !attempt.getWorkflowInstanceId().equals(completion.workflowId())
@@ -618,7 +668,13 @@ public class WorkflowExecutor {
      * @param skipIfPublished true to skip a task this process already published
      */
     private void dispatchWorkflowTask(UUID workflowId, boolean skipIfPublished) {
-        WorkflowTask task = tx.execute(status -> buildWorkflowTask(workflowId, skipIfPublished));
+        WorkflowTask task;
+        try {
+            task = tx.execute(status -> buildWorkflowTask(workflowId, skipIfPublished));
+        } catch (ShardNotOwnedException ex) {
+            log.info("workflow task publish skipped workflowId={} reason=not_owner", workflowId);
+            return;
+        }
         if (task == null) {
             return;
         }
@@ -640,6 +696,9 @@ public class WorkflowExecutor {
      * @return task to publish, or null
      */
     private WorkflowTask buildWorkflowTask(UUID workflowId, boolean skipIfPublished) {
+        if (!fenceStored(workflowId)) {
+            return null;
+        }
         WorkflowInstanceEntity instance = entityManager.find(
                 WorkflowInstanceEntity.class, workflowId, LockModeType.PESSIMISTIC_WRITE);
         if (instance == null || !open(instance) || instance.getWorkflowTaskScheduledEventId() == null) {
@@ -696,6 +755,9 @@ public class WorkflowExecutor {
      */
     private void republishDueActivities(UUID workflowId) {
         List<ActivityTask> due = tx.execute(status -> {
+            if (!fenceStored(workflowId)) {
+                return List.<ActivityTask>of();
+            }
             WorkflowInstanceEntity instance = instances.findById(workflowId).orElse(null);
             if (instance == null || !open(instance)) {
                 return List.<ActivityTask>of();
@@ -797,6 +859,11 @@ public class WorkflowExecutor {
      * @return the workflow task to publish when one was scheduled
      */
     private Dispatch applySignal(UUID workflowId, String name, String payloadJson) {
+        Integer shard = storedShard(workflowId).orElse(null);
+        if (shard == null) {
+            throw new WorkflowNotFoundException(workflowId);
+        }
+        ownership.fence(shard);
         WorkflowInstanceEntity instance = entityManager.find(
                 WorkflowInstanceEntity.class, workflowId, LockModeType.PESSIMISTIC_WRITE);
         if (instance == null) {
@@ -822,6 +889,9 @@ public class WorkflowExecutor {
      * @return the workflow task to publish when one was scheduled
      */
     private Dispatch applyTimerFired(UUID workflowId, long startedEventId) {
+        if (!fenceStored(workflowId)) {
+            return Dispatch.NONE;
+        }
         WorkflowInstanceEntity instance = entityManager.find(
                 WorkflowInstanceEntity.class, workflowId, LockModeType.PESSIMISTIC_WRITE);
         WorkflowTimerEntity timer = timers.findById(new WorkflowTimerKey(workflowId, startedEventId)).orElse(null);
@@ -858,6 +928,7 @@ public class WorkflowExecutor {
      * @param workflowId execution id
      * @param name signal name, 1..128 characters
      * @param payloadJson JSON body; not null
+     * @throws ShardNotOwnedException when this process does not hold the stored shard; nothing is appended
      */
     public void signal(UUID workflowId, String name, String payloadJson) {
         Dispatch dispatch = tx.execute(status -> applySignal(workflowId, name, payloadJson));
@@ -877,9 +948,14 @@ public class WorkflowExecutor {
      * @param startedEventId {@code TIMER_STARTED} event id
      */
     public void fireTimer(UUID workflowId, long startedEventId) {
+        if (!prepareStored(workflowId)) {
+            return;
+        }
         try {
             Dispatch dispatch = tx.execute(status -> applyTimerFired(workflowId, startedEventId));
             afterCommit(workflowId, dispatch);
+        } catch (ShardNotOwnedException ex) {
+            log.info("timer fenced workflowId={} detail={}", workflowId, ex.getMessage());
         } catch (RuntimeException ex) {
             log.error("executor infrastructure failure workflowId={} reason=timer", workflowId, ex);
         }
@@ -896,7 +972,67 @@ public class WorkflowExecutor {
      * @param workflowId execution whose decision is being applied
      * @return the locked rows, or null when missing or closed
      */
+    /**
+     * Shard stored on the execution. A linked run keeps its parent's shard,
+     * which may not equal {@link ShardOwnership#shardOf} of its own id.
+     *
+     * @param workflowId execution id
+     * @return empty when the id has not been admitted
+     */
+    private Optional<Integer> storedShard(UUID workflowId) {
+        return instances.findShardIdById(workflowId);
+    }
+
+    /**
+     * Whether this process may attempt an append for the stored shard.
+     *
+     * <p>Call with no transaction open. An unknown id is false and the caller
+     * appends nothing. Does not acquire a shard this process has never held
+     * and does not prefer.
+     *
+     * @param workflowId execution id
+     * @return false when the caller must leave the execution alone
+     */
+    private boolean prepareStored(UUID workflowId) {
+        Integer shard = storedShard(workflowId).orElse(null);
+        return shard != null && ownership.prepareAppend(shard);
+    }
+
+    /**
+     * Fences the execution's stored shard inside the current transaction,
+     * before that transaction dirties the instance or mints a task token.
+     *
+     * @param workflowId execution id
+     * @return false when the id is unknown, so the caller appends nothing
+     * @throws ShardNotOwnedException when this process does not hold the shard
+     */
+    private boolean fenceStored(UUID workflowId) {
+        Integer shard = storedShard(workflowId).orElse(null);
+        if (shard == null) {
+            return false;
+        }
+        ownership.fence(shard);
+        return true;
+    }
+
+    /**
+     * Locks {@code workflowId} and, when it has a parent, that parent too, smaller
+     * id first. A child close and a parent decision then cannot deadlock.
+     *
+     * <p>The parent link does not change after insert, so reading it and then
+     * locking in id order is safe. The stored shard is fenced before either row
+     * is locked. A missing or closed execution returns null, which appends nothing.
+     * Parent and child share that shard, so one fence covers a child-close write.
+     *
+     * @param workflowId execution whose decision is being applied
+     * @return the locked rows, or null when missing or closed
+     * @throws ShardNotOwnedException when this process does not hold the stored shard
+     */
     private LockedExecution lockForDecision(UUID workflowId) {
+        if (!fenceStored(workflowId)) {
+            log.error("executor infrastructure failure workflowId={} reason=not_found", workflowId);
+            return null;
+        }
         WorkflowInstanceEntity self = entityManager.find(WorkflowInstanceEntity.class, workflowId);
         if (self == null) {
             log.error("executor infrastructure failure workflowId={} reason=not_found", workflowId);
@@ -929,6 +1065,10 @@ public class WorkflowExecutor {
      * @return locked projection row, or null when missing or closed
      */
     private WorkflowInstanceEntity lockOpen(UUID workflowId) {
+        if (!fenceStored(workflowId)) {
+            log.error("executor infrastructure failure workflowId={} reason=not_found", workflowId);
+            return null;
+        }
         WorkflowInstanceEntity instance = entityManager.find(
                 WorkflowInstanceEntity.class, workflowId, LockModeType.PESSIMISTIC_WRITE);
         if (instance == null) {

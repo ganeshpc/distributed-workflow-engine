@@ -5,6 +5,7 @@ import com.workflowengine.api.WorkflowStatus;
 import com.workflowengine.persistence.WorkflowInstanceEntity;
 import com.workflowengine.persistence.WorkflowInstanceRepository;
 import com.workflowengine.persistence.WorkflowStepEntity;
+import com.workflowengine.shard.ShardOwnership;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
@@ -37,7 +38,8 @@ import java.util.List;
  * republish appends no event.
  *
  * <p>Depends on {@link WorkflowInstanceRepository} for the scan. It does not
- * call {@link WorkflowDispatcher}. Runs on the scheduler thread and once at
+ * call {@link WorkflowDispatcher}. Phase 21: a deadline is written only for a
+ * shard this process holds. Runs on the scheduler thread and once at
  * {@link ApplicationReadyEvent}. Spring singleton. Terminal executions are
  * never selected. A null deadline is never due. This is not a durable timer.
  * {@link TimerPoller} fires due rows in {@code workflow_timer}.
@@ -52,25 +54,29 @@ public class TimeoutPoller {
 
     private final WorkflowInstanceRepository instances;
     private final WorkflowExecutor executor;
+    private final ShardOwnership ownership;
     private final Clock clock;
     private final boolean enabled;
 
     /**
-     * Builds the poller.
+     * Builds the poller. A disabled flag makes every scan a no-op.
      *
      * @param instances open-execution query with steps loaded
      * @param executor writer of the timeout transaction
+     * @param ownership skips executions on shards this process does not serve
      * @param clock same clock that stamped the deadlines
      * @param enabled when false, scans are no-ops
      */
     public TimeoutPoller(
             WorkflowInstanceRepository instances,
             WorkflowExecutor executor,
+            ShardOwnership ownership,
             Clock clock,
             @Value("${workflow.timeout.enabled:true}") boolean enabled
     ) {
         this.instances = instances;
         this.executor = executor;
+        this.ownership = ownership;
         this.clock = clock;
         this.enabled = enabled;
     }
@@ -99,6 +105,9 @@ public class TimeoutPoller {
         List<WorkflowInstanceEntity> running = instances.findByStatusIn(
                 List.of(WorkflowStatus.PENDING, WorkflowStatus.RUNNING, WorkflowStatus.COMPENSATING));
         for (WorkflowInstanceEntity instance : running) {
+            if (!ownership.ownsOrPrefers(instance.getShardId())) {
+                continue;
+            }
             if (expired(instance, now)) {
                 log.info("timeout due workflowId={} type={} status={} version={}",
                         instance.getId(), instance.getType(), instance.getStatus(), instance.getVersion());

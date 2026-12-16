@@ -38,6 +38,15 @@ import java.util.UUID;
  * refuses to extend history with a command that was committed, which is the
  * path that normally prevents the second insert.
  *
+ * <p>The new run stores the caller's {@code shard_id} and does not recompute
+ * it from the new id. Parent and child, and a run and its continuation, then
+ * share one shard, so the caller's fence covers the parent event, the new
+ * run, both visibility tasks, and a later child-close notification. A
+ * transfer-task outbox would place the new run on the shard of its own id,
+ * but this transaction can fence only one lease and would give up the
+ * single-commit crash rule. Phase 22 adds replicas of an owner. A hot parent
+ * pins its children and continued runs to its shard.
+ *
  * <p>The caller locks the runs. When a child close also updates its parent,
  * the caller locks the smaller id first so that lock cannot deadlock with a
  * decision on the parent. This type does not publish tasks; the caller does
@@ -63,9 +72,10 @@ import java.util.UUID;
  *
  * <p>Parent close policy is abandon. A running child is left running when its
  * parent closes. A later child result is not appended to a terminal parent,
- * including a parent that has {@code CONTINUED_AS_NEW}. shortcut: the child
- * notifies the run that started it, not a later run of that parent; upgrade
- * when continue-as-new of a parent must keep waiting on children it started.
+ * including a parent that has {@code CONTINUED_AS_NEW}. The child notifies
+ * the run that started it. A later run of that parent does not inherit the
+ * in-flight child. That limit stays until continue-as-new of a parent must
+ * keep waiting on children it already started.
  *
  * <p>Spring singleton. The mutating methods require the caller's transaction.
  * A bad child command is rejected with a reason string and is not admitted.
@@ -157,7 +167,7 @@ public class LinkedExecutions {
         WorkflowDefinition definition = definitions.findByType(attributes.workflowType()).orElseThrow();
         String key = "child:" + parent.getId() + ":" + scheduledEventId + ":" + index;
         admit(childId, childId, definition.type(), definition.version(), attributes.inputJson(), key,
-                definition.workflowTaskQueue(), parent.getId(), null, databaseNow);
+                definition.workflowTaskQueue(), parent.getId(), null, databaseNow, parent.getShardId());
         log.info("child workflow started workflowId={} type={} step=null attempt={} status={} version={} "
                         + "childWorkflowId={} childType={}",
                 parent.getId(), parent.getType(), parent.getWorkflowTaskAttempt(), parent.getStatus(),
@@ -185,7 +195,8 @@ public class LinkedExecutions {
         history.append(from, NewHistoryEvent.continuedAsNew(nextId, inputJson), databaseNow);
         timers.deleteAll(timers.findByWorkflowInstanceId(from.getId()));
         admit(nextId, from.getLineageId(), from.getType(), from.getDefinitionVersion(), inputJson,
-                "can:" + from.getId(), from.getTaskQueue(), from.getParentWorkflowId(), from.getId(), databaseNow);
+                "can:" + from.getId(), from.getTaskQueue(), from.getParentWorkflowId(), from.getId(), databaseNow,
+                from.getShardId());
         log.info("workflow continued workflowId={} type={} step={} status={} version={} nextWorkflowId={}",
                 from.getId(), from.getType(), from.getCurrentStep(), from.getStatus(),
                 from.getVersion() + 1, nextId);
@@ -212,6 +223,9 @@ public class LinkedExecutions {
     public UUID notifyParent(WorkflowInstanceEntity child, WorkflowInstanceEntity parent, Instant databaseNow) {
         if (parent == null || !open(parent)) {
             return null;
+        }
+        if (parent.getShardId() != child.getShardId()) {
+            throw new IllegalStateException("child " + child.getId() + " is not on the parent shard");
         }
         WorkflowStatus status = child.getStatus();
         boolean succeeded = status == WorkflowStatus.COMPLETED;
@@ -244,7 +258,8 @@ public class LinkedExecutions {
      * <p>Does not flush. {@code lineageId} is not an event field; it is assigned
      * here. The parent and the previous run are carried on {@code WORKFLOW_ADMITTED}
      * so the projection copies them. {@code taskQueue} is the normal Phase 15
-     * queue. No sticky row is written: the new run id has an empty history and
+     * queue. {@code shardId} is the caller's shard, not the hash of {@code id}.
+     * No sticky row is written: the new run id has an empty history and
      * must not be routed with another run's cached prefix.
      */
     private void admit(
@@ -257,7 +272,8 @@ public class LinkedExecutions {
             String taskQueue,
             UUID parentWorkflowId,
             UUID continuedFrom,
-            Instant databaseNow
+            Instant databaseNow,
+            int shardId
     ) {
         if (idempotencyKey.length() > 128) {
             throw new IllegalStateException("linked idempotency key exceeds 128 characters");
@@ -268,6 +284,7 @@ public class LinkedExecutions {
         WorkflowInstanceEntity run = new WorkflowInstanceEntity();
         run.setId(id);
         run.setLineageId(lineageId);
+        run.setShardId(shardId);
         run.setType(type);
         run.setDefinitionVersion(definitionVersion);
         run.setStatus(WorkflowStatus.PENDING);

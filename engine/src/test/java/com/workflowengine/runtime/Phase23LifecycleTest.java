@@ -11,6 +11,8 @@ import com.workflowengine.history.WorkflowHistory;
 import com.workflowengine.matching.ActivityRetryEntity;
 import com.workflowengine.matching.ActivityRetryPhase;
 import com.workflowengine.matching.ActivityRetryRepository;
+import com.workflowengine.matching.WorkflowStickyRepository;
+import com.workflowengine.timer.WorkflowTimerRepository;
 import com.workflowengine.persistence.WorkflowInstanceEntity;
 import com.workflowengine.persistence.WorkflowInstanceRepository;
 import com.workflowengine.persistence.WorkflowStepEntity;
@@ -238,6 +240,7 @@ class Phase23LifecycleTest {
             assertThat(versionWhileWaiting).isEqualTo(1);
             assertThat(waiting.getNextAttemptAt()).isEqualTo(CLOCK.instant().plusMillis(LifecycleWorkflow.INITIAL_MILLIS));
             assertThat(ActivityProbe.invocations()).isEqualTo(1);
+            assertThat(context.getBean(WorkflowStickyRepository.class).findById(id)).isPresent();
 
             CLOCK.advance(Duration.ofMillis(LifecycleWorkflow.INITIAL_MILLIS - 1));
             context.getBean(TimeoutPoller.class).scan();
@@ -338,6 +341,52 @@ class Phase23LifecycleTest {
             assertThat(count(recovered, id, HistoryEventType.ACTIVITY_FAILED)).isZero();
         } finally {
             recovered.close();
+        }
+    }
+
+    /**
+     * Terminate deletes a pending timer and a waiting activity retry. Moving
+     * the clock afterwards does not publish another attempt.
+     */
+    @Test
+    void terminateDeletesTimersAndStopsRetries() throws Exception {
+        ActivityProbe.failTimes(8);
+        ConfigurableApplicationContext context = startContext();
+        try {
+            UUID retryId = startLifecycle(context, "retry");
+            awaitRetry(context, retryId, ActivityRetryPhase.WAITING, 1);
+            int invocations = ActivityProbe.invocations();
+
+            UUID sleepId = startLifecycle(context, "sleep");
+            long deadline = System.nanoTime() + WAIT.toNanos();
+            while (System.nanoTime() < deadline
+                    && count(context, sleepId, HistoryEventType.TIMER_STARTED) == 0) {
+                pause();
+            }
+            assertThat(count(context, sleepId, HistoryEventType.TIMER_STARTED)).isEqualTo(1);
+            assertThat(context.getBean(WorkflowTimerRepository.class).findByWorkflowInstanceId(sleepId)).isNotEmpty();
+
+            mock(context).perform(post("/api/v1/workflows/" + retryId + "/terminate"))
+                    .andExpect(status().isAccepted());
+            mock(context).perform(post("/api/v1/workflows/" + sleepId + "/terminate"))
+                    .andExpect(status().isAccepted());
+            assertThat(instances(context).findById(retryId).orElseThrow().getStatus())
+                    .isEqualTo(WorkflowStatus.TERMINATED);
+            assertThat(instances(context).findById(sleepId).orElseThrow().getStatus())
+                    .isEqualTo(WorkflowStatus.TERMINATED);
+            assertThat(context.getBean(ActivityRetryRepository.class).findAll().stream()
+                    .noneMatch(row -> row.getWorkflowInstanceId().equals(retryId))).isTrue();
+            assertThat(context.getBean(WorkflowTimerRepository.class).findByWorkflowInstanceId(sleepId)).isEmpty();
+            int retryRows = history(context, retryId).size();
+
+            CLOCK.advance(Duration.ofMillis(LifecycleWorkflow.INITIAL_MILLIS * 4));
+            context.getBean(TimeoutPoller.class).scan();
+            context.getBean(RecoveryScanner.class).scan();
+            assertThat(ActivityProbe.invocations()).isEqualTo(invocations);
+            assertStable(context, retryId, retryRows, version(context, retryId));
+            assertThat(count(context, sleepId, HistoryEventType.TIMER_FIRED)).isZero();
+        } finally {
+            context.close();
         }
     }
 

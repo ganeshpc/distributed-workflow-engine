@@ -2,6 +2,7 @@ package com.workflowengine.sdk;
 
 import com.workflowengine.api.workflow.HistoryEvent;
 import com.workflowengine.api.workflow.WorkflowCommand;
+import com.workflowengine.api.workflow.WorkflowCommandType;
 import com.workflowengine.api.workflow.WorkflowTask;
 import lombok.extern.slf4j.Slf4j;
 
@@ -250,6 +251,15 @@ final class ReplayDriver {
                 return false;
             }
             session.resumeTimer();
+            return true;
+        }
+        if (session.parkKind() == ReplaySession.ParkKind.CHILD
+                && command.type() == WorkflowCommandType.START_CHILD_WORKFLOW) {
+            HistoryView.ChildOutcome outcome = session.history.childOutcome(command.startChild().workflowId());
+            if (outcome == null) {
+                return false;
+            }
+            session.resume(outcome);
             return true;
         }
         return false;

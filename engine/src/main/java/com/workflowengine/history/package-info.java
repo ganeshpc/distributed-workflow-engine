@@ -8,7 +8,9 @@
  * <strong>projection</strong>: {@link com.workflowengine.history.WorkflowProjection}
  * updates them from each event in the same transaction
  * {@link com.workflowengine.history.WorkflowHistory#append} writes it, so a
- * committed {@code GET} never disagrees with committed history. The instance row
+ * committed {@code GET} never disagrees with committed history. That transaction
+ * also enqueues one visibility task. The visibility row is a list index, not
+ * this projection, and it may lag. The instance row
  * also carries per-execution mutable state (next event id, outstanding workflow
  * task) that the projection maintains the same way.
  */

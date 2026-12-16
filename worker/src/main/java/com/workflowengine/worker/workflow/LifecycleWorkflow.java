@@ -57,6 +57,10 @@ public class LifecycleWorkflow {
      */
     @WorkflowMethod
     public String run(String input) {
+        if (input != null && input.contains("\"sleep\"")) {
+            Workflow.sleep(Duration.ofHours(1));
+            return "slept";
+        }
         if (input != null && input.contains("\"heartbeat-timeout\"")) {
             return heartbeat.probe();
         }

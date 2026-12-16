@@ -103,6 +103,24 @@ class TimerSignalQueryTest {
         CLOCK.reset();
     }
 
+    /**
+     * The first workflow task marks the instance running even when it schedules
+     * no activity. A signal wait returns no command. A timer returns only
+     * {@code START_TIMER}. Both stay at version 1, the one increment of that
+     * completion. ORDER still folds inside the transaction that schedules its
+     * first activity, so this does not add a version.
+     */
+    @Test
+    void firstWorkflowTaskWithoutAnActivityMarksTheInstanceRunning() {
+        ConfigurableApplicationContext context = startContext(CLOCK);
+        try {
+            assertRunningAtVersionOne(start(context, "signal").instance());
+            assertRunningAtVersionOne(start(context, "timer").instance());
+        } finally {
+            context.close();
+        }
+    }
+
     /** The workflow stays open until the engine clock reaches the fire time. */
     @Test
     void timerCompletesOnlyAfterTheClockPassesTheFireTime() throws Exception {
@@ -268,6 +286,12 @@ class TimerSignalQueryTest {
         } finally {
             context.close();
         }
+    }
+
+    private static void assertRunningAtVersionOne(WorkflowInstanceEntity instance) {
+        assertThat(instance.getStatus()).isEqualTo(WorkflowStatus.RUNNING);
+        assertThat(instance.getVersion()).isEqualTo(1);
+        assertThat(instance.getSteps()).isEmpty();
     }
 
     private static Started start(ConfigurableApplicationContext context, String mode) {

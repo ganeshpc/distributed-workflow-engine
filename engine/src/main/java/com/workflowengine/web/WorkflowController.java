@@ -1,6 +1,7 @@
 package com.workflowengine.web;
 
 import com.workflowengine.api.StartWorkflowCommand;
+import com.workflowengine.api.WorkflowStatus;
 import com.workflowengine.application.AdmissionResult;
 import com.workflowengine.application.CancelWorkflowService;
 import com.workflowengine.application.GetWorkflowService;
@@ -9,6 +10,7 @@ import com.workflowengine.application.QueryWorkflowService;
 import com.workflowengine.application.SignalWorkflowService;
 import com.workflowengine.application.StartWorkflowService;
 import com.workflowengine.application.TerminateWorkflowService;
+import com.workflowengine.visibility.VisibilityQuery;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.headers.Header;
@@ -25,6 +27,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 import tools.jackson.core.JacksonException;
@@ -32,6 +35,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 import java.net.URI;
+import java.time.Instant;
 import java.util.UUID;
 
 /**
@@ -40,20 +44,24 @@ import java.util.UUID;
  *
  * <p>POST returns the admit snapshot ({@code PENDING}, {@code version = 0}) with
  * {@code 201} and {@code Location}, or {@code 200} for an idempotent retry.
- * The request thread does not publish tasks or wait for a worker. GET is how
- * clients wait for {@code COMPLETED}, {@code FAILED}, or {@code COMPENSATED}.
+ * The request thread does not publish tasks or wait for a worker. GET by id
+ * is how clients wait for {@code COMPLETED}, {@code FAILED}, {@code COMPENSATED},
+ * or {@code CONTINUED_AS_NEW}. GET returns the run whose id was requested and
+ * does not follow {@code continuedWorkflowId}.
+ * {@code GET /api/v1/workflows} reads the visibility index and can lag that point read.
  *
  * <p>Request-thread singleton. Validation failures become 400; missing ids
- * 404. Executor leftovers remain 200 on GET.
+ * 404. Executor leftovers remain 200 on GET by id.
  */
 @RestController
 @RequiredArgsConstructor
 @RequestMapping("/api/v1/workflows")
-@Tag(name = "Workflows", description = "Admit and query ORDER workflows")
+@Tag(name = "Workflows", description = "Admit, list, and query ORDER workflows")
 public class WorkflowController {
 
     private final StartWorkflowService startWorkflowService;
     private final GetWorkflowService getWorkflowService;
+    private final VisibilityQuery visibilityQuery;
     private final SignalWorkflowService signalWorkflowService;
     private final QueryWorkflowService queryWorkflowService;
     private final CancelWorkflowService cancelWorkflowService;
@@ -73,7 +81,9 @@ public class WorkflowController {
             description = "Commits instance PENDING plus five PENDING steps and schedules the "
                     + "first workflow task; a worker then decides each step by replaying history. "
                     + "The 201 body is that admit snapshot "
-                    + "(version 0), not a terminal status. Poll GET for COMPLETED or FAILED. "
+                    + "(version 0), not a terminal status. Poll GET for COMPLETED, FAILED, "
+                    + "COMPENSATED, or CONTINUED_AS_NEW. GET returns that run and does not "
+                    + "follow continue-as-new. "
                     + "The same idempotencyKey returns 200 and does not start a second run."
     )
     @ApiResponses({
@@ -102,6 +112,56 @@ public class WorkflowController {
     }
 
     /**
+     * Lists executions from the visibility index. Not a projection read.
+     *
+     * <p>The page can lag history. {@code pageSize} defaults to 100 and must be
+     * 1..100. {@code startTimeFrom} is inclusive and {@code startTimeTo} is exclusive.
+     *
+     * @param type exact workflow type, or omitted
+     * @param status exact status, or omitted
+     * @param startTimeFrom inclusive lower bound on start time, or omitted
+     * @param startTimeTo exclusive upper bound on start time, or omitted
+     * @param pageSize 1..100, or omitted for 100
+     * @param nextPageToken opaque cursor from a previous page, or omitted
+     * @return one page, with no input, output, or idempotency key
+     * @throws com.workflowengine.visibility.InvalidWorkflowListException mapped to 400
+     */
+    @GetMapping
+    @Operation(
+            summary = "List workflows",
+            description = "Visibility index fed from history. May lag GET by id. "
+                    + "Filters: type, status, startTimeFrom (inclusive), startTimeTo (exclusive). "
+                    + "pageSize is 1..100 (default 100). nextPageToken is opaque. "
+                    + "Results omit input, output, and the idempotency key. "
+                    + "parentWorkflowId is set when the run is a child."
+    )
+    @ApiResponses({
+            @ApiResponse(
+                    responseCode = "200",
+                    description = "One page of the index",
+                    content = @Content(schema = @Schema(implementation = WorkflowListResponse.class))
+            ),
+            @ApiResponse(responseCode = "400", description = "Bad filter or nextPageToken")
+    })
+    public WorkflowListResponse list(
+            @Parameter(description = "Exact workflow type")
+            @RequestParam(value = "type", required = false) String type,
+            @Parameter(description = "Exact status")
+            @RequestParam(value = "status", required = false) WorkflowStatus status,
+            @Parameter(description = "Inclusive start-time lower bound")
+            @RequestParam(value = "startTimeFrom", required = false) Instant startTimeFrom,
+            @Parameter(description = "Exclusive start-time upper bound")
+            @RequestParam(value = "startTimeTo", required = false) Instant startTimeTo,
+            @Parameter(description = "Page size, 1..100, default 100")
+            @RequestParam(value = "pageSize", required = false) Integer pageSize,
+            @Parameter(description = "Opaque cursor from the previous page")
+            @RequestParam(value = "nextPageToken", required = false) String nextPageToken
+    ) {
+        return WorkflowResponses.list(visibilityQuery.list(
+                type, status, startTimeFrom, startTimeTo, pageSize, nextPageToken));
+    }
+
+    /**
      * Returns the committed snapshot, including leftovers.
      *
      * @param id workflow id
@@ -111,8 +171,9 @@ public class WorkflowController {
     @GetMapping("/{id}")
     @Operation(
             summary = "Get workflow snapshot",
-            description = "Committed state including leftovers (PENDING never-started, "
-                    + "RUNNING mid-step, FAILED). Steps are ordered by position."
+            description = "The run with this id, including leftovers (PENDING never-started, "
+                    + "RUNNING mid-step, FAILED, CONTINUED_AS_NEW). Does not follow "
+                    + "continuedWorkflowId. Steps are ordered by position."
     )
     @ApiResponses({
             @ApiResponse(

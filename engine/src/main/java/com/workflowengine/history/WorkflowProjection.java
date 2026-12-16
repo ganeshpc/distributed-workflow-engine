@@ -31,28 +31,42 @@ import java.util.UUID;
  *   attempt, its dispatch time (now, or now plus retry backoff for attempt 2 and
  *   later), and its deadline (dispatch time plus the workflow-task timeout).
  *   {@code WORKFLOW_TASK_COMPLETED}, {@code _FAILED}, and {@code _TIMED_OUT}
- *   clear it.</li>
+ *   clear it. The first accepted workflow task moves a {@code PENDING} instance
+ *   to {@code RUNNING} in that same completion, including when the task schedules
+ *   no activity. A failed or timed-out task leaves {@code PENDING}.</li>
  *   <li>{@code ACTIVITY_SCHEDULED} moves the activity's row to {@code RUNNING}
  *   with {@code attempt = 1}, or inserts a row at the next position when the
  *   layout does not name the activity. It stamps {@code started_at}, sets
  *   {@code deadline_at} from the command timeout and {@code next_attempt_at}
  *   from the republish delay, and points {@code current_step} at the activity.
- *   The instance becomes {@code RUNNING}, or {@code COMPENSATING} when the
- *   activity is a compensation.</li>
+ *   A compensation moves the instance to {@code COMPENSATING}. A forward activity
+ *   leaves {@code RUNNING} in place when the task completion already set it.</li>
  *   <li>{@code ACTIVITY_COMPLETED} sets the row {@code COMPLETED} with its
  *   output. A completed compensation marks the forward row it undoes
  *   {@code COMPENSATED}. {@code ACTIVITY_FAILED} and {@code ACTIVITY_TIMED_OUT}
  *   set the row {@code FAILED} with the error. The instance status does not
  *   change: what happens next is the workflow's decision.</li>
+ *   <li>{@code MARKER_RECORDED}, {@code TIMER_STARTED}, {@code TIMER_FIRED}, and
+ *   {@code WORKFLOW_SIGNALED} change nothing on the projection. The timer id,
+ *   fire time, signal name, and marker change id stay on the event row. No step
+ *   is inserted and the instance status stays.</li>
  *   <li>{@code WORKFLOW_COMPLETED} sets the instance {@code COMPLETED} and copies
  *   the result into {@code output_json}. {@code WORKFLOW_FAILED} sets the
  *   instance {@code FAILED}, or {@code COMPENSATED} when the execution scheduled
  *   at least one compensation and every compensation row is {@code COMPLETED};
  *   {@code output_json} is null and {@code error} is the command's error.</li>
+ *   <li>Phase 19: {@code WORKFLOW_ADMITTED} copies a parent and a continued-from
+ *   run onto the row when the event carries them. {@code WORKFLOW_CONTINUED_AS_NEW}
+ *   sets {@code CONTINUED_AS_NEW}, stores the next run id, and clears the
+ *   outstanding task. Child result events do not change the parent's status.
+ *   A child start does not by itself move {@code PENDING} to {@code RUNNING};
+ *   that fold already happened on {@code WORKFLOW_TASK_COMPLETED} in the same
+ *   transaction.</li>
  *   <li>Phase 23: {@code WORKFLOW_CANCEL_REQUESTED} sets {@code cancel_requested}.
  *   {@code WORKFLOW_CANCELED} sets {@code CANCELED}. {@code WORKFLOW_TERMINATED}
  *   sets {@code TERMINATED}, clears the workflow task, and marks {@code RUNNING}
- *   steps {@code FAILED} with error {@code TERMINATED}.</li>
+ *   steps {@code FAILED} with error {@code TERMINATED}. A running child is not
+ *   changed.</li>
  * </ul>
  *
  * <p>Concurrency: callers hold the instance row lock
@@ -130,19 +144,34 @@ public class WorkflowProjection {
             Instant databaseNow
     ) {
         return switch (event.type()) {
-            case WORKFLOW_ADMITTED -> null;
+            case WORKFLOW_ADMITTED -> {
+                if (event.parentWorkflowId() != null) {
+                    instance.setParentWorkflowId(event.parentWorkflowId());
+                }
+                if (event.relatedWorkflowId() != null) {
+                    instance.setContinuedFromWorkflowId(event.relatedWorkflowId());
+                }
+                yield null;
+            }
             case WORKFLOW_TASK_SCHEDULED -> {
                 scheduleWorkflowTask(instance, eventId, event.attempt());
                 yield null;
             }
-            case WORKFLOW_TASK_COMPLETED, WORKFLOW_TASK_FAILED, WORKFLOW_TASK_TIMED_OUT -> {
+            case WORKFLOW_TASK_COMPLETED -> {
+                clearWorkflowTask(instance);
+                if (instance.getStatus() == WorkflowStatus.PENDING) {
+                    instance.setStatus(WorkflowStatus.RUNNING);
+                }
+                yield null;
+            }
+            case WORKFLOW_TASK_FAILED, WORKFLOW_TASK_TIMED_OUT -> {
                 clearWorkflowTask(instance);
                 yield null;
             }
             case ACTIVITY_SCHEDULED -> scheduleActivity(instance, event, eventId, databaseNow);
             case ACTIVITY_COMPLETED -> completeActivity(instance, event, databaseNow);
             case ACTIVITY_FAILED, ACTIVITY_TIMED_OUT -> failActivity(instance, event, databaseNow);
-            case TIMER_STARTED, TIMER_FIRED, WORKFLOW_SIGNALED -> null;
+            case TIMER_STARTED, TIMER_FIRED, WORKFLOW_SIGNALED, MARKER_RECORDED -> null;
             case WORKFLOW_CANCEL_REQUESTED -> {
                 instance.setCancelRequested(true);
                 yield null;
@@ -168,6 +197,16 @@ public class WorkflowProjection {
                 instance.setStatus(compensated(instance) ? WorkflowStatus.COMPENSATED : WorkflowStatus.FAILED);
                 instance.setOutputJson(null);
                 instance.setError(event.error());
+                clearWorkflowTask(instance);
+                yield null;
+            }
+            case CHILD_WORKFLOW_STARTED -> null;
+            case CHILD_WORKFLOW_COMPLETED, CHILD_WORKFLOW_FAILED -> null;
+            case WORKFLOW_CONTINUED_AS_NEW -> {
+                instance.setStatus(WorkflowStatus.CONTINUED_AS_NEW);
+                instance.setOutputJson(null);
+                instance.setError(null);
+                instance.setContinuedWorkflowId(event.relatedWorkflowId());
                 clearWorkflowTask(instance);
                 yield null;
             }

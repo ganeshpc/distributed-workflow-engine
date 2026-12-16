@@ -7,14 +7,16 @@ import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.stereotype.Component;
 
 /**
- * Applies a worker result to the workflow rows.
+ * Records an activity result in history.
  *
- * <p>Runs on the engine's Kafka listener thread, not the HTTP thread and not
- * inside {@link WorkflowExecutor#run}. Spring Kafka deserializes the JSON
- * value into {@link ActivityCompletion} before this method runs. A payload
- * that is not that record is logged and skipped by the consumer error handler.
- * Database failures propagate so the record is retried. The executor decides
- * whether the step is still {@code RUNNING}.
+ * <p>Runs on the engine's Kafka listener thread for {@code activity.results},
+ * not the HTTP thread and not inside {@link WorkflowExecutor#run}. Spring Kafka
+ * deserializes the JSON value into {@link ActivityCompletion} before this
+ * method runs. A payload that is not that record is logged and skipped by the
+ * consumer error handler. Database failures propagate so the record is
+ * retried. The executor decides whether the attempt is still {@code RUNNING};
+ * when it is, the result is appended and a workflow task is scheduled so the
+ * worker decides what happens next.
  *
  * <p>One consumer group for this process. A second engine replica is not
  * supported yet.

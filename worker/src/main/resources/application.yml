@@ -20,7 +20,7 @@ spring:
       value-deserializer: org.springframework.kafka.support.serializer.ErrorHandlingDeserializer
       properties:
         spring.deserializer.value.delegate.class: org.springframework.kafka.support.serializer.JacksonJsonDeserializer
-        spring.json.trusted.packages: com.workflowengine.api.activity
+        spring.json.trusted.packages: com.workflowengine.api.activity,com.workflowengine.api.workflow
     producer:
       key-serializer: org.apache.kafka.common.serialization.StringSerializer
       value-serializer: org.springframework.kafka.support.serializer.JacksonJsonSerializer
@@ -29,6 +29,9 @@ spring:
 workflow:
   worker:
     consumer-group: workflow-worker-tasks
+    workflow-task-consumer-group: workflow-worker-workflow-tasks
   dispatch:
     tasks-topic: activity.tasks
     results-topic: activity.results
+    workflow-tasks-topic: workflow.tasks
+    workflow-task-results-topic: workflow.task.results

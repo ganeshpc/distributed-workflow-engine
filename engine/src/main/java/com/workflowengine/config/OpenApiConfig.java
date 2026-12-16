@@ -30,9 +30,11 @@ public class OpenApiConfig {
                 .description("""
                         Admit-then-run ORDER workflows. POST commits a PENDING instance \
                         and returns that admit snapshot (version 0); poll GET until \
-                        COMPLETED or FAILED. Idempotent POST with the same key returns 200 \
-                        and does not start a second run. Phase 2 recovery resumes leftovers \
-                        after crash. A step that stays RUNNING past its deadline fails \
-                        with error TIMED_OUT. FAILED is not retried."""));
+                        COMPLETED, FAILED, or COMPENSATED. Each execution is an append-only \
+                        history; a worker replays it to decide each step, and GET reads the \
+                        projection of that history. Idempotent POST with the same key returns \
+                        200 and does not start a second run. Outstanding tasks are republished \
+                        after a crash. A step that stays RUNNING past its deadline fails with \
+                        error TIMED_OUT. FAILED is not retried."""));
     }
 }

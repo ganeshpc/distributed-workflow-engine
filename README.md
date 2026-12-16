@@ -4,9 +4,9 @@ A Java 21 / Spring Boot 4.1 workflow engine. The product aim is a **production-r
 
 It coordinates a linear e-commerce **ORDER** saga (create order → reserve inventory → process payment → create shipment → send notification). Since Phase 14 the execution's **history** in `workflow_event` is the source of truth, and the decisions are made by a worker that replays that history.
 
-**Current stage: Phase 21 (shard ownership), on the Phase 14 workflow-task loop.** The engine schedules a *workflow task* whenever the workflow must decide. The worker replays the history through deterministic decision code (`OrderWorkflowDecider`) and returns commands: schedule an activity, complete the workflow, or fail it. The engine appends a command only if it matches recorded history or extends it, and only when this process holds the execution's shard. A command that disagrees fails that workflow task and appends nothing for it. The instance and step rows that `GET` reads are a projection updated in the same transaction as each event. Compose still runs one engine and one worker beside Postgres, a separate worker Postgres, and Kafka. A second engine process may append only for shards it leases; tests cover that, and `replicas` stays 1 until Phase 22. The worker runs each canned stub once per attempt. A forward failure after completed activities compensates them newest first and ends `COMPENSATED`. A failure with nothing to undo ends `FAILED`. The stubs are still canned JSON.
+**Current stage: Phase 22 (auth, TLS, database roles), on the Phase 21 shard lease and the Phase 14 workflow-task loop.** The engine schedules a *workflow task* whenever the workflow must decide. The worker replays the history through deterministic decision code (`OrderWorkflowDecider`) and returns commands: schedule an activity, complete the workflow, or fail it. The engine appends a command only if it matches recorded history or extends it, and only when this process holds the execution's shard. A command that disagrees fails that workflow task and appends nothing for it. The instance and step rows that `GET` reads are a projection updated in the same transaction as each event. Compose runs one engine and one worker beside Postgres, a separate worker Postgres, Kafka, and a Caddy proxy that terminates TLS. `/api/v1` requires a bearer token. Flyway and the running process use different database roles. A second engine process may append only for shards it leases; tests cover that, and Compose `replicas` stays 1. How to run more is [`docs/production.md`](docs/production.md). The worker runs each canned stub once per attempt. A forward failure after completed activities compensates them newest first and ends `COMPENSATED`. A failure with nothing to undo ends `FAILED`. The stubs are still canned JSON.
 
-The design contract is [`docs/architecture.md`](docs/architecture.md). Agent rules are in [`AGENTS.md`](AGENTS.md). The class-by-class path from `POST /api/v1/workflows` is in [`engine/code-flow.md`](engine/code-flow.md).
+The design contract is [`docs/architecture.md`](docs/architecture.md). The production platform (what is built, and the interview design for the rest) is [`docs/production.md`](docs/production.md). Agent rules are in [`AGENTS.md`](AGENTS.md). The class-by-class path from `POST /api/v1/workflows` is in [`engine/code-flow.md`](engine/code-flow.md).
 
 ---
 
@@ -37,59 +37,72 @@ The design contract is [`docs/architecture.md`](docs/architecture.md). Agent rul
 **Prerequisites:** Java 21, Maven 3.9+, Docker.
 
 ```text
+./scripts/generate-dev-certs.sh
 docker compose up -d --build
-# builds the engine and worker images, then starts Postgres, worker Postgres, Kafka, and both processes
+# builds the engine and worker images, then starts Postgres, worker Postgres, Kafka, both processes, and Caddy
 ```
 
-`http://localhost:8080` is the engine. Inside Compose the engine uses `postgres:5432`, the worker uses `worker-postgres:5432`, and both use Kafka at `kafka:19092` (the broker's in-network listener). Host tools use `localhost:5432` for the engine database, `localhost:5433` for the worker database, and `localhost:9092` for Kafka.
+`https://localhost:8443` is the edge. The engine container listens on port 8080 and that port is not published. Inside Compose the engine uses `postgres:5432`, the worker uses `worker-postgres:5432`, and both use Kafka at `kafka:19092` (the broker's in-network listener). Host tools use `localhost:5432` for the engine database, `localhost:5433` for the worker database, and `localhost:9092` for Kafka.
 
-To run the processes on the host instead, start only the infrastructure and point the apps at localhost:
+A volume created before Phase 22 does not have these roles. Drop it once: `docker compose down -v`.
+
+To run the processes on the host instead, start only the infrastructure and point the apps at localhost. Put the Flyway variables on the command. Do not `export` them into a shell you use for `mvn test`.
 
 ```text
 docker compose up -d postgres worker-postgres kafka
+SPRING_FLYWAY_URL=jdbc:postgresql://localhost:5432/workflow \
+SPRING_FLYWAY_USER=workflow_migrator \
+SPRING_FLYWAY_PASSWORD=workflow_migrator \
+WORKFLOW_AUTH_API_KEYS=local-demo-key \
 mvn -pl engine -am spring-boot:run
 # second terminal
+SPRING_FLYWAY_URL=jdbc:postgresql://localhost:5433/worker \
+SPRING_FLYWAY_USER=worker_migrator \
+SPRING_FLYWAY_PASSWORD=worker_migrator \
 mvn -pl worker -am spring-boot:run
 ```
 
-Health:
+The host process listens on `http://localhost:8080`. Compose clients use the proxy.
+
+Health (no token):
 
 ```text
-curl -s http://localhost:8080/actuator/health
+curl -sk https://localhost:8443/actuator/health
 # {"status":"UP"}
 ```
 
-Interactive API docs (Scalar — cleaner than Swagger UI; try-it-out against this process):
+Interactive API docs (Scalar). Try-it-out needs the bearer token. On the host process the same pages are `http://localhost:8080/scalar` and `http://localhost:8080/v3/api-docs`.
 
 ```text
-open http://localhost:8080/scalar
-# OpenAPI JSON: http://localhost:8080/v3/api-docs
+open https://localhost:8443/scalar
 ```
 
-Start an ORDER workflow, then poll until it finishes:
+Start an ORDER workflow, then poll until it finishes. The local demo token is `local-demo-key`.
 
 ```text
-curl -sD - -X POST http://localhost:8080/api/v1/workflows \
+curl -sk -D - -X POST https://localhost:8443/api/v1/workflows \
+  -H 'Authorization: Bearer local-demo-key' \
   -H 'Content-Type: application/json' \
   -d '{"type":"ORDER","idempotencyKey":"order-1001","input":{"customerId":"cust-9","amountCents":4999}}'
 # 201 + Location: /api/v1/workflows/<id>
 # body is PENDING, version=0 — that is admission, not “saga finished”
 
-curl -s http://localhost:8080/api/v1/workflows/<id>
+curl -sk https://localhost:8443/api/v1/workflows/<id> \
+  -H 'Authorization: Bearer local-demo-key'
 # poll until status=COMPLETED
 ```
 
-Compose credentials (local only):
+Compose credentials (local only, not production secrets):
 
-| Setting  | Value    |
-|----------|----------|
-| Host     | localhost |
-| Port     | 5432     |
-| Database | workflow |
-| User     | workflow |
-| Password | workflow |
+| Who | Database | User | Password |
+|---|---|---|---|
+| Engine Flyway | workflow | workflow_migrator | workflow_migrator |
+| Engine process | workflow | workflow_runtime | workflow_runtime |
+| Worker Flyway | worker | worker_migrator | worker_migrator |
+| Worker process | worker | worker_runtime | worker_runtime |
+| Bootstrap superuser | both | postgres | postgres |
 
-The engine listens on **8080**. Actuator exposes **`health` only**.
+The apps do not connect as `postgres`. The API token in Compose is `local-demo-key`. Actuator exposes **`health` only**. Missing or unknown tokens get `401` and `{"error":"Unauthorized"}`.
 
 ---
 
@@ -115,7 +128,7 @@ distributed-workflow-engine/     Maven aggregator; imports Spring Boot 4.1 BOM
   engine-api/                    JDK-only contracts (no Spring, JPA, Jackson, Lombok)
   engine/                        Spring Boot app: HTTP, admission, history, command matching, scanner, poller, JPA
   worker/                        Spring Boot app: ORDER decider, activity stubs, its own Postgres for finished attempts
-  docker-compose.yml             Postgres, worker Postgres, Kafka, engine, worker
+  docker-compose.yml             Postgres, worker Postgres, Kafka, engine, Caddy, worker
   docs/architecture.md           Design contract
   AGENTS.md                      Rules for humans and coding agents
 ```
@@ -223,6 +236,7 @@ Flyway only. `spring.jpa.hibernate.ddl-auto=none`. Migrations:
 - `V5__workflow_event.sql` — Phase 13: the append-only `workflow_event` history.
 - `V6__workflow_tasks.sql` — Phase 14: event `scheduled_event_id`, `payload_json`, `timeout_ms`; instance `last_event_id` and the outstanding workflow task (`workflow_task_scheduled_event_id`, `_attempt`, `_dispatch_at`, `_deadline_at`); step `scheduled_event_id`.
 - `V13__shard_ownership.sql` — Phase 21: `workflow_instance.shard_id`, `workflow_event.owner_id`, and `shard_lease` (owner, epoch, engine-clock `leased_until`).
+- `V14__runtime_role_flyway_history.sql` — Phase 22: revoke `workflow_runtime` on `flyway_schema_history` when that role exists. Roles and default privileges live in the Compose init scripts, not in Flyway.
 
 JSON is `JSONB`. `started_at`, `completed_at`, `created_at`, and `updated_at` are `TIMESTAMPTZ` assigned by PostgreSQL (`now()`). `next_attempt_at` and `deadline_at` are written from the engine `Clock`. Tests must not assert equality with `Instant.now()` from the JVM.
 
@@ -459,9 +473,22 @@ An execution still open from Phase 13 code has no workflow-task history and is n
 
 ## What changed in Phase 21
 
-History appends are fenced by shard. `shard_id` is `floorMod(workflowId.hashCode(), 16)` by default and is stored on the execution. `shard_lease` records the one owner and an epoch. The `shard-lease-` thread renews the lease from the engine clock. A second process uses its own Kafka consumer group, acknowledges results for shards it does not hold, and does not append. Graceful shutdown clears the owner immediately. A crash leaves the row until the lease expires. Compose still starts one engine. `@Version` on the happy path is still 11.
+History appends are fenced by shard. `shard_id` is `floorMod(workflowId.hashCode(), 16)` by default and is stored on the execution. `shard_lease` records the one owner and an epoch. The `shard-lease-` thread renews the lease from the engine clock. A second process uses its own Kafka consumer group, acknowledges results for shards it does not hold, and does not append. Graceful shutdown clears the owner immediately. A crash leaves the row until the lease expires. Compose starts one engine. `@Version` on the happy path is still 11.
 
 Drop the local volume when upgrading (`docker compose down -v`). Rows from before `V13` are not given a real shard id.
+
+---
+
+## What changed in Phase 22
+
+| Area | Before | Phase 22 |
+|---|---|---|
+| `/api/v1/**` | Open on the laptop | Bearer API key. Missing or unknown → `401`. Health stays open. |
+| TLS | Engine published on 8080 | Caddy on `https://127.0.0.1:8443`. Engine port not published. |
+| Database login | One superuser-style app user | Flyway migrator, runtime DML-only. Same split on the worker database. |
+| Namespaces, retention, CI, extra replicas | Roadmap bullets | Design in [`docs/production.md`](docs/production.md). Compose stays one engine. |
+
+`@Version` counts are unchanged (11 / 3 / 11). Drop the local volume when upgrading (`docker compose down -v`).
 
 ---
 
@@ -478,7 +505,7 @@ Since Phase 14 the history in Postgres is the source of truth, and the instance 
 | Processes | Engine JVM + one worker JVM | Optional split into service-owned workers (Phase 8). |
 | Compose | Postgres + Kafka | No five microservices. |
 | Who runs activities | Worker process implements `Activity` from `engine-api` and skips a stored attempt | Stubs still return canned JSON. No card network or stock database. |
-| Engine replicas | Compose runs one engine. A second process appends only for shards it leases (Phase 21). | `replicas > 1` in Compose is Phase 22. |
+| Engine replicas | Compose runs one engine. A second process appends only for shards it leases (Phase 21). | N replicas are a deployment of that lease. See `docs/production.md`. Compose stays at 1. |
 
 ### How a step runs
 
@@ -547,7 +574,7 @@ If a sentence in this README and [`docs/architecture.md`](docs/architecture.md) 
 
 ## HTTP contract
 
-Base path `/api/v1`. JSON. No auth (localhost).
+Base path `/api/v1`. JSON. Bearer token required (`Authorization: Bearer`). `/actuator/health` is open.
 
 | Method | Path | Result |
 |---|---|---|
@@ -570,7 +597,7 @@ Request:
 
 `201` body: `status=PENDING`, `version=0`, `currentStep=null`, five `PENDING` steps, `output=null`. That is **not** terminal.
 
-Statuses: `400` validation, `404` unknown id, `413` payload too large, `503` when the database is unreachable on the **request** thread or this process holds no shard for a new key, `500` unexpected request-thread failure (generic body, no SQL). An existing idempotency key is still `200`. Executor-thread failures are not HTTP 500.
+Statuses: `401` missing or unknown bearer token, `400` validation, `404` unknown id, `413` payload too large, `503` when the database is unreachable on the **request** thread or this process holds no shard for a new key, `500` unexpected request-thread failure (generic body, no SQL, no credential). An existing idempotency key is still `200`. Executor-thread failures are not HTTP 500.
 
 ---
 
@@ -580,9 +607,11 @@ Statuses: `400` validation, `404` unknown id, `413` payload too large, `503` whe
 
 ```yaml
 server.port: 8080
-spring.datasource: jdbc:postgresql://localhost:5432/workflow
+spring.datasource: jdbc:postgresql://localhost:5432/workflow as workflow_runtime
 spring.jpa.hibernate.ddl-auto: none
 spring.flyway.enabled: true
+# SPRING_FLYWAY_USER=workflow_migrator when running against Compose Postgres
+workflow.auth.api-keys: ${WORKFLOW_AUTH_API_KEYS:}  # empty refuses startup
 management.endpoints.web.exposure.include: health
 workflow.recovery.enabled: true
 workflow.recovery.interval-ms: 2000
@@ -618,7 +647,10 @@ Testcontainers starts its own `postgres:16`. You do not need Compose for tests.
 
 | Class | What it proves |
 |---|---|
-| `WorkflowApiTest` | HTTP admit snapshot, poll to terminal, idempotency, `failAt`, 400/404/413, Scalar UI |
+| `WorkflowApiTest` | HTTP admit snapshot, poll to terminal, idempotency, `failAt`, 400/401/404/413, health open, Scalar UI |
+| `ApiKeyAuthFilterTest` | Bearer prefix match, generic 401/403 bodies, credential absent from the log |
+| `RuntimeRolePrivilegeTest` | Flyway as `workflow_migrator`; `workflow_runtime` cannot `CREATE TABLE` |
+| `WorkerRuntimeRolePrivilegeTest` | Same split on the worker database |
 | `WorkflowExecutionTest` | Version 11, recorded history, `failAt`, concurrent admit, blocked-stub admit snapshot, replay of every accepted task reproduces the appended commands |
 | `WorkflowTaskTest` | Non-deterministic command fails the task and appends nothing; stale completions discarded; worker failure and bad command retried; follow-up task |
 | `CommandMatcherTest` | Match-or-extend rule without Spring |
@@ -660,7 +692,7 @@ Manual leftover checks (SQL plant + restart) are described in the Phase 2 PR dis
 | 19 | Planned | Child workflows and continue-as-new. |
 | 20 | Planned | Visibility: list and search fed from history. |
 | 21 | Done | Shard ownership: one history owner per execution. Compose stays one engine replica. |
-| 22 | Planned | Production platform: auth, TLS, namespaces, retention, CI. |
+| 22 | Done for auth, TLS, and DB roles | Namespaces, retention, extra replicas, and CI are design-only in `docs/production.md`. |
 | 23 | Planned | Cancellation, termination, activity heartbeats, per-activity retry policy. |
 
-Do not set Compose `replicas` above 1. Phase 21 is the ownership rule; Phase 22 is the multi-replica deployment story.
+Do not set Compose `replicas` above 1. Phase 21 is the ownership rule. Phase 22 documents how to run more than one process and leaves the laptop file at one.

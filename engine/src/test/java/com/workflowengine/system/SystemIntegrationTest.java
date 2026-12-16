@@ -4,6 +4,7 @@ import com.workflowengine.WorkflowEngineApplication;
 import com.workflowengine.runtime.TimeoutPoller;
 import com.workflowengine.support.AdjustableClock;
 import com.workflowengine.support.KafkaWorkers;
+import com.workflowengine.support.TestCredentials;
 import com.workflowengine.worker.activity.ActivityBlockHook;
 import com.workflowengine.worker.activity.CreateOrderActivity;
 import com.workflowengine.worker.activity.ReserveInventoryActivity;
@@ -40,9 +41,11 @@ import static org.assertj.core.api.Assertions.assertThat;
  * End-to-end checks for the behavior implemented through Phase 14: every
  * ORDER decision is a workflow task the worker answers by replaying history.
  *
- * <p>The client is {@link HttpClient}. The engine is a real web process.
- * Postgres and Kafka are Testcontainers. The worker is the production
- * process. Tests poll {@code GET}; they do not pass {@code ?wait=}.
+ * <p>The client is {@link HttpClient} and sends
+ * {@link com.workflowengine.support.TestCredentials#AUTHORIZATION} on
+ * {@code /api/v1}. The engine is a real web process. Postgres and Kafka are
+ * Testcontainers. The worker is the production process. Tests poll {@code GET};
+ * they do not pass {@code ?wait=}. Health stays unauthenticated.
  */
 class SystemIntegrationTest {
 
@@ -286,6 +289,16 @@ class SystemIntegrationTest {
         HttpResponse<String> health = getRaw("/actuator/health");
         assertThat(health.statusCode()).isEqualTo(200);
         assertThat(JSON.readTree(health.body()).path("status").asString()).isEqualTo("UP");
+
+        HttpRequest anonymous = HttpRequest.newBuilder(URI.create(baseUrl + "/api/v1/workflows"))
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(
+                        orderBody("sys-no-auth-" + UUID.randomUUID(), "{\"customerId\":\"cust-9\"}")))
+                .build();
+        HttpResponse<String> denied = HTTP.send(anonymous, HttpResponse.BodyHandlers.ofString());
+        assertThat(denied.statusCode()).isEqualTo(401);
+        assertThat(denied.body()).isEqualTo("{\"error\":\"Unauthorized\"}");
+        assertThat(denied.headers().firstValue("WWW-Authenticate").orElseThrow()).isEqualTo("Bearer");
     }
 
     @Test
@@ -369,6 +382,7 @@ class SystemIntegrationTest {
     private HttpResponse<String> post(String body) throws Exception {
         HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + "/api/v1/workflows"))
                 .header("Content-Type", "application/json")
+                .header("Authorization", TestCredentials.AUTHORIZATION)
                 .POST(HttpRequest.BodyPublishers.ofString(body))
                 .build();
         return HTTP.send(request, HttpResponse.BodyHandlers.ofString());
@@ -381,8 +395,11 @@ class SystemIntegrationTest {
     }
 
     private HttpResponse<String> getRaw(String path) throws Exception {
-        HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + path)).GET().build();
-        return HTTP.send(request, HttpResponse.BodyHandlers.ofString());
+        HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(baseUrl + path)).GET();
+        if (path.startsWith("/api/")) {
+            request.header("Authorization", TestCredentials.AUTHORIZATION);
+        }
+        return HTTP.send(request.build(), HttpResponse.BodyHandlers.ofString());
     }
 
     private JsonNode poll(UUID id) throws Exception {

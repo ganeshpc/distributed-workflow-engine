@@ -27,5 +27,13 @@ public enum WorkflowCommandType {
      * Close the execution as failed. Recorded as
      * {@link HistoryEventType#WORKFLOW_FAILED}. Must be the last command.
      */
-    FAIL_WORKFLOW
+    FAIL_WORKFLOW,
+
+    /**
+     * Record a version marker. Recorded as
+     * {@link HistoryEventType#MARKER_RECORDED}. Does not close the execution
+     * and does not schedule work. Phase 18 uses it so changed workflow code
+     * can take a new branch without rewriting events already stored.
+     */
+    RECORD_MARKER
 }

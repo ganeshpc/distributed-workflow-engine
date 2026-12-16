@@ -77,7 +77,7 @@ public class WorkflowTaskListener {
             groupId = "${workflow.worker.workflow-task-consumer-group:workflow-worker-workflow-tasks}"
     )
     public void onWorkflowTask(WorkflowTask task) {
-        WorkflowTaskBlockHook.honor();
+        WorkflowTaskBlockHook.honor(task.workflowType());
         WorkflowTaskCompletion completion = decide(task);
         publish(completion);
         log.info("workflow task decided workflowId={} type={} eventId={} attempt={} commands={} failure={}",

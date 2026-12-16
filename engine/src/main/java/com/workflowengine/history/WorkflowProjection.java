@@ -49,6 +49,11 @@ import java.util.UUID;
  *   instance {@code FAILED}, or {@code COMPENSATED} when the execution scheduled
  *   at least one compensation and every compensation row is {@code COMPLETED};
  *   {@code output_json} is null and {@code error} is the command's error.</li>
+ *   <li>Phase 19: {@code WORKFLOW_ADMITTED} copies a parent and a continued-from
+ *   run onto the row when the event carries them. {@code CHILD_WORKFLOW_STARTED}
+ *   moves a {@code PENDING} instance to {@code RUNNING}. {@code WORKFLOW_CONTINUED_AS_NEW}
+ *   sets {@code CONTINUED_AS_NEW}, stores the next run id, and clears the
+ *   outstanding task. Child result events do not change the parent's status.</li>
  * </ul>
  *
  * <p>Concurrency: callers hold the instance row lock
@@ -126,7 +131,15 @@ public class WorkflowProjection {
             Instant databaseNow
     ) {
         return switch (event.type()) {
-            case WORKFLOW_ADMITTED -> null;
+            case WORKFLOW_ADMITTED -> {
+                if (event.parentWorkflowId() != null) {
+                    instance.setParentWorkflowId(event.parentWorkflowId());
+                }
+                if (event.relatedWorkflowId() != null) {
+                    instance.setContinuedFromWorkflowId(event.relatedWorkflowId());
+                }
+                yield null;
+            }
             case WORKFLOW_TASK_SCHEDULED -> {
                 scheduleWorkflowTask(instance, eventId, event.attempt());
                 yield null;
@@ -149,6 +162,21 @@ public class WorkflowProjection {
                 instance.setStatus(compensated(instance) ? WorkflowStatus.COMPENSATED : WorkflowStatus.FAILED);
                 instance.setOutputJson(null);
                 instance.setError(event.error());
+                clearWorkflowTask(instance);
+                yield null;
+            }
+            case CHILD_WORKFLOW_STARTED -> {
+                if (instance.getStatus() == WorkflowStatus.PENDING) {
+                    instance.setStatus(WorkflowStatus.RUNNING);
+                }
+                yield null;
+            }
+            case CHILD_WORKFLOW_COMPLETED, CHILD_WORKFLOW_FAILED -> null;
+            case WORKFLOW_CONTINUED_AS_NEW -> {
+                instance.setStatus(WorkflowStatus.CONTINUED_AS_NEW);
+                instance.setOutputJson(null);
+                instance.setError(null);
+                instance.setContinuedWorkflowId(event.relatedWorkflowId());
                 clearWorkflowTask(instance);
                 yield null;
             }

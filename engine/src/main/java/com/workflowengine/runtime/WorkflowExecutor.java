@@ -58,6 +58,11 @@ import java.util.concurrent.ConcurrentHashMap;
  *   {@code ACTIVITY_TIMED_OUT} for a due activity deadline and
  *   {@code WORKFLOW_TASK_TIMED_OUT} plus a retry for a due workflow-task
  *   deadline.</li>
+ *   <li><strong>Child and continue-as-new</strong> (Phase 19): accepting
+ *   {@code START_CHILD_WORKFLOW} or {@code CONTINUE_AS_NEW} admits the new run
+ *   through {@link LinkedExecutions} in the same transaction. Closing a child
+ *   appends the parent's result in that same transaction. The smaller run id
+ *   is locked first.</li>
  * </ul>
  *
  * <p><strong>Commit-before-publish</strong>: every transaction commits before
@@ -102,6 +107,7 @@ public class WorkflowExecutor {
     private final TransactionTemplate tx;
     private final EntityManager entityManager;
     private final WorkflowHistory history;
+    private final LinkedExecutions linked;
     private final Clock clock;
 
     /**
@@ -133,6 +139,7 @@ public class WorkflowExecutor {
      * @param transactionManager source of the per-unit transactions
      * @param entityManager row lock on the instance
      * @param history appends events and applies them to the projection
+     * @param linked admits a child or a continued run inside this class's transactions
      * @param clock engine clock for activity and workflow-task deadlines
      * @param republishAfterMs minimum spacing, in milliseconds, between two
      * republishes of the same activity attempt by this process; 0 or less means
@@ -144,6 +151,7 @@ public class WorkflowExecutor {
             PlatformTransactionManager transactionManager,
             EntityManager entityManager,
             WorkflowHistory history,
+            LinkedExecutions linked,
             Clock clock,
             @Value("${workflow.dispatch.republish-after-ms:30000}") long republishAfterMs
     ) {
@@ -152,6 +160,7 @@ public class WorkflowExecutor {
         this.tx = new TransactionTemplate(transactionManager);
         this.entityManager = entityManager;
         this.history = history;
+        this.linked = linked;
         this.clock = clock;
         this.republishAfter = Duration.ofMillis(Math.max(republishAfterMs, 0));
     }
@@ -254,10 +263,11 @@ public class WorkflowExecutor {
      * @return tasks to publish after commit; never null
      */
     private Dispatch applyWorkflowTaskCompletion(WorkflowTaskCompletion completion) {
-        WorkflowInstanceEntity instance = lockOpen(completion.workflowId());
-        if (instance == null) {
+        LockedExecution locked = lockForDecision(completion.workflowId());
+        if (locked == null) {
             return Dispatch.NONE;
         }
+        WorkflowInstanceEntity instance = locked.self();
         if (!Objects.equals(instance.getWorkflowTaskScheduledEventId(), completion.scheduledEventId())
                 || instance.getWorkflowTaskAttempt() != completion.attempt()) {
             log.info("workflow task result discarded workflowId={} type={} eventId={} attempt={} status={} "
@@ -277,12 +287,20 @@ public class WorkflowExecutor {
             return failWorkflowTask(instance, completion, rejected.cause(), rejected.detail(), databaseNow);
         }
         List<WorkflowCommand> newCommands = ((CommandMatcher.Accepted) outcome).newCommands();
+        for (WorkflowCommand command : newCommands) {
+            String reason = linked.rejectReason(command);
+            if (reason != null) {
+                return failWorkflowTask(instance, completion, CommandMatcher.BAD_COMMAND, reason, databaseNow);
+            }
+        }
 
         history.append(instance,
                 NewHistoryEvent.workflowTaskCompleted(completion.scheduledEventId(), completion.attempt()),
                 databaseNow);
         List<ActivityContext> activities = new ArrayList<>();
-        for (WorkflowCommand command : newCommands) {
+        List<UUID> publish = new ArrayList<>();
+        for (int i = 0; i < newCommands.size(); i++) {
+            WorkflowCommand command = newCommands.get(i);
             switch (command.type()) {
                 case SCHEDULE_ACTIVITY -> {
                     String name = command.scheduleActivity().activityName();
@@ -298,18 +316,29 @@ public class WorkflowExecutor {
                         NewHistoryEvent.workflowCompleted(command.completeWorkflow().resultJson()), databaseNow);
                 case FAIL_WORKFLOW -> history.append(instance,
                         NewHistoryEvent.workflowFailed(command.failWorkflow().error()), databaseNow);
+                case START_CHILD_WORKFLOW -> publish.add(linked.startChild(
+                        instance, command.startChild(), completion.scheduledEventId(), i, databaseNow));
+                case CONTINUE_AS_NEW -> publish.add(linked.continueAsNew(
+                        instance, command.continueAsNew().inputJson(), databaseNow));
             }
         }
         boolean followUp = open(instance) && hasUnseenResults(recorded, completion.scheduledEventId());
         if (followUp) {
             history.append(instance, NewHistoryEvent.workflowTaskScheduled(1), databaseNow);
+            publish.add(instance.getId());
+        }
+        if (!open(instance)) {
+            UUID woken = linked.notifyParent(instance, locked.parent(), databaseNow);
+            if (woken != null) {
+                publish.add(woken);
+            }
         }
         log.info("workflow task completed workflowId={} type={} eventId={} attempt={} newCommands={} status={} "
                         + "version={}",
                 instance.getId(), instance.getType(), completion.scheduledEventId(), completion.attempt(),
                 newCommands.size(), instance.getStatus(), committedVersion(instance));
         logIfClosed(instance);
-        return new Dispatch(activities, followUp, !open(instance));
+        return new Dispatch(activities, publish, !open(instance));
     }
 
     /**
@@ -337,7 +366,7 @@ public class WorkflowExecutor {
                         + "version={}",
                 instance.getId(), instance.getType(), completion.scheduledEventId(), completion.attempt(),
                 cause, detail, instance.getStatus(), committedVersion(instance));
-        return new Dispatch(List.of(), true, false);
+        return tasks(instance.getId());
     }
 
     /**
@@ -369,7 +398,7 @@ public class WorkflowExecutor {
         log.info("activity {} workflowId={} type={} step={} attempt={} status={} version={}",
                 completion.success() ? "completed" : "failed", instance.getId(), instance.getType(),
                 step.getName(), step.getAttempt(), instance.getStatus(), committedVersion(instance));
-        return new Dispatch(List.of(), scheduled, false);
+        return scheduled ? tasks(instance.getId()) : Dispatch.NONE;
     }
 
     /**
@@ -408,9 +437,9 @@ public class WorkflowExecutor {
             log.warn("workflow task timed out workflowId={} type={} eventId={} attempt={} status={} version={}",
                     instance.getId(), instance.getType(), scheduledEventId, attempt,
                     instance.getStatus(), committedVersion(instance));
-            return new Dispatch(List.of(), true, false);
+            return tasks(instance.getId());
         }
-        return new Dispatch(List.of(), scheduleWorkflowTaskIfIdle(instance, databaseNow), false);
+        return scheduleWorkflowTaskIfIdle(instance, databaseNow) ? tasks(instance.getId()) : Dispatch.NONE;
     }
 
     /**
@@ -454,12 +483,12 @@ public class WorkflowExecutor {
                         workflowId, task.stepName(), ex);
             }
         }
-        if (dispatch.workflowTask()) {
+        for (UUID id : dispatch.workflowTasks()) {
             try {
-                dispatchWorkflowTask(workflowId, false);
+                dispatchWorkflowTask(id, false);
             } catch (RuntimeException ex) {
                 log.error("executor infrastructure failure workflowId={} reason=workflow_task_publish",
-                        workflowId, ex);
+                        id, ex);
             }
         }
     }
@@ -582,7 +611,45 @@ public class WorkflowExecutor {
                 .filter(event -> event.eventId() > scheduledEventId)
                 .anyMatch(event -> event.eventType() == HistoryEventType.ACTIVITY_COMPLETED
                         || event.eventType() == HistoryEventType.ACTIVITY_FAILED
-                        || event.eventType() == HistoryEventType.ACTIVITY_TIMED_OUT);
+                        || event.eventType() == HistoryEventType.ACTIVITY_TIMED_OUT
+                        || event.eventType() == HistoryEventType.CHILD_WORKFLOW_COMPLETED
+                        || event.eventType() == HistoryEventType.CHILD_WORKFLOW_FAILED);
+    }
+
+    /**
+     * Locks {@code workflowId} and, when it has a parent, that parent too, smaller
+     * id first. A child close and a parent decision then cannot deadlock.
+     *
+     * <p>The parent link does not change after insert, so reading it and then
+     * locking in id order is safe. A missing or closed execution locks nothing
+     * further and returns null, which appends nothing.
+     *
+     * @param workflowId execution whose decision is being applied
+     * @return the locked rows, or null when missing or closed
+     */
+    private LockedExecution lockForDecision(UUID workflowId) {
+        WorkflowInstanceEntity self = entityManager.find(WorkflowInstanceEntity.class, workflowId);
+        if (self == null) {
+            log.error("executor infrastructure failure workflowId={} reason=not_found", workflowId);
+            return null;
+        }
+        UUID parentId = self.getParentWorkflowId();
+        WorkflowInstanceEntity parent = null;
+        if (parentId != null && parentId.compareTo(workflowId) < 0) {
+            parent = entityManager.find(
+                    WorkflowInstanceEntity.class, parentId, LockModeType.PESSIMISTIC_WRITE);
+        }
+        entityManager.lock(self, LockModeType.PESSIMISTIC_WRITE);
+        if (parentId != null && parent == null) {
+            parent = entityManager.find(
+                    WorkflowInstanceEntity.class, parentId, LockModeType.PESSIMISTIC_WRITE);
+        }
+        if (!open(self)) {
+            log.info("write skipped workflowId={} type={} status={} version={} reason=closed",
+                    workflowId, self.getType(), self.getStatus(), self.getVersion());
+            return null;
+        }
+        return new LockedExecution(self, parent);
     }
 
     /**
@@ -665,15 +732,34 @@ public class WorkflowExecutor {
     }
 
     /**
+     * A workflow task for {@code workflowId}, and no activity tasks.
+     *
+     * @param workflowId execution whose outstanding task should be published
+     * @return dispatch of that one task
+     */
+    private static Dispatch tasks(UUID workflowId) {
+        return new Dispatch(List.of(), List.of(workflowId), false);
+    }
+
+    /**
+     * The execution locked for a decision, plus its parent when it has one.
+     *
+     * @param self the execution the completion named; locked
+     * @param parent its parent, locked, or null when this run is not a child
+     */
+    private record LockedExecution(WorkflowInstanceEntity self, WorkflowInstanceEntity parent) {
+    }
+
+    /**
      * What a committed transaction asks to publish.
      *
      * @param activities activity tasks for newly scheduled activities
-     * @param workflowTask whether a workflow task was scheduled
-     * @param closed whether the execution closed in this transaction
+     * @param workflowTasks executions whose outstanding workflow task should be published
+     * @param closed whether {@code workflowId} passed to {@link #afterCommit} closed
      */
-    private record Dispatch(List<ActivityContext> activities, boolean workflowTask, boolean closed) {
+    private record Dispatch(List<ActivityContext> activities, List<UUID> workflowTasks, boolean closed) {
 
         /** Nothing to publish. */
-        static final Dispatch NONE = new Dispatch(List.of(), false, false);
+        static final Dispatch NONE = new Dispatch(List.of(), List.of(), false);
     }
 }

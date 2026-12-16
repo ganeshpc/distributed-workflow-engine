@@ -30,7 +30,11 @@ Honesty labels used in `docs/architecture.md`:
 - **Planned** — later increment. Do not start unless the user asked for that phase.
 - **Theoretical** — discussed, and not part of the Temporal-clone destination unless a later revision promotes it.
 
-Current code is Phase 16: history in `workflow_event` is the source of truth, and `workflow_instance` / `workflow_step` are a projection that `WorkflowProjection` updates in the same transaction as each event. The engine schedules a workflow task (`workflow.tasks`). The worker replays the ORDER saga as the Java function `OrderWorkflowImpl` on a `workflow-sdk-` thread (pool of 8). Activity calls park until the recorded result is applied, or stop at the first command history does not contain yet. The worker returns every command (`workflow.task.results`). `CommandMatcher` appends only commands that match or extend recorded history. A mismatch appends `WORKFLOW_TASK_FAILED` (`NON_DETERMINISTIC`) and a retry, and nothing for the commands. An exception that is not `ActivityFailure` or `WorkflowFailure` fails the workflow task (`WORKER_FAILURE`) and does not close the execution. Activities still use `activity.tasks` / `activity.results`, and the worker still stores a finished attempt so a redelivery of the same `(workflowId, step, attempt)` publishes the stored result. Compensation is a try/catch in `OrderWorkflowImpl`. `FAILED`, `COMPENSATED`, and `COMPLETED` are not retried. `RecoveryScanner` republishes the outstanding workflow task from history, and `TimeoutPoller` times out activities and workflow tasks. There is no sticky workflow cache (Phase 15). The next clone phases are Phase 15 (matching) and Phase 17 (timers, signals, queries) when that phase is requested. Phases 8 and 9 are not planned (Phase 15 and Phase 21 replace them). Phases 10 and 12 are withdrawn. Phase 23 (cancellation, termination, activity heartbeats, and activity retry policy) was added to the roadmap after Phase 22. Do not scaffold signals, timer steps, a second worker, task queues, task tokens, or a designer until the phase that owns them.
+Current code is Phase 19: history in `workflow_event` is the source of truth, and `workflow_instance` / `workflow_step` are a projection that `WorkflowProjection` updates in the same transaction as each event. The engine schedules a workflow task (`workflow.tasks`). The worker replays the ORDER saga as the Java function `OrderWorkflowImpl` on a `workflow-sdk-` thread (pool of 8). Activity calls park until the recorded result is applied, or stop at the first command history does not contain yet. The worker returns every command (`workflow.task.results`). `CommandMatcher` appends only commands that match or extend recorded history. A mismatch appends `WORKFLOW_TASK_FAILED` (`NON_DETERMINISTIC`) and a retry, and nothing for the commands. An exception that is not `ActivityFailure`, `ChildWorkflowFailure`, `WorkflowFailure`, or `ContinueAsNew` fails the workflow task (`WORKER_FAILURE`) and does not close the execution. Activities still use `activity.tasks` / `activity.results`, and the worker still stores a finished attempt so a redelivery of the same `(workflowId, step, attempt)` publishes the stored result. Compensation is a try/catch in `OrderWorkflowImpl`. `FAILED`, `COMPENSATED`, `COMPLETED`, and `CONTINUED_AS_NEW` are not retried. `RecoveryScanner` republishes the outstanding workflow task from history, and `TimeoutPoller` times out activities and workflow tasks. There is no sticky workflow cache (Phase 15).
+
+Phase 19: a child workflow is a new run. `Workflow.executeChild` parks on `START_CHILD_WORKFLOW`. `LinkedExecutions` writes `CHILD_WORKFLOW_STARTED` and admits the child in the same Postgres transaction (not XA). The smaller run id is locked first when a child close also updates the parent. Parent close policy is abandon. Continue-as-new closes the run as `CONTINUED_AS_NEW` and admits a new run id in that same transaction; `lineage_id` ties the chain, and `GET /api/v1/workflows/{id}` returns that run only (`continuedWorkflowId` / `continuedFromWorkflowId`). Schema is `V11__child_and_continue_as_new.sql`. Probe types `PARENT_CHILD`, `CHILD_ECHO`, and `CONTINUE_RUN` exist only on the `test` profile. ORDER terminal versions stay 11 / 3 / 11.
+
+The next clone phases are Phase 15 (matching) and Phase 17 (timers, signals, queries) when that phase is requested. Phases 8 and 9 are not planned (Phase 15 and Phase 21 replace them). Phases 10 and 12 are withdrawn. Phase 23 (cancellation, termination, activity heartbeats, and activity retry policy) was added to the roadmap after Phase 22. Do not scaffold signals, timer steps, a second worker, task queues, task tokens, or a designer until the phase that owns them.
 
 
 ---
@@ -73,7 +77,7 @@ A worker module depends on `engine-api` and `workflow-sdk`, never on `engine`. T
 
 ### `workflow-sdk` (`com.workflowengine.sdk`)
 
-The Phase 16 replay runtime. Workflow code calls `Workflow.newActivityStub`. `WorkflowRuntime.decide` runs the workflow function on a `workflow-sdk-` thread and returns `WorkflowCommand`s. `ActivityFailure` is a recorded activity failure the function may catch. `WorkflowFailure` closes the execution. Any other exception is a worker failure. `WorkflowReplayer` replays a JSON history and throws `NonDeterministicWorkflowException` when the commands are not exactly the recorded ones. Do not add clocks, random values, or I/O on the workflow-thread types. The pool size is `WorkflowRuntime.MAX_WORKFLOW_THREADS` (8). Timers, signals, queries, versioning, child workflows, and cancellation are later phases; add them as further commands that park the same way, and do not implement them early.
+The Phase 16 replay runtime. Workflow code calls `Workflow.newActivityStub`, and since Phase 19 `Workflow.executeChild` and `Workflow.continueAsNew`. `WorkflowRuntime.decide` runs the workflow function on a `workflow-sdk-` thread and returns `WorkflowCommand`s. `ActivityFailure` is a recorded activity failure the function may catch. `ChildWorkflowFailure` is a recorded child failure the parent may catch. `WorkflowFailure` closes the execution. `ContinueAsNew` is an `Error` that closes the run and carries the next run's input. Any other exception is a worker failure. `WorkflowReplayer` replays a JSON history and throws `NonDeterministicWorkflowException` when the commands are not exactly the recorded ones. Do not add clocks, random values, or I/O on the workflow-thread types. The pool size is `WorkflowRuntime.MAX_WORKFLOW_THREADS` (8). Timers, signals, queries, versioning, and cancellation are later phases; add them as further commands that park the same way, and do not implement them early. Do not call `UUID.randomUUID` for a child id.
 
 ### `engine` package map
 
@@ -145,7 +149,7 @@ On process death the **recovery scanner** reads history and republishes. Idempot
 | Outstanding workflow task past its deadline | `TimeoutPoller` appends `WORKFLOW_TASK_TIMED_OUT` and a retry with the next attempt. |
 | Step `RUNNING`, deadline still in the future, `next_attempt_at` due | Republish that activity at the same `attempt`. Do not invoke inside the engine. |
 | Step `RUNNING`, `deadline_at` due | Append `ACTIVITY_TIMED_OUT`, error `TIMED_OUT`. Do not increment `attempt`. Do not invoke. The decider decides what follows. |
-| Instance `FAILED` / `COMPENSATED` / `COMPLETED` | Leave terminal. Do not retry. There is no `TIMED_OUT` enum value. |
+| Instance `FAILED` / `COMPENSATED` / `COMPLETED` / `CONTINUED_AS_NEW` | Leave terminal. Do not retry. There is no `TIMED_OUT` enum value. |
 | Open execution with no workflow-task history (admitted by Phase 13 code) | Skip with WARN. |
 
 ### Timeouts (Phase 3, Phase 14)
@@ -272,7 +276,7 @@ A new module follows this table on the day it is created. `engine-api` is the ex
 - Packages: `com.workflowengine.{layer}`.
 - HTTP records in `web`: `StartWorkflowRequest`, `WorkflowResponse`, `StepResponse`, `ErrorResponse`.
 - Domain snapshots in `engine-api`: `WorkflowSnapshot`, `StepSnapshot`.
-- Status enums: `PENDING`, `RUNNING`, `COMPLETED`, `FAILED`, plus instance `COMPENSATING` / `COMPENSATED` and forward-step `COMPENSATED`.
+- Status enums: `PENDING`, `RUNNING`, `COMPLETED`, `FAILED`, plus instance `COMPENSATING` / `COMPENSATED` and forward-step `COMPENSATED`. Phase 19 adds instance `CONTINUED_AS_NEW`.
 - Step names and workflow type `ORDER` are identifiers; do not rename them without a `definition_version` policy.
 
 ### Imports and dependencies
@@ -330,6 +334,7 @@ When a type or package introduces a project concept, the Javadoc (type, `package
 | Admit snapshot vs polled `GET` | `WorkflowController`, `AdmissionResult` |
 | Engine metadata consistency vs business saga eventual consistency | `docs/architecture.md` and engine `package-info` / application types as touched |
 | Workflow function, activity stub, replay park | `com.workflowengine.sdk` package-info, `Workflow`, `WorkflowRuntime` |
+| Child workflow, continue-as-new, abandon | `LinkedExecutions`, `Workflow.executeChild`, `Workflow.continueAsNew` |
 
 When you add a new concept (retry policy, `next_attempt_at`, outbox, compensation, `SKIP LOCKED`, …), define it in Javadoc at the first type that implements it, not only in the design doc.
 
@@ -414,6 +419,7 @@ No Prometheus, Jaeger, ELK, or Zipkin in Compose until Phase 11.
 - Activity idempotency: after the worker has committed the attempt, a second delivery of the same task does not increment the stub counter and publishes the stored result. Prove it with Testcontainers Kafka, including a new worker process against the same worker database.
 - Timeout: move the engine `Clock` (do not `Thread.sleep` for the deadline). An in-flight step past `deadline_at` becomes `FAILED` with error `TIMED_OUT` and a late success must not overwrite it. A restarted process past `deadline_at` must not invoke again. An unanswered workflow task past its deadline is retried with the next attempt and the late answer appends nothing.
 - Workflow tasks: a non-deterministic command fails the task and appends no command event; replaying each recorded prefix through the decider must reproduce the appended commands; a workflow task lost before publish is recovered by a restarted engine. `WorkflowReplayer` must reproduce a recorded ORDER history resource exactly, and a workflow that schedules a different activity first must fail with `NON_DETERMINISTIC`. An unexpected exception in the workflow function fails the task and leaves the execution open.
+- Child workflows and continue-as-new: a parent receives the child's result and both histories link; a child failure is catchable; a restart after the child exists leaves exactly one child; five continue-as-new steps produce six runs whose histories stay short; a recorded parent history with a child replays to the same commands.
 - Concurrent admit with the same key: one instance, one executor submit. Test the unique-violation path, not only sequential SELECT-then-INSERT.
 - Idempotent `200` must not submit a second executor.
 - HTTP: unknown type / missing key → `400`; unknown id → `404`; body `> 64 KB` → `413`.

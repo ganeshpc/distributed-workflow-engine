@@ -137,7 +137,8 @@ class ReplayModelTest {
         history.add(completed(5, "step", 4, "\"ok\""));
         history.add(workflowTask(6));
         history.add(taskCompleted(7, 6));
-        history.add(new HistoryEvent(8, HistoryEventType.WORKFLOW_COMPLETED, null, null, null, "\"ok\"", null, null));
+        history.add(new HistoryEvent(8, HistoryEventType.WORKFLOW_COMPLETED, null, null, null, "\"ok\"", null, null,
+                null, null, null));
         WorkflowTask recorded = task(history);
 
         WorkflowRuntime.Decision decision = WorkflowRuntime.decide(Swapped.class, recorded);
@@ -199,27 +200,27 @@ class ReplayModelTest {
     }
 
     private static HistoryEvent admitted() {
-        return new HistoryEvent(1, HistoryEventType.WORKFLOW_ADMITTED, null, null, null, "{}", null, null);
+        return new HistoryEvent(1, HistoryEventType.WORKFLOW_ADMITTED, null, null, null, "{}", null, null, null, null, null);
     }
 
     private static HistoryEvent workflowTask(long id) {
-        return new HistoryEvent(id, HistoryEventType.WORKFLOW_TASK_SCHEDULED, null, null, 1, null, null, null);
+        return new HistoryEvent(id, HistoryEventType.WORKFLOW_TASK_SCHEDULED, null, null, 1, null, null, null, null, null, null);
     }
 
     private static HistoryEvent taskCompleted(long id, long scheduled) {
-        return new HistoryEvent(id, HistoryEventType.WORKFLOW_TASK_COMPLETED, null, scheduled, 1, null, null, null);
+        return new HistoryEvent(id, HistoryEventType.WORKFLOW_TASK_COMPLETED, null, scheduled, 1, null, null, null, null, null, null);
     }
 
     private static HistoryEvent scheduled(long id, String activity) {
-        return new HistoryEvent(id, HistoryEventType.ACTIVITY_SCHEDULED, activity, null, 1, null, null, 1_000L);
+        return new HistoryEvent(id, HistoryEventType.ACTIVITY_SCHEDULED, activity, null, 1, null, null, 1_000L, null, null, null);
     }
 
     private static HistoryEvent completed(long id, String activity, long scheduled, String output) {
-        return new HistoryEvent(id, HistoryEventType.ACTIVITY_COMPLETED, activity, scheduled, 1, output, null, null);
+        return new HistoryEvent(id, HistoryEventType.ACTIVITY_COMPLETED, activity, scheduled, 1, output, null, null, null, null, null);
     }
 
     private static HistoryEvent failed(long id, String activity, long scheduled, String error) {
-        return new HistoryEvent(id, HistoryEventType.ACTIVITY_FAILED, activity, scheduled, 1, null, error, null);
+        return new HistoryEvent(id, HistoryEventType.ACTIVITY_FAILED, activity, scheduled, 1, null, error, null, null, null, null);
     }
 
     /** Activity contract for the replay tests. */

@@ -14,7 +14,9 @@
  * {@link com.workflowengine.worker.workflow.OrderWorkflowDecider} is a thin
  * adapter: {@link com.workflowengine.worker.workflow.OrderWorkflowImpl} is the
  * saga, on a workflow-sdk thread, and compensation is a try/catch in that
- * function. Activities still run through
+ * function. Phase 19 probe functions ({@code PARENT_CHILD}, {@code CHILD_ECHO},
+ * {@code CONTINUE_RUN}) are registered only on the {@code test} profile.
+ * Activities still run through
  * {@link com.workflowengine.worker.TaskListener}; the workflow function never
  * executes them.
  */

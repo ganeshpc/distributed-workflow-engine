@@ -11,8 +11,11 @@ import com.workflowengine.api.workflow.HistoryEventType;
 import com.workflowengine.api.workflow.WorkflowCommand;
 import com.workflowengine.api.workflow.WorkflowTask;
 import com.workflowengine.api.workflow.WorkflowTaskCompletion;
+import com.workflowengine.application.WorkflowClosedException;
+import com.workflowengine.application.WorkflowNotFoundException;
 import com.workflowengine.domain.WorkflowDefinitionRegistry;
 import com.workflowengine.history.NewHistoryEvent;
+import com.workflowengine.history.WorkflowEventEntity;
 import com.workflowengine.history.WorkflowHistory;
 import com.workflowengine.matching.TaskAttemptEntity;
 import com.workflowengine.matching.TaskAttempts;
@@ -22,6 +25,9 @@ import com.workflowengine.matching.WorkflowStickyEntity;
 import com.workflowengine.persistence.WorkflowInstanceEntity;
 import com.workflowengine.persistence.WorkflowInstanceRepository;
 import com.workflowengine.persistence.WorkflowStepEntity;
+import com.workflowengine.timer.WorkflowTimerEntity;
+import com.workflowengine.timer.WorkflowTimerKey;
+import com.workflowengine.timer.WorkflowTimerRepository;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.LockModeType;
 import lombok.extern.slf4j.Slf4j;
@@ -73,7 +79,15 @@ import java.util.concurrent.ConcurrentHashMap;
  *   {@code START_CHILD_WORKFLOW} or {@code CONTINUE_AS_NEW} admits the new run
  *   through {@link LinkedExecutions} in the same transaction. Closing a child
  *   appends the parent's result in that same transaction. The smaller run id
- *   is locked first.</li>
+ *   is locked first. Continue-as-new drops unfired timers and does not copy
+ *   signals onto the new run.</li>
+ *   <li><strong>Timer and signal</strong> (Phase 17): {@code START_TIMER}
+ *   appends {@code TIMER_STARTED} and a {@code workflow_timer} row.
+ *   {@link #fireTimer} appends {@code TIMER_FIRED} once and deletes that row.
+ *   {@link #signal} appends {@code WORKFLOW_SIGNALED}. Either schedules a
+ *   workflow task when none is outstanding. A signal to a closed run, including
+ *   {@code CONTINUED_AS_NEW}, appends nothing and throws
+ *   {@link WorkflowClosedException}.</li>
  * </ul>
  *
  * <p><strong>Commit-before-publish</strong>: every transaction commits before
@@ -99,10 +113,11 @@ import java.util.concurrent.ConcurrentHashMap;
  * is then published to that queue with only the new events. A sticky
  * schedule-to-start timeout, or a cache-miss completion, publishes the same
  * attempt to the normal queue with the full history and appends nothing.
- * Tokens are not logged.
+ * Tokens are not logged. Signal payloads are not logged.
  *
  * <p>Threads: {@link #run} on {@code workflow-*}; the {@code on*} methods on
- * Kafka listener threads; {@link #timeoutIfDue} on the scheduler. This class
+ * Kafka listener threads; {@link #signal} on the HTTP request thread;
+ * {@link #fireTimer} and {@link #timeoutIfDue} on the scheduler. This class
  * must not depend on the worker module. Failure handling: {@link #run} logs an
  * infrastructure failure with {@code workflowId} and stops. The listener
  * methods let database failures propagate so Kafka redelivers the record, and
@@ -139,6 +154,7 @@ public class WorkflowExecutor {
     private final LinkedExecutions linked;
     private final TaskAttempts taskAttempts;
     private final WorkflowDefinitionRegistry definitions;
+    private final WorkflowTimerRepository timers;
     private final Clock clock;
 
     /**
@@ -174,7 +190,8 @@ public class WorkflowExecutor {
      * @param linked admits a child or a continued run inside this class's transactions
      * @param taskAttempts tokens and sticky routes, used inside this class's transactions
      * @param definitions activity task queue for a type, and the queue a new run starts on
-     * @param clock engine clock for activity, workflow-task, and sticky deadlines
+     * @param timers durable timer rows written in the same transaction as {@code TIMER_STARTED}
+     * @param clock engine clock for activity, workflow-task, sticky, and timer fire times
      * @param republishAfterMs minimum spacing, in milliseconds, between two
      * republishes of the same activity attempt by this process; 0 or less means
      * every recovery pass may republish
@@ -188,6 +205,7 @@ public class WorkflowExecutor {
             LinkedExecutions linked,
             TaskAttempts taskAttempts,
             WorkflowDefinitionRegistry definitions,
+            WorkflowTimerRepository timers,
             Clock clock,
             @Value("${workflow.dispatch.republish-after-ms:30000}") long republishAfterMs
     ) {
@@ -199,6 +217,7 @@ public class WorkflowExecutor {
         this.linked = linked;
         this.taskAttempts = taskAttempts;
         this.definitions = definitions;
+        this.timers = timers;
         this.clock = clock;
         this.republishAfter = Duration.ofMillis(Math.max(republishAfterMs, 0));
     }
@@ -392,6 +411,7 @@ public class WorkflowExecutor {
                         NewHistoryEvent.workflowFailed(command.failWorkflow().error()), databaseNow);
                 case RECORD_MARKER -> history.append(instance, NewHistoryEvent.markerRecorded(
                         command.recordMarker().changeId(), command.recordMarker().version()), databaseNow);
+                case START_TIMER -> appendTimer(instance, command, databaseNow);
                 case START_CHILD_WORKFLOW -> publish.add(linked.startChild(
                         instance, command.startChild(), completion.scheduledEventId(), i, databaseNow));
                 case CONTINUE_AS_NEW -> publish.add(linked.continueAsNew(
@@ -736,8 +756,133 @@ public class WorkflowExecutor {
                 .anyMatch(event -> event.eventType() == HistoryEventType.ACTIVITY_COMPLETED
                         || event.eventType() == HistoryEventType.ACTIVITY_FAILED
                         || event.eventType() == HistoryEventType.ACTIVITY_TIMED_OUT
+                        || event.eventType() == HistoryEventType.TIMER_FIRED
+                        || event.eventType() == HistoryEventType.WORKFLOW_SIGNALED
                         || event.eventType() == HistoryEventType.CHILD_WORKFLOW_COMPLETED
                         || event.eventType() == HistoryEventType.CHILD_WORKFLOW_FAILED);
+    }
+
+    /**
+     * Appends {@code TIMER_STARTED} and inserts the durable timer row.
+     *
+     * <p>The fire time is {@link Clock#instant()} plus the command duration.
+     * Must run inside the workflow-task completion transaction.
+     *
+     * @param instance locked projection row
+     * @param command accepted {@code START_TIMER} command
+     * @param databaseNow transaction time; unused by the timer row, which uses the engine clock
+     */
+    private void appendTimer(WorkflowInstanceEntity instance, WorkflowCommand command, Instant databaseNow) {
+        String timerId = command.startTimer().timerId();
+        long durationMillis = command.startTimer().durationMillis();
+        Instant fireAt = clock.instant().plusMillis(durationMillis);
+        WorkflowEventEntity started = history.append(instance,
+                NewHistoryEvent.timerStarted(timerId, durationMillis, fireAt), databaseNow);
+        WorkflowTimerEntity timer = new WorkflowTimerEntity();
+        timer.setWorkflowInstanceId(instance.getId());
+        timer.setStartedEventId(started.getEventId());
+        timer.setTimerId(timerId);
+        timer.setFireAt(fireAt);
+        timers.save(timer);
+        log.info("timer started workflowId={} type={} timerId={} status={} version={}",
+                instance.getId(), instance.getType(), timerId, instance.getStatus(), committedVersion(instance));
+    }
+
+    /**
+     * Signal transaction. The payload is stored and not logged.
+     *
+     * @param workflowId execution id
+     * @param name signal name
+     * @param payloadJson JSON body
+     * @return the workflow task to publish when one was scheduled
+     */
+    private Dispatch applySignal(UUID workflowId, String name, String payloadJson) {
+        WorkflowInstanceEntity instance = entityManager.find(
+                WorkflowInstanceEntity.class, workflowId, LockModeType.PESSIMISTIC_WRITE);
+        if (instance == null) {
+            throw new WorkflowNotFoundException(workflowId);
+        }
+        if (!open(instance)) {
+            throw new WorkflowClosedException(workflowId);
+        }
+        Instant databaseNow = history.databaseNow();
+        history.append(instance, NewHistoryEvent.signal(name, payloadJson), databaseNow);
+        boolean scheduled = scheduleWorkflowTaskIfIdle(instance, databaseNow);
+        log.info("signal accepted workflowId={} type={} name={} status={} version={}",
+                instance.getId(), instance.getType(), name, instance.getStatus(), committedVersion(instance));
+        return scheduled ? tasks(workflowId) : Dispatch.NONE;
+    }
+
+    /**
+     * Timer-fired transaction. Deletes the row only when the event is appended.
+     * A closed run, including {@code CONTINUED_AS_NEW}, drops the row and appends nothing.
+     *
+     * @param workflowId execution id
+     * @param startedEventId {@code TIMER_STARTED} event id
+     * @return the workflow task to publish when one was scheduled
+     */
+    private Dispatch applyTimerFired(UUID workflowId, long startedEventId) {
+        WorkflowInstanceEntity instance = entityManager.find(
+                WorkflowInstanceEntity.class, workflowId, LockModeType.PESSIMISTIC_WRITE);
+        WorkflowTimerEntity timer = timers.findById(new WorkflowTimerKey(workflowId, startedEventId)).orElse(null);
+        if (timer == null) {
+            return Dispatch.NONE;
+        }
+        if (instance == null || !open(instance) || timer.getFireAt().isAfter(clock.instant())) {
+            if (instance == null || !open(instance)) {
+                timers.delete(timer);
+            }
+            return Dispatch.NONE;
+        }
+        Instant databaseNow = history.databaseNow();
+        history.append(instance, NewHistoryEvent.timerFired(timer.getTimerId(), startedEventId), databaseNow);
+        timers.delete(timer);
+        boolean scheduled = scheduleWorkflowTaskIfIdle(instance, databaseNow);
+        log.info("timer fired workflowId={} type={} timerId={} status={} version={}",
+                instance.getId(), instance.getType(), timer.getTimerId(),
+                instance.getStatus(), committedVersion(instance));
+        return scheduled ? tasks(workflowId) : Dispatch.NONE;
+    }
+
+    /**
+     * Appends one signal and schedules a workflow task when none is outstanding.
+     *
+     * <p>Called on the HTTP request thread with no open transaction. The payload
+     * is not logged. A missing id throws {@link WorkflowNotFoundException}. A
+     * closed execution, including {@code CONTINUED_AS_NEW}, throws
+     * {@link WorkflowClosedException} and appends nothing. When a workflow task
+     * is already outstanding this transaction does not schedule another one;
+     * that task's completion does, because the signal's event id is after the
+     * task's scheduling event.
+     *
+     * @param workflowId execution id
+     * @param name signal name, 1..128 characters
+     * @param payloadJson JSON body; not null
+     */
+    public void signal(UUID workflowId, String name, String payloadJson) {
+        Dispatch dispatch = tx.execute(status -> applySignal(workflowId, name, payloadJson));
+        afterCommit(workflowId, dispatch);
+    }
+
+    /**
+     * Appends {@code TIMER_FIRED} for one due timer and deletes its row.
+     *
+     * <p>Called on the scheduler thread. A timer that is already gone, whose
+     * fire time is still ahead of the engine clock, or whose run has closed,
+     * appends nothing. A closed run's row is deleted so it cannot fire later.
+     * A restart calls this for the same row at most once because the delete
+     * commits with the event.
+     *
+     * @param workflowId execution id
+     * @param startedEventId {@code TIMER_STARTED} event id
+     */
+    public void fireTimer(UUID workflowId, long startedEventId) {
+        try {
+            Dispatch dispatch = tx.execute(status -> applyTimerFired(workflowId, startedEventId));
+            afterCommit(workflowId, dispatch);
+        } catch (RuntimeException ex) {
+            log.error("executor infrastructure failure workflowId={} reason=timer", workflowId, ex);
+        }
     }
 
     /**

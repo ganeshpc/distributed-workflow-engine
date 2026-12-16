@@ -9,16 +9,17 @@ package com.workflowengine.api.workflow;
  * and sent to workers inside {@link HistoryEvent}.
  *
  * <p>Three groups exist. Command events ({@link #ACTIVITY_SCHEDULED},
- * {@link #MARKER_RECORDED}, {@link #WORKFLOW_COMPLETED},
- * {@link #WORKFLOW_FAILED}, and since Phase 19
- * {@link #CHILD_WORKFLOW_STARTED} and {@link #WORKFLOW_CONTINUED_AS_NEW}) are
- * written only when the engine accepts a {@link WorkflowCommand};
- * non-determinism checks compare commands against exactly these. A marker
- * is a command and does not close the execution. Workflow-task events record
- * the decision loop itself. External events ({@link #ACTIVITY_COMPLETED},
- * {@link #ACTIVITY_FAILED}, {@link #ACTIVITY_TIMED_OUT}, and since Phase 19
- * {@link #CHILD_WORKFLOW_COMPLETED} and {@link #CHILD_WORKFLOW_FAILED}) record
- * something the workflow did not decide and therefore cause a new workflow task.
+ * {@link #TIMER_STARTED}, {@link #MARKER_RECORDED}, {@link #WORKFLOW_COMPLETED},
+ * {@link #WORKFLOW_FAILED}, {@link #CHILD_WORKFLOW_STARTED}, and
+ * {@link #WORKFLOW_CONTINUED_AS_NEW}) are written only when the engine accepts
+ * a {@link WorkflowCommand}; non-determinism checks compare commands against
+ * exactly these. A marker, a timer start, and a child start do not close the
+ * execution. Workflow-task events record the decision loop itself. External
+ * events ({@link #ACTIVITY_COMPLETED}, {@link #ACTIVITY_FAILED},
+ * {@link #ACTIVITY_TIMED_OUT}, {@link #TIMER_FIRED}, {@link #WORKFLOW_SIGNALED},
+ * {@link #CHILD_WORKFLOW_COMPLETED}, and {@link #CHILD_WORKFLOW_FAILED}) record
+ * something the workflow did not decide and therefore cause a new workflow task
+ * when none is outstanding.
  *
  * <p>Immutable and safe to share across threads.
  */
@@ -98,6 +99,27 @@ public enum HistoryEventType {
     WORKFLOW_FAILED,
 
     /**
+     * Command event: a durable timer was started. The name is the timer id and
+     * the timeout is the duration. The fire time is computed by the engine
+     * clock when this event is appended; it is not taken from the worker.
+     */
+    TIMER_STARTED,
+
+    /**
+     * External event: a started timer reached its fire time. References the
+     * {@link #TIMER_STARTED} event. Appended at most once per timer. Schedules
+     * a workflow task when none is outstanding.
+     */
+    TIMER_FIRED,
+
+    /**
+     * External event: a client signal was accepted. The name is the signal
+     * name and the payload is the JSON body. Order in history is the delivery
+     * order. Schedules a workflow task when none is outstanding.
+     */
+    WORKFLOW_SIGNALED,
+
+    /**
      * Command event: workflow code recorded a version marker. The change id
      * is {@link HistoryEvent#activityName()} and the chosen version is
      * {@link HistoryEvent#attempt()}. The projection ignores it. It does not
@@ -131,7 +153,8 @@ public enum HistoryEventType {
      * Command event: this run closed and a new run of the same lineage was
      * admitted in the same transaction. {@code relatedWorkflowId} is the new
      * run id. The payload is the input passed to that run. The projection
-     * status is {@code CONTINUED_AS_NEW}.
+     * status is {@code CONTINUED_AS_NEW}. Pending timers on this run are
+     * dropped and are not copied onto the new run.
      */
     WORKFLOW_CONTINUED_AS_NEW
 }

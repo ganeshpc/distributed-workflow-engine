@@ -20,36 +20,31 @@
  * against a workflow class and fails with {@code NON_DETERMINISTIC} when the
  * commands disagree.
  *
- * <p>An {@link com.workflowengine.sdk.ActivityFailure}, a
- * {@link com.workflowengine.sdk.WorkflowFailure}, or an uncaught
- * {@link com.workflowengine.sdk.ChildWorkflowFailure} is workflow control flow
- * and closes the execution. {@link com.workflowengine.sdk.ContinueAsNew}
- * closes the run and starts another.
- * {@link com.workflowengine.sdk.UnsupportedWorkflowVersion} fails the workflow
- * task with {@code UNSUPPORTED_VERSION} and does not close the execution.
- * Any other exception fails the workflow
- * task ({@code WORKER_FAILURE}) and does not close the execution. The workflow
- * thread is one of a bounded pool
+ * <p>An {@link com.workflowengine.sdk.ActivityFailure} or a
+ * {@link com.workflowengine.sdk.WorkflowFailure} is workflow control flow.
+ * Any other exception fails the workflow task ({@code WORKER_FAILURE}) and
+ * does not close the execution. The workflow thread is one of a bounded pool
  * ({@link com.workflowengine.sdk.WorkflowRuntime#MAX_WORKFLOW_THREADS}) and is
  * released when the task returns. This package does not cache a parked
  * thread. The worker's sticky cache stores history only and passes the
  * cached prefix plus the new events into each task; replay still starts
- * from the first event of that list, so a version marker in either part
- * is visible. A new run has a new id and an empty history, so that cache
- * entry is not reused.
- * {@link com.workflowengine.sdk.Workflow#getVersion} records a version marker
- * when the call extends history and returns the recorded version on replay.
- * A marker does not park the workflow thread.
- * History written before the call returns {@link com.workflowengine.sdk.Workflow#DEFAULT_VERSION}
- * and emits no command, so later commands stay aligned with history. A version
- * outside the call's range fails the workflow task with {@code UNSUPPORTED_VERSION}
- * and does not close the execution. Phase 19 adds child workflows and
- * continue-as-new through {@link com.workflowengine.sdk.Workflow}: a child
- * call parks the same way an activity does, and continue-as-new throws
- * {@link com.workflowengine.sdk.ContinueAsNew}. A marker and a child command
- * are both positions in the same command list. Timers, signals, queries
- * (Phase 17), and cancellation or activity retry (Phase 23) are not in this
- * package yet. New commands should enter through
- * {@link com.workflowengine.sdk.Workflow} the same way activity stubs do.
+ * from the first event of that list. Phase 17 adds
+ * {@link com.workflowengine.sdk.Workflow#sleep}, {@link com.workflowengine.sdk.Workflow#await},
+ * {@link com.workflowengine.sdk.SignalMethod}, and {@link com.workflowengine.sdk.QueryMethod}.
+ * Sleep records a timer command and parks until {@code TIMER_FIRED}. Await parks
+ * with no command. A query runs the handler after replay and must not call
+ * {@link com.workflowengine.sdk.Workflow}. Phase 18 adds
+ * {@link com.workflowengine.sdk.Workflow#getVersion}: it records a marker when
+ * the call extends history and returns {@link com.workflowengine.sdk.Workflow#DEFAULT_VERSION}
+ * with no command when the next recorded command is not that marker. Phase 19
+ * adds {@link com.workflowengine.sdk.Workflow#executeChild}, which parks like an
+ * activity, and {@link com.workflowengine.sdk.Workflow#continueAsNew}. The new
+ * run starts with an empty history on the sticky path keyed by that run id.
+ * Pending timers are not copied. A query of a parent parked on a child answers
+ * from that replay and appends nothing. The SDK runs on the Phase 15 sticky
+ * worker path: every task still starts the function from the first event of
+ * the cached prefix plus the new events, so a marker, a timer, a signal, or a
+ * child event in either part stays at its command position. Cancellation
+ * (Phase 23) is not in this package yet.
  */
 package com.workflowengine.sdk;

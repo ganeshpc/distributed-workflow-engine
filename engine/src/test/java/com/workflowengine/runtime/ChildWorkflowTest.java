@@ -10,6 +10,7 @@ import com.workflowengine.history.WorkflowEventEntity;
 import com.workflowengine.history.WorkflowHistory;
 import com.workflowengine.persistence.WorkflowInstanceEntity;
 import com.workflowengine.persistence.WorkflowInstanceRepository;
+import com.workflowengine.timer.WorkflowTimerRepository;
 import com.workflowengine.support.KafkaWorkers;
 import com.workflowengine.support.WorkflowAwait;
 import com.workflowengine.worker.workflow.WorkflowTaskBlockHook;
@@ -218,6 +219,71 @@ class ChildWorkflowTest {
         assertThat(done.path("output").path("n").asInt()).isEqualTo(5);
     }
 
+    /**
+     * A signal that causes continue-as-new stays on the closed run. The new run
+     * starts fresh, and a later signal to the closed run is 409.
+     */
+    @Test
+    void signalStaysOnTheContinuedRun() throws Exception {
+        startEngine();
+        UUID firstId = post(ProbeWorkflowConfiguration.SIGNAL_CONTINUE, "{}");
+        assertThat(postSignal(firstId, "go", "{}")).isEqualTo(202);
+        JsonNode closed = poll(firstId);
+        assertThat(closed.path("status").asString()).isEqualTo("CONTINUED_AS_NEW");
+        UUID nextId = UUID.fromString(closed.path("continuedWorkflowId").asString());
+        JsonNode fresh = poll(nextId);
+        assertThat(fresh.path("status").asString()).isEqualTo("COMPLETED");
+        assertThat(fresh.path("output").asString()).isEqualTo("fresh");
+
+        WorkflowHistory history = engine.getBean(WorkflowHistory.class);
+        assertThat(history.read(firstId)).anyMatch(event -> event.getEventType() == HistoryEventType.WORKFLOW_SIGNALED);
+        assertThat(history.read(nextId)).noneMatch(event -> event.getEventType() == HistoryEventType.WORKFLOW_SIGNALED);
+        assertThat(history.read(nextId)).noneMatch(event -> event.getEventType() == HistoryEventType.TIMER_STARTED);
+        assertThat(postSignal(firstId, "go", "{}")).isEqualTo(409);
+    }
+
+    /**
+     * A timer command in the same completion as continue-as-new is dropped.
+     * The new run has no timer and no signal. Signaling the closed run is 409.
+     */
+    @Test
+    void pendingTimerIsDroppedOnContinueAsNew() throws Exception {
+        startEngine();
+        UUID firstId = post(ProbeWorkflowConfiguration.TIMER_CONTINUE, "{}");
+        JsonNode closed = poll(firstId);
+        assertThat(closed.path("status").asString()).isEqualTo("CONTINUED_AS_NEW");
+        UUID nextId = UUID.fromString(closed.path("continuedWorkflowId").asString());
+        JsonNode fresh = poll(nextId);
+        assertThat(fresh.path("status").asString()).isEqualTo("COMPLETED");
+
+        WorkflowHistory history = engine.getBean(WorkflowHistory.class);
+        assertThat(history.read(firstId)).anyMatch(event -> event.getEventType() == HistoryEventType.TIMER_STARTED);
+        assertThat(history.read(firstId)).noneMatch(event -> event.getEventType() == HistoryEventType.TIMER_FIRED);
+        assertThat(history.read(nextId)).noneMatch(event -> event.getEventType() == HistoryEventType.TIMER_STARTED
+                || event.getEventType() == HistoryEventType.WORKFLOW_SIGNALED);
+        assertThat(engine.getBean(WorkflowTimerRepository.class).findByWorkflowInstanceId(firstId)).isEmpty();
+        assertThat(engine.getBean(WorkflowTimerRepository.class).findByWorkflowInstanceId(nextId)).isEmpty();
+        assertThat(postSignal(firstId, "go", "{}")).isEqualTo(409);
+    }
+
+    /** A query of a parent parked on a running child appends nothing. */
+    @Test
+    void queryOfParentWithRunningChildAppendsNothing() throws Exception {
+        startEngine();
+        WorkflowTaskBlockHook.install(ProbeWorkflowConfiguration.CHILD);
+        UUID parentId = post(ProbeWorkflowConfiguration.PARENT, "{\"echo\":1}");
+        assertThat(WorkflowTaskBlockHook.awaitBlocked(WAIT)).isTrue();
+        WorkflowHistory history = engine.getBean(WorkflowHistory.class);
+        int before = history.read(parentId).size();
+        assertThat(history.read(parentId)).anyMatch(event -> event.getEventType() == HistoryEventType.CHILD_WORKFLOW_STARTED);
+        HttpResponse<String> query = postQuery(parentId, "phase");
+        assertThat(query.statusCode()).isEqualTo(200);
+        assertThat(JSON.readTree(query.body()).path("result").asString()).isEqualTo("parent");
+        assertThat(history.read(parentId)).hasSize(before);
+        WorkflowTaskBlockHook.clear();
+        assertThat(poll(parentId).path("status").asString()).isEqualTo("COMPLETED");
+    }
+
     private List<WorkflowInstanceEntity> awaitChain(WorkflowInstanceRepository instances, UUID firstId) {
         long deadline = System.nanoTime() + WAIT.toNanos();
         List<WorkflowInstanceEntity> latest = List.of();
@@ -256,6 +322,7 @@ class ChildWorkflowTest {
                 "--workflow.recovery.interval-ms=200",
                 "--workflow.timeout.interval-ms=600000",
                 "--workflow.workflow-task.timeout-ms=120000",
+                "--workflow.query.timeout-ms=15000",
                 KafkaWorkers.bootstrapArg(kafka));
         baseUrl = "http://127.0.0.1:" + engine.getEnvironment().getProperty("local.server.port");
     }
@@ -285,6 +352,22 @@ class ChildWorkflowTest {
             sleep();
         }
         throw new AssertionError("workflow " + id + " did not finish; last=" + latest);
+    }
+
+    private int postSignal(UUID id, String name, String body) throws Exception {
+        HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + "/api/v1/workflows/" + id + "/signals/" + name))
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(body))
+                .build();
+        return HTTP.send(request, HttpResponse.BodyHandlers.ofString()).statusCode();
+    }
+
+    private HttpResponse<String> postQuery(UUID id, String name) throws Exception {
+        HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + "/api/v1/workflows/" + id + "/queries/" + name))
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString("{}"))
+                .build();
+        return HTTP.send(request, HttpResponse.BodyHandlers.ofString());
     }
 
     private JsonNode get(UUID id) throws Exception {

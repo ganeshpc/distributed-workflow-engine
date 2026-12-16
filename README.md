@@ -4,7 +4,7 @@ A Java 21 / Spring Boot 4.1 workflow engine. The product aim is a **production-r
 
 It coordinates a linear e-commerce **ORDER** saga (create order → reserve inventory → process payment → create shipment → send notification). Since Phase 14 the execution's **history** in `workflow_event` is the source of truth, and the decisions are made by a worker that replays that history.
 
-**Current stage: Phase 19 (child workflows and continue-as-new) on the Phase 18 version markers, the Phase 16 SDK, and the Phase 15 delivery path.** The engine schedules a *workflow task* whenever the workflow must decide. The worker replays the ORDER saga as a Java workflow function (`OrderWorkflowImpl`) on a workflow-sdk thread and returns commands: schedule an activity, record a version marker, complete the workflow, fail it, start a child workflow, or continue-as-new. The deployed ORDER function does not record a marker and does not start a child, so its terminal versions stay 11, 3, and 11. Compensation is ordinary code in that function. The engine appends a command only if it matches recorded history or extends it. A command that disagrees fails that workflow task and appends nothing for it. Workflow tasks travel on `workflow.tasks.order-workflows` and activity tasks on `activity.tasks.order-activities`. Each task carries an opaque token; a completion that does not name the live token appends nothing. A worker that just decided an execution receives the next workflow task for that same run on its sticky queue with only the new history events. The SDK replays the cached prefix plus those events, so a version marker in either part is visible. A child or a continued run is a new id with an empty history, so it does not reuse that cache entry. If a sticky delivery times out, or the worker has no cached prefix, the same attempt falls back to the normal queue with the full history. The instance and step rows that `GET` reads are a projection updated in the same transaction as each event. A child is a new run linked from the parent's history. Continue-as-new closes that run as `CONTINUED_AS_NEW` and starts another run with the input the function passed. `GET /api/v1/workflows/{id}` returns that run and does not follow the chain. The engine and one worker process run beside Postgres, a separate worker Postgres, and Kafka. Kafka carries tasks and results. It is not the source of truth. The worker runs each canned stub once per attempt. A forward failure after completed activities compensates them newest first and ends `COMPENSATED`. A failure with nothing to undo ends `FAILED`. The stubs are still canned JSON.
+**Current stage: Phases 17–19 on the Phase 16 SDK and the Phase 15 delivery path.** The engine schedules a *workflow task* whenever the workflow must decide. The worker replays the ORDER saga as a Java workflow function (`OrderWorkflowImpl`) on a workflow-sdk thread and returns commands: schedule an activity, start a timer, record a version marker, complete the workflow, fail it, start a child workflow, or continue-as-new. The deployed ORDER function does not record a marker, sleep, or start a child, so its terminal versions stay 11, 3, and 11. Compensation is ordinary code in that function. The engine appends a command only if it matches recorded history or extends it. A command that disagrees fails that workflow task and appends nothing for it. Workflow tasks travel on `workflow.tasks.order-workflows` and activity tasks on `activity.tasks.order-activities`. Each task carries an opaque token; a completion that does not name the live token appends nothing. A worker that just decided an execution receives the next workflow task for that same run on its sticky queue with only the new history events. The SDK replays the cached prefix plus those events, so a marker, a timer, a signal, or a child event in either part is visible. A child or a continued run is a new id with an empty history, so it does not reuse that cache entry. Pending timers and recorded signals are not copied onto it. If a sticky delivery times out, or the worker has no cached prefix, the same attempt falls back to the normal queue with the full history. The instance and step rows that `GET` reads are a projection updated in the same transaction as each event. A durable timer is a history event fired from `workflow_timer` by the engine clock. `POST /api/v1/workflows/{id}/signals/{name}` appends a signal. A signal to a closed run, including `CONTINUED_AS_NEW`, is `409`. `POST /api/v1/workflows/{id}/queries/{name}` replays history on a worker and appends nothing. `GET /api/v1/workflows/{id}` returns that run and does not follow a continue-as-new chain. The engine and one worker process run beside Postgres, a separate worker Postgres, and Kafka. Kafka carries tasks and results. It is not the source of truth. The worker runs each canned stub once per attempt. A forward failure after completed activities compensates them newest first and ends `COMPENSATED`. A failure with nothing to undo ends `FAILED`. The stubs are still canned JSON.
 
 The design contract is [`docs/architecture.md`](docs/architecture.md). Agent rules are in [`AGENTS.md`](AGENTS.md). The class-by-class path from `POST /api/v1/workflows` is in [`engine/code-flow.md`](engine/code-flow.md).
 
@@ -26,13 +26,14 @@ The design contract is [`docs/architecture.md`](docs/architecture.md). Agent rul
 12. [What changed in Phase 14](#what-changed-in-phase-14)
 13. [What changed in Phase 15](#what-changed-in-phase-15)
 14. [What changed in Phase 16](#what-changed-in-phase-16)
-15. [What changed in Phase 18](#what-changed-in-phase-18)
-16. [What changed in Phase 19](#what-changed-in-phase-19)
-17. [Current code vs the end goal](#current-code-vs-the-end-goal)
-18. [HTTP contract](#http-contract)
-19. [Configuration](#configuration)
-20. [Tests](#tests)
-21. [Roadmap](#roadmap)
+15. [What changed in Phase 17](#what-changed-in-phase-17)
+16. [What changed in Phase 18](#what-changed-in-phase-18)
+17. [What changed in Phase 19](#what-changed-in-phase-19)
+18. [Current code vs the end goal](#current-code-vs-the-end-goal)
+19. [HTTP contract](#http-contract)
+20. [Configuration](#configuration)
+21. [Tests](#tests)
+22. [Roadmap](#roadmap)
 
 ---
 
@@ -231,7 +232,8 @@ Flyway only. `spring.jpa.hibernate.ddl-auto=none`. Migrations:
 - `V5__workflow_event.sql` — Phase 13: the append-only `workflow_event` history.
 - `V6__workflow_tasks.sql` — Phase 14: event `scheduled_event_id`, `payload_json`, `timeout_ms`; instance `last_event_id` and the outstanding workflow task (`workflow_task_scheduled_event_id`, `_attempt`, `_dispatch_at`, `_deadline_at`); step `scheduled_event_id`.
 - `V7__task_queues.sql` — Phase 15: `workflow_instance.task_queue`, `task_attempt` (the token), `workflow_sticky`. No new history event.
-- `V11__child_and_continue_as_new.sql` — Phase 19: status `CONTINUED_AS_NEW`; instance `parent_workflow_id`, `lineage_id`, `continued_from_workflow_id`, `continued_workflow_id`; event `parent_workflow_id`, `related_workflow_id`, `workflow_type`. The current Flyway version is 11.
+- `V9__timers.sql` — Phase 17: `workflow_event.event_name` and `fire_at`, and the `workflow_timer` table.
+- `V11__child_and_continue_as_new.sql` — Phase 19: status `CONTINUED_AS_NEW`; instance `parent_workflow_id`, `lineage_id`, `continued_from_workflow_id`, `continued_workflow_id`; event `parent_workflow_id`, `related_workflow_id`, `workflow_type`. The current Flyway version is 11, the highest migration present.
 
 JSON is `JSONB`. `started_at`, `completed_at`, `created_at`, and `updated_at` are `TIMESTAMPTZ` assigned by PostgreSQL (`now()`). `next_attempt_at` and `deadline_at` are written from the engine `Clock`. Tests must not assert equality with `Instant.now()` from the JVM.
 
@@ -499,7 +501,20 @@ The sticky cache in the worker holds at most `workflow.worker.sticky-cache-size`
 | Unexpected exception | Decider exception fails the task | Same: `WORKER_FAILURE`, execution stays open |
 | Module | Worker only | `workflow-sdk` depends on `engine-api`. Worker depends on the SDK. Engine does not. |
 
-`WorkflowReplayer` replays a recorded history JSON file against a workflow class and fails with `NON_DETERMINISTIC` when the commands differ. Terminal versions are unchanged (11 / 3 / 11). No schema change. No REST change. The completion still echoes the task token and the sticky queue.
+`WorkflowReplayer` replays a recorded history JSON file against a workflow class and fails with `NON_DETERMINISTIC` when the commands differ. Terminal versions are unchanged (11 / 3 / 11). No schema change in Phase 16. No REST change in Phase 16. The completion still echoes the task token and the sticky queue.
+
+---
+
+## What changed in Phase 17
+
+| Area | Before | Phase 17 |
+|---|---|---|
+| Timer | `TimeoutPoller` deadlines only | `Workflow.sleep` → `TIMER_STARTED` with an engine-clock `fire_at` and a `workflow_timer` row. `TimerPoller` appends `TIMER_FIRED` once. |
+| Signal | Not in the API | `POST /api/v1/workflows/{id}/signals/{name}`. History order. `202`, `404`, `409`. |
+| Query | `GET` is the projection | `POST /api/v1/workflows/{id}/queries/{name}` replays on `workflow.queries.<queue>` and appends nothing. `504` when no worker answers. |
+| ORDER versions | 11 / 3 / 11 | Unchanged. The timer/signal/query demo is `TIMER_SIGNAL` on the worker `test` profile. |
+
+The Phase 3 poller is still the activity and workflow-task deadline. It does not fire durable timers.
 
 **Unchanged on purpose:** Kafka is still the task transport. Postgres history is still the source of truth. Activity stubs, `failAt`, and the projection layout in `OrderWorkflowDefinition` stay where they were. Queues, tokens, and the sticky cache stay as Phase 15 left them.
 
@@ -525,19 +540,19 @@ A **child workflow** is a new run. The parent's history records `CHILD_WORKFLOW_
 
 **Continue-as-new** closes the current run as `CONTINUED_AS_NEW` and starts a new run of the same lineage with the input the workflow function passed. The new run's history starts empty. `GET /api/v1/workflows/{id}` returns that run. `continuedWorkflowId` and `continuedFromWorkflowId` are how a client walks the chain. `lineageId` is the first run's id.
 
-ORDER's terminal versions stay 11 / 3 / 11. The probe types `PARENT_CHILD`, `CHILD_ECHO`, and `CONTINUE_RUN` are registered only when `spring.profiles.active=test`. They use the `order-workflows` queue, so the same worker receives them. A new run gets its own task token on first publish and does not reuse another run's sticky cache. A version marker and a child start are both command positions in one history.
+ORDER's terminal versions stay 11 / 3 / 11. The probe types `PARENT_CHILD`, `CHILD_ECHO`, `CONTINUE_RUN`, `SIGNAL_CONTINUE`, and `TIMER_CONTINUE` are registered only when `spring.profiles.active=test`. They use the `order-workflows` queue, so the same worker receives them. A new run gets its own task token on first publish and does not reuse another run's sticky cache. A version marker, a timer, and a child start are command positions in one history. Continue-as-new drops unfired timers and does not copy signals. A signal to the closed run is `409`. A query of a parent with a running child appends nothing.
 
 ---
 
 ## Current code vs the end goal
 
-The **end goal** is a production-ready Temporal clone. History, deterministic replay, task-queue matching, the Java workflow SDK, version markers, and child workflows have shipped (Phases 13–16, 18, and 19). Still ahead: timers, signals, and queries (Phase 17), then visibility, shard ownership, and the production platform. Phases 1–7 are the current-state core those phases sit on. Phases 8 and 9 are not that path.
+The **end goal** is a production-ready Temporal clone. History, deterministic replay, task-queue matching, the Java workflow SDK, timers, signals, queries, version markers, and child workflows have shipped (Phases 13–19). Still ahead: visibility, shard ownership, the production platform, and cancellation. Phases 1–7 are the current-state core those phases sit on. Phases 8 and 9 are not that path.
 
-Since Phase 14 the history in Postgres is the source of truth, and the instance and step rows are a projection. Since Phase 15, named task queues, task tokens, and sticky workers decide where a task is delivered. Since Phase 16 the ORDER saga is a workflow function replayed against that history, including a sticky task's cached prefix plus its new events. Since Phase 18 a version marker lets that function change without rewriting events already stored; the marker is one of those events, and a sticky replay still sees it. The deployed ORDER function does not use one yet. Since Phase 19 a workflow can start a child run or continue as a new run on those same queues. The new run's history is empty and its sticky cache key is its own id. Kafka still carries the bytes.
+Since Phase 14 the history in Postgres is the source of truth, and the instance and step rows are a projection. Since Phase 15, named task queues, task tokens, and sticky workers decide where a task is delivered. Since Phase 16 the ORDER saga is a workflow function replayed against that history, including a sticky task's cached prefix plus its new events. Since Phase 17 a timer, a signal, and a query use that same history. Since Phase 18 a version marker lets that function change without rewriting events already stored; the marker is one of those events, and a sticky replay still sees it. The deployed ORDER function does not use one yet. Since Phase 19 a workflow can start a child run or continue as a new run on those same queues. The new run's history is empty and its sticky cache key is its own id. Pending timers and recorded signals are not copied. Kafka still carries the bytes.
 
 ### Topology
 
-| Concern | Now (Phases 15, 16, 18, and 19) | Later |
+| Concern | Now (Phases 15–19) | Later |
 |---|---|---|
 | Processes | Engine JVM + one worker JVM | Optional split into service-owned workers (Phase 8). |
 | Compose | Postgres + Kafka | No five microservices. |
@@ -546,7 +561,7 @@ Since Phase 14 the history in Postgres is the source of truth, and the instance 
 
 ### How a step runs
 
-**Now (Phases 15, 16, 18, and 19):** commit-before-publish. The publish goes to the queue's topic and includes the task token. The decision is the workflow function. A new run is published the same way after its admit transaction commits.
+**Now (Phases 15–19):** commit-before-publish. The publish goes to the queue's topic and includes the task token. The decision is the workflow function. A new run is published the same way after its admit transaction commits.
 
 1. Engine commits `WORKFLOW_TASK_SCHEDULED` and a task token, then publishes the workflow task on `workflow.tasks.<queue>`.
 2. Worker replays `OrderWorkflowImpl` on a workflow-sdk thread and returns commands with that token. A sticky task carries only the new events; the SDK replays the cached prefix plus those events. A version marker, when the function records one, is appended in that same completion and is part of the history a later sticky task replays.
@@ -568,7 +583,7 @@ The producer waits for the broker ack only. An outbox can still replace the dire
 
 | Concern | Now | End goal |
 |---|---|---|
-| Time | Per-attempt `deadline_at` (ORDER: 5 minutes). Poller fails a due `RUNNING` step with `TIMED_OUT`. Backoff field exists; ORDER uses zero delay. | Phase 17: timers are history events. The poller is not that. |
+| Time | Per-attempt `deadline_at` (ORDER: 5 minutes). `TimeoutPoller` fails a due `RUNNING` step with `TIMED_OUT`. A durable timer is `TIMER_STARTED` / `TIMER_FIRED` from `workflow_timer` and the engine clock. | Phase 23 adds heartbeats. |
 | Activity failure | The workflow function catches `ActivityFailure`. Nothing completed: `FAILED`. Otherwise `COMPENSATE_*` newest first, then `COMPENSATED`. | Phase 23 adds per-activity retry policy and heartbeats. |
 | Double invoke after crash | A delivery that arrives before the worker commits the attempt can run the stub again. After that row exists, the same attempt is not executed again. Stubs still have no money/stock. | Real payment and inventory calls use this store. A crash during execute, before the row commits, can still run twice. |
 | `failAt` | Worker honors it only when `spring.profiles.active=test`. | Unchanged. |
@@ -577,7 +592,7 @@ The producer waits for the broker ack only. An outbox can still replace the dire
 
 | Now | End goal |
 |---|---|
-| `POST` / `GET` one workflow. No list, cancel, signal, `?wait=`. | Signals and queries are Phase 17, recorded in history. `GET` of the projection is not a query handler. List and search are Phase 20. |
+| `POST` / `GET` one workflow, plus signal and query. No list, cancel, or `?wait=`. `GET` is the projection. A query handler is `POST .../queries/{name}`. | List and search are Phase 20. Cancel is Phase 23. |
 | ORDER is the workflow function `OrderWorkflowImpl` on the Java SDK. | Branching stays that code, not a step-row interpreter. Not BPMN, not a designer. Further languages wait. |
 | Activity records in `engine-api`. Spring Kafka serializes them as JSON on the topics. | Workers depend on `engine-api`, not on `engine`. |
 
@@ -585,14 +600,14 @@ The producer waits for the broker ack only. An outbox can still replace the dire
 
 **Stays:** `workflow_instance` / `workflow_step` as the projection `GET` reads. `@Version`. `definition_version`. `attempt`. `idx_workflow_instance_status`.
 
-**Already added:** `next_attempt_at`, `deadline_at`, the `workflow_event` history (Phase 13), the workflow-task columns (Phase 14), task-queue matching rows (Phase 15: `task_queue`, `task_attempt`, `workflow_sticky`), and the child and continue-as-new links (Phase 19: `parent_workflow_id`, `lineage_id`, `continued_from_workflow_id`, `continued_workflow_id`, plus the same link columns on `workflow_event`).
+**Already added:** `next_attempt_at`, `deadline_at`, the `workflow_event` history (Phase 13), the workflow-task columns (Phase 14), task-queue matching rows (Phase 15: `task_queue`, `task_attempt`, `workflow_sticky`), durable timers (Phase 17: `workflow_timer`, `event_name`, `fire_at`), and the child and continue-as-new links (Phase 19: `parent_workflow_id`, `lineage_id`, `continued_from_workflow_id`, `continued_workflow_id`, plus the same link columns on `workflow_event`).
 
 **Planned with the clone:** Visibility index in Phase 20. Outbox only by replacing the direct publish path. `CANCELED` and a distinct `TIMED_OUT` status wait until a phase branches on them.
 
 ### Picture
 
 ```
-Now (Phases 15, 16, 18, and 19)
+Now (Phases 15–19)
   Client → Engine HTTP → admit commit (WORKFLOW_ADMITTED, WORKFLOW_TASK_SCHEDULED, task token)
       → workflow-* thread → workflow.tasks.order-workflows (or workflow.tasks.<sticky-queue>)
       → worker: sticky cache keyed by run id + OrderWorkflowImpl on a workflow-sdk thread
@@ -606,8 +621,11 @@ Now (Phases 15, 16, 18, and 19)
       ↘ activity deadline due → ACTIVITY_TIMED_OUT → workflow function fails or compensates
       ↘ restart → scanner reads history and task_attempt, republishes the same token
 
-Next (Phase 17)
-  Timers, signals, and queries are further history events. The engine still matches commands.
+Also (Phase 17)
+  Workflow.sleep → START_TIMER → TIMER_STARTED + workflow_timer (engine clock)
+      → TimerPoller → TIMER_FIRED once → workflow task
+  POST /signals/{name} → WORKFLOW_SIGNALED → workflow task, or a follow-up if one is open
+  POST /queries/{name} → workflow.queries.<queue> → replay, no new event → 200 or 504
 ```
 
 If a sentence in this README and [`docs/architecture.md`](docs/architecture.md) disagree, the architecture doc wins.
@@ -621,11 +639,29 @@ Base path `/api/v1`. JSON. No auth (localhost).
 | Method | Path | Result |
 |---|---|---|
 | `POST` | `/api/v1/workflows` | Admit. `201` + Location + admit body, or `200` existing snapshot |
-| `GET` | `/api/v1/workflows/{id}` | That run's snapshot, steps by `position`. Does not follow continue-as-new |
+| `GET` | `/api/v1/workflows/{id}` | That run's snapshot, steps by `position`. Not a query handler. Does not follow continue-as-new. |
+| `POST` | `/api/v1/workflows/{id}/signals/{name}` | Append a signal. `202`. `404` unknown id. `409` closed, including `CONTINUED_AS_NEW`. |
+| `POST` | `/api/v1/workflows/{id}/queries/{name}` | Replay and run a query handler. `200` `{"result":...}`. Appends nothing. `504` if no worker answers in time. |
 | `GET` | `/scalar` | Interactive Scalar API reference (try-it-out) |
 | `GET` | `/v3/api-docs` | OpenAPI 3 JSON |
 
-No list, cancel, signal, GET-by-key, or `?wait=` in this phase.
+No list, cancel, GET-by-key, or `?wait=`. Signal and query are below.
+
+Signal a running workflow, then ask a query handler. `GET` still returns the projection, not the handler's answer.
+
+```text
+curl -s -X POST http://localhost:8080/api/v1/workflows/<id>/signals/ping \
+  -H 'Content-Type: application/json' \
+  -d '{"note":"go"}'
+# 202. 404 unknown id. 409 if the execution is already closed.
+
+curl -s -X POST http://localhost:8080/api/v1/workflows/<id>/queries/phase \
+  -H 'Content-Type: application/json' \
+  -d '{}'
+# 200 {"result":"..."} from a worker replay. 504 if no worker answers in time.
+```
+
+`ORDER` does not define `ping` or `phase`. Those names belong to the test workflow `TIMER_SIGNAL`, which the worker loads only with the `test` profile. A query against `ORDER` is `404`.
 
 Request:
 
@@ -643,7 +679,7 @@ Request:
 
 Instance statuses include `CONTINUED_AS_NEW` as well as `PENDING`, `RUNNING`, `COMPLETED`, `FAILED`, `COMPENSATING`, and `COMPENSATED`.
 
-HTTP errors: `400` validation, `404` unknown id, `413` payload too large, `503` database unreachable on the **request** thread, `500` unexpected request-thread failure (generic body, no SQL). Executor-thread failures are not HTTP 500.
+HTTP errors: `400` validation, `404` unknown id or query name, `409` signal to a closed execution, `413` payload too large, `503` database unreachable or the query could not be published, `504` query timed out, `500` unexpected request-thread failure (generic body, no SQL). Executor-thread failures are not HTTP 500. Signal and query bodies are not logged at INFO.
 
 ---
 
@@ -668,6 +704,12 @@ workflow.dispatch.workflow-task-topic-prefix: workflow.tasks.
 workflow.dispatch.activity-task-topic-prefix: activity.tasks.
 workflow.dispatch.workflow-task-results-topic: workflow.task.results
 workflow.matching.sticky-schedule-to-start-ms: 5000
+workflow.timer.enabled: true
+workflow.timer.interval-ms: 1000
+workflow.timer.batch-size: 100
+workflow.query.timeout-ms: 3000
+workflow.dispatch.query-topic-prefix: workflow.queries.
+workflow.dispatch.query-results-topic: workflow.query.results
 ```
 
 Set `workflow.recovery.enabled=false` only in tests that plant leftovers before a second process should resume them. `workflow.timeout.enabled=false` stops the poller only, including workflow-task timeouts.
@@ -708,6 +750,8 @@ Testcontainers starts its own `postgres:16`. You do not need Compose for tests.
 | `ChildWorkflowTest` | Parent and child link and complete; child failure is caught; restart leaves one child; continue-as-new yields six short runs |
 | `ParentChildReplayTest` | A parent history with a child replays to the same commands |
 | `ActivityIdempotencyTest` | Second delivery of the same attempt does not execute; a restarted worker republishes the stored result |
+| `TimerSignalQueryTest` | Timer fires after the engine clock passes `fire_at`; the row survives a new engine and fires once; a signal during a workflow task is seen; `409` / `404`; a query does not append; no query worker returns `504` |
+| `TimerSignalReplayTest` | Recorded timer and signal history replays to the same commands; a query reads replay state |
 
 Manual leftover checks (SQL plant + restart) are described in the Phase 2 PR discussion; automated tests are the gate.
 
@@ -732,9 +776,9 @@ Manual leftover checks (SQL plant + restart) are described in the Phase 2 PR dis
 | 14 | Done | Workflow tasks: a worker replays history and returns commands. |
 | 15 | Done | Matching: separate queues, task tokens, sticky workers. Kafka stays the carrier. |
 | 16 | Done | Java workflow SDK. ORDER is `OrderWorkflowImpl`, replayed on the Phase 15 sticky path. |
-| 17 | Planned | Durable timers, signals, and query handlers. |
+| 17 | Done | Durable timers, signals, and query handlers. |
 | 18 | Done | Version markers. Older history replays, including on a sticky task; new code can take another branch. |
-| 19 | Done | Child workflows and continue-as-new on those queues. `GET` returns the run you asked for. A new run does not reuse another run's sticky cache. |
+| 19 | Done | Child workflows and continue-as-new on those queues. `GET` returns the run you asked for. A new run does not reuse another run's sticky cache. Pending timers are not copied. |
 | 20 | Planned | Visibility: list and search fed from history. |
 | 21 | Planned | Shard ownership: one history owner per execution. |
 | 22 | Planned | Production platform: auth, TLS, namespaces, retention, CI. |

@@ -15,30 +15,29 @@
  * every command the replay produced, from the beginning, in a
  * {@link com.workflowengine.api.workflow.WorkflowTaskCompletion}.
  *
- * <p>A <strong>command</strong> is a decision: schedule an activity, record a
- * version marker, complete the workflow, fail it, start a child workflow, or
- * continue-as-new. The engine compares the commands with the command events
- * already in history, in order. A command that matches the next recorded event
- * advances replay. Commands past the end of the recorded ones extend history and
- * are appended. A command that disagrees with a recorded event is
+ * <p>A <strong>command</strong> is a decision: schedule an activity, start a
+ * timer, record a version marker, complete the workflow, fail it, start a child
+ * workflow, or continue-as-new. The engine compares the commands with the command
+ * events already in history, in order. A command that matches the next recorded
+ * event advances replay. Commands past the end of the recorded ones extend history
+ * and are appended. A command that disagrees with a recorded event is
  * <strong>non-determinism</strong>: the engine fails that workflow task, appends
- * nothing for any of its commands, and schedules a retry. A version marker is a
- * command and does not close the workflow. Workflow code that is replaying
- * history written before the marker existed does not emit one, so the commands
- * that follow, including a child start, stay at the same positions.
+ * nothing for any of its commands, and schedules a retry. A timer start, a version
+ * marker, and a child start do not close the workflow. Workflow code that is
+ * replaying history written before a marker existed does not emit one, so the
+ * commands that follow stay at the same positions. A signal and a timer firing
+ * are external history events, not commands.
  *
  * <p>All types here are immutable JDK records and enums. Spring Kafka serializes
  * them as JSON on {@code workflow.tasks.<queue>} and on
  * {@code workflow.task.results}. Since Phase 15 the task carries an opaque
  * token and may carry only the new events when it is delivered to a sticky
- * queue. The worker prepends its cached prefix before replay, so a
- * {@link com.workflowengine.api.workflow.HistoryEventType#MARKER_RECORDED}
- * event in either part is visible. Phase 18 added
+ * queue. The worker prepends its cached prefix before replay, so a marker, a
+ * timer, a signal, or a child event in either part is visible. Phase 17 added
+ * {@link com.workflowengine.api.workflow.WorkflowCommandType#START_TIMER} and
+ * {@link com.workflowengine.api.workflow.QueryTask}, which is not a history
+ * event. Phase 18 added
  * {@link com.workflowengine.api.workflow.WorkflowCommandType#RECORD_MARKER}.
- * Phase 19 added child start and continue-as-new the same way. Later command
- * kinds (timers and signals in Phase 17) are added as a new
- * {@link com.workflowengine.api.workflow.WorkflowCommandType} constant, a new
- * attributes record, and a new nullable field on
- * {@link com.workflowengine.api.workflow.WorkflowCommand}.
+ * Phase 19 added child start and continue-as-new the same way.
  */
 package com.workflowengine.api.workflow;

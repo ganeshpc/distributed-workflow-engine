@@ -44,8 +44,10 @@ import java.util.UUID;
  *   {@code COMPENSATED}. {@code ACTIVITY_FAILED} and {@code ACTIVITY_TIMED_OUT}
  *   set the row {@code FAILED} with the error. The instance status does not
  *   change: what happens next is the workflow's decision.</li>
- *   <li>{@code MARKER_RECORDED} changes nothing. The change id and version stay
- *   on the event row. No step is inserted and the instance status stays.</li>
+ *   <li>{@code MARKER_RECORDED}, {@code TIMER_STARTED}, {@code TIMER_FIRED}, and
+ *   {@code WORKFLOW_SIGNALED} change nothing on the projection. The timer id,
+ *   fire time, signal name, and marker change id stay on the event row. No step
+ *   is inserted and the instance status stays.</li>
  *   <li>{@code WORKFLOW_COMPLETED} sets the instance {@code COMPLETED} and copies
  *   the result into {@code output_json}. {@code WORKFLOW_FAILED} sets the
  *   instance {@code FAILED}, or {@code COMPENSATED} when the execution scheduled
@@ -153,7 +155,7 @@ public class WorkflowProjection {
             case ACTIVITY_SCHEDULED -> scheduleActivity(instance, event, eventId, databaseNow);
             case ACTIVITY_COMPLETED -> completeActivity(instance, event, databaseNow);
             case ACTIVITY_FAILED, ACTIVITY_TIMED_OUT -> failActivity(instance, event, databaseNow);
-            case MARKER_RECORDED -> null;
+            case TIMER_STARTED, TIMER_FIRED, WORKFLOW_SIGNALED, MARKER_RECORDED -> null;
             case WORKFLOW_COMPLETED -> {
                 instance.setStatus(WorkflowStatus.COMPLETED);
                 instance.setOutputJson(event.payloadJson());

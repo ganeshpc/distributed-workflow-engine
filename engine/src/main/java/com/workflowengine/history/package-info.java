@@ -12,6 +12,8 @@
  * also enqueues one visibility task. The visibility row is a list index, not
  * this projection, and it may lag. The instance row
  * also carries per-execution mutable state (next event id, outstanding workflow
- * task) that the projection maintains the same way.
+ * task) that the projection maintains the same way. Phase 21 stamps the
+ * appending server on {@code workflow_event.owner_id}; that column is not
+ * replayed.
  */
 package com.workflowengine.history;

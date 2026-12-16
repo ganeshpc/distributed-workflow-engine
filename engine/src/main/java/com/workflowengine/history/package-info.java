@@ -1,11 +1,15 @@
 /**
- * Phase 13 append-only history for one workflow execution.
+ * Append-only execution history and the projection derived from it.
  *
- * <p>Each committed transition writes one or more {@code workflow_event} rows
- * in the same transaction that updates {@code workflow_instance} and
- * {@code workflow_step}. Those rows are the history. The instance and step
- * rows remain the projection that {@code GET} reads. This phase does not
- * replay workflow code. {@link com.workflowengine.runtime.RecoveryScanner}
- * reads the history, then decides from the projection.
+ * <p>Phase 13 introduced {@code workflow_event}. Since Phase 14 it is the
+ * <strong>source of truth</strong> for every execution: workers decide by
+ * replaying it, and the engine accepts a decision only when it matches or
+ * extends it. {@code workflow_instance} and {@code workflow_step} are the
+ * <strong>projection</strong>: {@link com.workflowengine.history.WorkflowProjection}
+ * updates them from each event in the same transaction
+ * {@link com.workflowengine.history.WorkflowHistory#append} writes it, so a
+ * committed {@code GET} never disagrees with committed history. The instance row
+ * also carries per-execution mutable state (next event id, outstanding workflow
+ * task) that the projection maintains the same way.
  */
 package com.workflowengine.history;

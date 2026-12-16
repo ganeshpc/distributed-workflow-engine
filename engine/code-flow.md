@@ -1,16 +1,16 @@
 # Engine code flow
 
-The `engine` module is the Spring Boot process that admits an ORDER workflow and moves it forward one committed Postgres transaction at a time. This page follows a start request through the classes that handle it.
+The `engine` module is the Spring Boot process that admits an ORDER workflow, records its history, and accepts the decisions a worker makes by replaying that history. This page follows a start request through the classes that handle it.
 
-Keep this file in the same change as the code it draws. When a class in the table below changes its thread, transaction, status write, publish, or the next class it calls, update the matching diagram and the table row. That includes the worker classes drawn on the result path (`TaskListener`, `ActivityIdempotencyStore`, `WorkerActivityInvoker`). `AGENTS.md` requires the update. A diagram that no longer matches the code is a bug.
+Keep this file in the same change as the code it draws. When a class in the table below changes its thread, transaction, status write, publish, or the next class it calls, update the matching diagram and the table row. That includes the worker classes drawn on the result paths (`WorkflowTaskListener`, `OrderWorkflowDecider`, `TaskListener`, `ActivityIdempotencyStore`, `WorkerActivityInvoker`). `AGENTS.md` requires the update. A diagram that no longer matches the code is a bug.
 
-A client posts to `POST /api/v1/workflows`. The request thread commits the instance as `PENDING` and returns. A `workflow-*` thread then starts one step and publishes `ActivityContext` on `activity.tasks`. The worker runs the activity. The engine applies `ActivityCompletion` from `activity.results` and either starts the next step, compensates, or stops.
+A client posts to `POST /api/v1/workflows`. The request thread commits the instance as `PENDING` with the events `WORKFLOW_ADMITTED` and `WORKFLOW_TASK_SCHEDULED`, and returns. A `workflow-*` thread publishes that **workflow task** on `workflow.tasks`. The worker replays the history through `OrderWorkflowDecider` and answers with commands on `workflow.task.results`. The engine matches those commands with history, appends the new ones, and publishes any scheduled activity on `activity.tasks`. Each activity result on `activity.results` appends an event and schedules the next workflow task. The loop ends when an accepted command closes the workflow.
 
-Postgres is the source of truth. Each transition commits before the next publish. The happy path ends at instance `COMPLETED` with `version` 10. `GET /api/v1/workflows/{id}` is how a client sees that progress. The `201` body is the admit snapshot and stays `PENDING` / `version` 0.
+History in `workflow_event` is the source of truth. `workflow_instance` and `workflow_step` are a projection that `WorkflowProjection` updates from each event in the same transaction. Each transaction commits before anything it scheduled is published. The happy path ends at instance `COMPLETED` with `version` 11. `GET /api/v1/workflows/{id}` reads the projection. The `201` body is the admit snapshot and stays `PENDING` / `version` 0.
 
 ## Admit the request
 
-`BodySizeFilter` runs first on the Tomcat thread. `WorkflowController` turns the JSON body into a `StartWorkflowCommand`. `StartWorkflowService` validates it, inserts the rows, and only the insert winner calls `WorkflowDispatcher`.
+`BodySizeFilter` runs first on the Tomcat thread. `WorkflowController` turns the JSON body into a `StartWorkflowCommand`. `StartWorkflowService` validates it, inserts the rows and the first two events, and only the insert winner calls `WorkflowDispatcher`.
 
 ```mermaid
 flowchart TD
@@ -19,7 +19,7 @@ flowchart TD
   ctrl["WorkflowController.start<br/>web/WorkflowController.java<br/>toCommand requires an object input<br/>Jackson 3 writes input to a JSON string<br/>Builds StartWorkflowCommand"]
   validate["StartWorkflowService.validate<br/>application/StartWorkflowService.java<br/>WorkflowDefinitionRegistry.findByType<br/>domain/WorkflowDefinitionRegistry.java<br/>ORDER only, via OrderWorkflowDefinition<br/>definition/OrderWorkflowDefinition.java<br/>idempotencyKey length 1..128<br/>inputJson required"]
   bad["RestExceptionHandler.badRequest<br/>web/RestExceptionHandler.java<br/>InvalidStartWorkflowException becomes 400<br/>Database unreachable becomes 503<br/>Generic body, no SQL"]
-  admit["StartWorkflowService.insert<br/>application/StartWorkflowService.java<br/>Admit transaction<br/>New UUID, definition_version 1<br/>Instance PENDING, version 0, current_step null<br/>Five steps PENDING, attempt 0, position 0..4<br/>WorkflowInstanceRepository.saveAndFlush<br/>persistence/WorkflowInstanceRepository.java"]
+  admit["StartWorkflowService.insert<br/>application/StartWorkflowService.java<br/>Admit transaction<br/>New UUID, definition_version 1<br/>Instance PENDING, version 0, current_step null<br/>Five steps PENDING, attempt 0, position 0..4<br/>WorkflowHistory.prepare: WORKFLOW_ADMITTED, WORKFLOW_TASK_SCHEDULED attempt 1<br/>history/WorkflowHistory.java<br/>WorkflowInstanceRepository.saveAndFlush, then WorkflowHistory.persist"]
   race{"StartWorkflowService.start<br/>application/StartWorkflowService.java<br/>DataIntegrityViolationException<br/>on uq_workflow_instance_idempotency_key"}
   existing["StartWorkflowService.start<br/>application/StartWorkflowService.java<br/>WorkflowInstanceRepository.findByIdempotencyKey<br/>AdmissionResult created false<br/>application/AdmissionResult.java<br/>WorkflowController returns 200<br/>WorkflowResponses.from<br/>web/WorkflowResponses.java<br/>Dispatcher is not called"]
   submit["WorkflowDispatcher.submit<br/>runtime/WorkflowDispatcher.java<br/>Inflight set rejects a second submit<br/>WorkflowExecutionConfig.workflowTaskExecutor<br/>config/WorkflowExecutionConfig.java<br/>Threads are named workflow-"]
@@ -34,40 +34,55 @@ flowchart TD
   submit --> run
 ```
 
-`OrderWorkflowDefinition` supplies the five forward steps and their compensators: `CREATE_ORDER`, `RESERVE_INVENTORY`, `PROCESS_PAYMENT`, `CREATE_SHIPMENT`, `SEND_NOTIFICATION`, each with a `COMPENSATE_*` activity and a 5-minute `STEP_TIMEOUT`. Admission copies only the forward names. Compensation rows appear later, after a forward failure.
+`OrderWorkflowDefinition` supplies the projection's row layout: the five forward names `CREATE_ORDER`, `RESERVE_INVENTORY`, `PROCESS_PAYMENT`, `CREATE_SHIPMENT`, `SEND_NOTIFICATION`, and the `COMPENSATE_*` name of each. Admission copies only the forward names. A compensation row is inserted when its activity is scheduled. The definition does not choose what runs; the worker's decider does.
 
 `RestExceptionHandler` also maps an unknown id to `404` and a body over 64 KB that surfaces during JSON parse to `413`.
 
-## Publish one task
+## Publish the workflow task
 
-`WorkflowExecutor.run` catches an infrastructure failure, logs it with `workflowId`, and returns. It does not mark the step `FAILED`. `execute` commits the choice, then `KafkaTaskPublisher` sends the task. The publish waits for the broker ack, up to 10 seconds, and does not wait for the worker.
+`WorkflowExecutor.run` appends nothing. It publishes the outstanding workflow task unless this process already published that exact task, and republishes a due `RUNNING` activity. It catches an infrastructure failure, logs it with `workflowId`, and returns; the task stays outstanding in the record.
 
 ```mermaid
 flowchart TD
-  run["WorkflowExecutor.execute<br/>runtime/WorkflowExecutor.java<br/>One transaction, then publish outside it"]
-  choose["WorkflowExecutor.choose<br/>runtime/WorkflowExecutor.java<br/>WorkflowInstanceRepository.findById<br/>Stop when status is COMPLETED, FAILED, or COMPENSATED<br/>WorkflowDefinitionRegistry.findByType"]
-  walk["WorkflowExecutor.choose<br/>runtime/WorkflowExecutor.java<br/>Walk WorkflowStepEntity rows by position<br/>Skip COMPLETED, COMPENSATED, and FAILED<br/>While COMPENSATING, skip steps that are not compensators"]
-  start["WorkflowExecutor.startStep<br/>runtime/WorkflowExecutor.java<br/>Step PENDING to RUNNING, attempt plus 1<br/>deadline_at = Clock plus OrderWorkflowDefinition.STEP_TIMEOUT<br/>next_attempt_at = Clock plus republish-after-ms<br/>Instance RUNNING, unless it is already COMPENSATING<br/>current_step = this step<br/>started_at = PostgreSQL now()"]
-  due{"WorkflowExecutor.republishIfDue<br/>runtime/WorkflowExecutor.java<br/>Step is RUNNING"}
-  timeout["WorkflowExecutor.failStep<br/>runtime/WorkflowExecutor.java<br/>Called from republishIfDue<br/>error TIMED_OUT, attempt unchanged<br/>Returns null, so nothing is published<br/>COMPENSATING waits for RecoveryScanner"]
-  wait["WorkflowExecutor.republishIfDue<br/>runtime/WorkflowExecutor.java<br/>next_attempt_at is still in the future<br/>Returns null, nothing is published"]
-  again["WorkflowExecutor.republishIfDue<br/>runtime/WorkflowExecutor.java<br/>Same attempt, no new write"]
-  task["WorkflowExecutor.contextFor<br/>runtime/WorkflowExecutor.java<br/>Builds api.activity.ActivityContext<br/>engine-api/src/main/java/com/workflowengine/api/activity/ActivityContext.java<br/>workflow id, type, definition version, step, attempt<br/>workflowInputJson from input_json<br/>stepInputJson null"]
-  kafka["KafkaTaskPublisher.publish<br/>runtime/KafkaTaskPublisher.java<br/>Topic activity.tasks<br/>Key is the workflow id<br/>JacksonJsonSerializer writes ActivityContext<br/>acks all, wait up to 10 seconds"]
+  run["WorkflowExecutor.run<br/>runtime/WorkflowExecutor.java<br/>workflow- thread, no write"]
+  build["WorkflowExecutor.buildWorkflowTask<br/>runtime/WorkflowExecutor.java<br/>Read-only transaction<br/>Outstanding workflow_task_scheduled_event_id<br/>Skip if already published by this process<br/>Skip until workflow_task_dispatch_at<br/>History up to the scheduled event, via WorkflowHistory.readApi"]
+  wpub["KafkaTaskPublisher.publishWorkflowTask<br/>runtime/KafkaTaskPublisher.java<br/>Topic workflow.tasks, key workflow id<br/>Value api.workflow.WorkflowTask<br/>Records the published task id in memory"]
+  rep["WorkflowExecutor.republishDueActivities<br/>runtime/WorkflowExecutor.java<br/>RUNNING step inside deadline_at, next_attempt_at due<br/>Same attempt, no write<br/>At most once per republish-after-ms per attempt"]
+  apub["KafkaTaskPublisher.publishActivityTask<br/>runtime/KafkaTaskPublisher.java<br/>Topic activity.tasks<br/>Value api.activity.ActivityContext"]
 
-  run --> choose --> walk
-  walk -->|"next step is PENDING"| start --> task --> kafka
-  walk -->|"next step is RUNNING"| due
-  due -->|"deadline_at due"| timeout
-  due -->|"backoff not elapsed"| wait
-  due -->|"backoff elapsed"| again --> task
+  run --> build --> wpub
+  run --> rep --> apub
 ```
 
-The first step-start is the transaction that moves the instance from `PENDING` to `RUNNING`. Later step-starts leave the instance `RUNNING` and move `current_step`. Every committed change of the instance row bumps JPA `@Version`. Hibernate is the only writer of `version`.
+Both publishes wait for the broker ack, up to 10 seconds, and never for a worker.
 
-## Apply the worker result
+## Decide, and accept the commands
 
-The worker is a separate process. It is on this path because the engine's next class runs only after that result arrives. `ActivityResultListener` uses consumer group `workflow-engine-results`.
+The worker is a separate process. It is on this path because the engine's next transaction runs only after its answer arrives.
+
+```mermaid
+flowchart TD
+  wtopic["Topic workflow.tasks<br/>Value is WorkflowTask"]
+  wlisten["WorkflowTaskListener.onWorkflowTask<br/>worker/src/main/java/com/workflowengine/worker/workflow/WorkflowTaskListener.java<br/>Group workflow-worker-workflow-tasks<br/>Unknown type: UNKNOWN_WORKFLOW_TYPE failure<br/>Thrown exception: DECIDER_EXCEPTION failure"]
+  decide["OrderWorkflowDecider.decide<br/>worker/src/main/java/com/workflowengine/worker/workflow/OrderWorkflowDecider.java<br/>HistoryReplay indexes recorded results<br/>Replays from the start, returns every command<br/>up to the first activity without a result"]
+  rtopic["Topic workflow.task.results<br/>Value is WorkflowTaskCompletion"]
+  rlisten["WorkflowTaskResultListener.onResult<br/>runtime/WorkflowTaskResultListener.java<br/>Group workflow-engine-workflow-task-results<br/>Calls WorkflowExecutor.onWorkflowTaskCompleted"]
+  lock["WorkflowExecutor.applyWorkflowTaskCompletion<br/>runtime/WorkflowExecutor.java<br/>One transaction, instance SELECT FOR UPDATE<br/>Closed execution or not the outstanding task and attempt: discard, no write"]
+  match{"CommandMatcher.match<br/>runtime/CommandMatcher.java<br/>Command i must match recorded command event i<br/>ACTIVITY_SCHEDULED name, WORKFLOW_COMPLETED, WORKFLOW_FAILED"}
+  reject["WorkflowExecutor.failWorkflowTask<br/>runtime/WorkflowExecutor.java<br/>Append WORKFLOW_TASK_FAILED: NON_DETERMINISTIC, BAD_COMMAND, or WORKER_FAILURE<br/>Append WORKFLOW_TASK_SCHEDULED attempt plus 1<br/>Nothing for the commands"]
+  accept["WorkflowExecutor.applyWorkflowTaskCompletion<br/>runtime/WorkflowExecutor.java<br/>Append WORKFLOW_TASK_COMPLETED<br/>One event per new command<br/>Follow-up WORKFLOW_TASK_SCHEDULED if a result arrived after the task"]
+  proj["WorkflowHistory.append and WorkflowProjection.apply<br/>history/WorkflowHistory.java, history/WorkflowProjection.java<br/>event_id = last_event_id plus 1<br/>ACTIVITY_SCHEDULED: row RUNNING, attempt 1, deadline_at, next_attempt_at<br/>instance RUNNING, or COMPENSATING for COMPENSATE_*<br/>WORKFLOW_COMPLETED: COMPLETED, output_json<br/>WORKFLOW_FAILED: COMPENSATED or FAILED<br/>version plus 1 at commit"]
+  after["WorkflowExecutor.afterCommit<br/>runtime/WorkflowExecutor.java<br/>Publish new activity tasks<br/>Publish the retry or follow-up workflow task"]
+
+  wtopic --> wlisten --> decide --> wlisten --> rtopic --> rlisten --> lock --> match
+  match -->|"mismatch or invalid extension"| reject --> proj
+  match -->|"matches, extension valid"| accept --> proj
+  proj --> after
+```
+
+`WORKFLOW_FAILED` projects as `COMPENSATED` when at least one compensation ran and every compensation row is `COMPLETED`, and as `FAILED` otherwise. A rejected task never closes or advances the workflow; it is retried with backoff (`retry-initial-backoff-ms`, doubled per attempt, capped at `retry-max-backoff-ms`).
+
+## Apply an activity result
 
 ```mermaid
 flowchart TD
@@ -79,65 +94,44 @@ flowchart TD
   record["ActivityIdempotencyStore.record<br/>worker/src/main/java/com/workflowengine/worker/idempotency/ActivityIdempotencyStore.java<br/>Commit the completion row<br/>TaskListener then publishes it"]
   results["Topic activity.results<br/>Value is ActivityCompletion"]
   result["ActivityResultListener.onResult<br/>runtime/ActivityResultListener.java<br/>Group workflow-engine-results<br/>Calls WorkflowExecutor.onActivityResult"]
-  apply["WorkflowExecutor.applyResult<br/>runtime/WorkflowExecutor.java<br/>Step must still be RUNNING<br/>Instance RUNNING or COMPENSATING<br/>Attempt must match<br/>Otherwise skip the write"]
-  fail["WorkflowExecutor.failStep<br/>runtime/WorkflowExecutor.java<br/>Step FAILED, completed_at = now()<br/>error copied onto the instance<br/>output_json stays null"]
-  plan{"WorkflowExecutor.failStep<br/>runtime/WorkflowExecutor.java<br/>Calls planCompensation when the instance was RUNNING"}
-  comp["WorkflowExecutor.planCompensation<br/>runtime/WorkflowExecutor.java<br/>Insert COMPENSATE_* rows<br/>Reverse position order, status PENDING, attempt 0<br/>Instance COMPENSATING<br/>onActivityResult calls WorkflowExecutor.run"]
-  terminalFail["WorkflowExecutor.failStep<br/>runtime/WorkflowExecutor.java<br/>Instance FAILED<br/>Walk stops<br/>Later steps stay PENDING"]
-  compFail["WorkflowExecutor.failStep<br/>runtime/WorkflowExecutor.java<br/>Instance was already COMPENSATING<br/>Instance FAILED<br/>Remaining compensation rows stay PENDING"]
-  mid["WorkflowExecutor.completeMidStep<br/>runtime/WorkflowExecutor.java<br/>Step COMPLETED, output stored<br/>OPTIMISTIC_FORCE_INCREMENT bumps version<br/>markForwardCompensated when this step is a compensator<br/>onActivityResult calls WorkflowExecutor.run"]
-  lastFwd["WorkflowExecutor.completeLastStep<br/>runtime/WorkflowExecutor.java<br/>Last forward step and instance COMPLETED<br/>in one transaction<br/>Instance output_json copies the last output<br/>Walk stops. Happy path version is 10"]
-  lastComp["WorkflowExecutor.completeCompensation<br/>runtime/WorkflowExecutor.java<br/>Compensation step COMPLETED<br/>markForwardCompensated sets the forward step COMPENSATED<br/>Instance COMPENSATED<br/>output_json stays null<br/>error stays the original forward failure<br/>Walk stops"]
+  apply["WorkflowExecutor.applyActivityResult<br/>runtime/WorkflowExecutor.java<br/>One transaction, instance SELECT FOR UPDATE<br/>Step must be RUNNING at the same attempt<br/>Otherwise discard, no write"]
+  append["WorkflowHistory.append<br/>history/WorkflowHistory.java<br/>ACTIVITY_COMPLETED: row COMPLETED, output stored<br/>a compensation marks its forward row COMPENSATED<br/>ACTIVITY_FAILED: row FAILED, instance status unchanged"]
+  next["WorkflowExecutor.scheduleWorkflowTaskIfIdle<br/>runtime/WorkflowExecutor.java<br/>Append WORKFLOW_TASK_SCHEDULED attempt 1 when none is outstanding<br/>Otherwise the outstanding task's completion schedules the follow-up<br/>afterCommit publishes it"]
 
   task --> listen --> store
   store -->|"row exists"| hit --> results
   store -->|miss| invoke --> record --> results
-  results --> result --> apply
-  apply -->|"success is false"| fail --> plan
-  plan -->|yes| comp
-  plan -->|"no completed step to undo"| terminalFail
-  plan -->|"instance already COMPENSATING"| compFail
-  apply -->|"success, not the last step"| mid
-  apply -->|"success, last forward step"| lastFwd
-  apply -->|"success, last compensation step"| lastComp
+  results --> result --> apply --> append --> next
 ```
 
-`failStep` returns without writing when the step is no longer `RUNNING`. A timeout that committed first keeps `TIMED_OUT`. The late success or failure is discarded, and the walk does not continue.
+The engine never decides what a failure means. A forward failure of `CREATE_ORDER` reaches the decider, which has nothing to undo and sends `FAIL_WORKFLOW`: `FAILED` at `version` 3. A failure of `PROCESS_PAYMENT` after two completed activities makes the decider schedule `COMPENSATE_RESERVE_INVENTORY`, then `COMPENSATE_CREATE_ORDER`, then `FAIL_WORKFLOW`: `COMPENSATED` at `version` 11.
 
-A forward failure of `CREATE_ORDER` has no completed step to undo, so the instance stays `FAILED` at `version` 2. A failure of `PROCESS_PAYMENT` after two completed steps inserts `COMPENSATE_RESERVE_INVENTORY` and `COMPENSATE_CREATE_ORDER`, ends `COMPENSATED`, and reaches `version` 10. While `COMPENSATING`, `choose` does not start `CREATE_SHIPMENT` or `SEND_NOTIFICATION`.
+## Recover a lost task, and time out
 
-## Resume a leftover, and time out a step
-
-These classes do not run on the POST thread. They call the same executor after the request has returned, or after a restart.
+These classes do not run on the POST thread. They act after the request has returned, or after a restart.
 
 ```mermaid
 flowchart TD
   readyScan["RecoveryScanner.onReady<br/>RecoveryScanner.scheduled<br/>runtime/RecoveryScanner.java<br/>ApplicationReadyEvent, then every recovery interval<br/>Thread schedule- from WorkflowExecutionConfig"]
   scan["RecoveryScanner.scan<br/>runtime/RecoveryScanner.java<br/>WorkflowInstanceRepository.findByStatusIn<br/>Statuses PENDING, RUNNING, COMPENSATING"]
-  pending["RecoveryScanner.due<br/>runtime/RecoveryScanner.java<br/>PENDING and every step PENDING<br/>WorkflowDispatcher.submit"]
-  gap["RecoveryScanner.due<br/>runtime/RecoveryScanner.java<br/>RUNNING or COMPENSATING<br/>no RUNNING step, a PENDING step remains<br/>WorkflowDispatcher.submit"]
-  republish["RecoveryScanner.due<br/>runtime/RecoveryScanner.java<br/>RUNNING step inside deadline_at and next_attempt_at due<br/>WorkflowDispatcher.submit<br/>WorkflowExecutor.republishIfDue keeps the attempt"]
-  skip["RecoveryScanner.due<br/>runtime/RecoveryScanner.java<br/>deadline_at already due<br/>Does not submit<br/>TimeoutPoller writes TIMED_OUT"]
-  readyPoll["TimeoutPoller.onReady<br/>TimeoutPoller.scheduled<br/>runtime/TimeoutPoller.java<br/>ApplicationReadyEvent, then every timeout interval<br/>Thread schedule- from WorkflowExecutionConfig"]
-  poll["TimeoutPoller.scan<br/>runtime/TimeoutPoller.java<br/>Statuses RUNNING and COMPENSATING<br/>Does not use WorkflowDispatcher"]
-  timeout["WorkflowExecutor.timeoutIfDue<br/>runtime/WorkflowExecutor.java<br/>applyTimeoutIfDue calls failStep<br/>error TIMED_OUT, attempt unchanged<br/>If that write sets COMPENSATING, call run<br/>so the first compensation step starts"]
+  hist["RecoveryScanner.due<br/>runtime/RecoveryScanner.java<br/>WorkflowHistory.read<br/>No WORKFLOW_TASK_SCHEDULED: Phase 13 execution, WARN and skip<br/>outstandingWorkflowTask disagrees with the row: ERROR and skip"]
+  submit["RecoveryScanner.due<br/>runtime/RecoveryScanner.java<br/>Outstanding task due and not published by this process<br/>or a RUNNING activity republish is due<br/>WorkflowDispatcher.submit, then WorkflowExecutor.run"]
+  readyPoll["TimeoutPoller.onReady<br/>TimeoutPoller.scheduled<br/>runtime/TimeoutPoller.java<br/>ApplicationReadyEvent, then every timeout interval"]
+  poll["TimeoutPoller.scan<br/>runtime/TimeoutPoller.java<br/>Statuses PENDING, RUNNING, COMPENSATING<br/>Activity deadline_at or workflow_task_deadline_at due<br/>Does not use WorkflowDispatcher"]
+  timeout["WorkflowExecutor.applyTimeouts<br/>runtime/WorkflowExecutor.java<br/>One transaction, instance SELECT FOR UPDATE<br/>ACTIVITY_TIMED_OUT error TIMED_OUT, attempt unchanged<br/>WORKFLOW_TASK_TIMED_OUT plus WORKFLOW_TASK_SCHEDULED attempt plus 1<br/>afterCommit publishes the workflow task"]
 
-  readyScan --> scan
-  scan --> pending
-  scan --> gap
-  scan --> republish
-  scan --> skip
+  readyScan --> scan --> hist --> submit
   readyPoll --> poll --> timeout
 ```
 
-`WorkflowDispatcher` keeps an in-memory inflight set so the scanner does not start a second `run` while this process is already inside one. After a crash the set is empty, and the next scan submits the leftover. `FAILED`, `COMPLETED`, and `COMPENSATED` are terminal. The scanner does not select them, and an idempotent `POST` does not submit them either.
+`WorkflowExecutor` remembers in memory which workflow task this process last published for each execution. After a crash that record is empty, so the startup scan republishes every outstanding workflow task; that is how a task lost between its commit and its publish is recovered. A task that was published but never answered times out and is retried. `WorkflowDispatcher` keeps an inflight set so the scanner does not start a second `run` for the same id. `FAILED`, `COMPLETED`, and `COMPENSATED` are terminal; the scanner does not select them, and an idempotent `POST` does not submit them.
 
 `GET` is separate from this loop.
 
 ```mermaid
 flowchart TD
   get["WorkflowController.get<br/>web/WorkflowController.java<br/>GET /api/v1/workflows/id"]
-  load["GetWorkflowService.get<br/>application/GetWorkflowService.java<br/>WorkflowInstanceRepository.findById<br/>Steps ordered by position<br/>Returns the committed snapshot, including a leftover"]
+  load["GetWorkflowService.get<br/>application/GetWorkflowService.java<br/>WorkflowInstanceRepository.findById<br/>Steps ordered by position<br/>Returns the committed projection, including a leftover"]
   body["WorkflowResponses.from<br/>web/WorkflowResponses.java<br/>HTTP 200 WorkflowResponse"]
   missing["RestExceptionHandler.notFound<br/>web/RestExceptionHandler.java<br/>WorkflowNotFoundException becomes 404"]
 
@@ -156,22 +150,28 @@ Engine paths are under `engine/src/main/java/com/workflowengine/`. Worker and `e
 | `WorkflowController` | `web/WorkflowController.java` | HTTP | Admits on POST and loads a snapshot on GET. |
 | `WorkflowResponses` | `web/WorkflowResponses.java` | HTTP | Turns a snapshot into the JSON body. |
 | `RestExceptionHandler` | `web/RestExceptionHandler.java` | HTTP | Generic 400, 404, 413, 503, and 500 bodies. |
-| `StartWorkflowService` | `application/StartWorkflowService.java` | HTTP | Validates, commits the admit transaction, submits only the insert winner. |
+| `StartWorkflowService` | `application/StartWorkflowService.java` | HTTP | Validates, commits the admit transaction with `WORKFLOW_ADMITTED` and the first workflow task, submits only the insert winner. |
 | `AdmissionResult` | `application/AdmissionResult.java` | HTTP | `created` true is the 201 path. `created` false is the 200 path. |
-| `GetWorkflowService` | `application/GetWorkflowService.java` | HTTP | Returns the committed snapshot for GET. |
+| `GetWorkflowService` | `application/GetWorkflowService.java` | HTTP | Returns the committed projection for GET. |
 | `WorkflowDefinitionRegistry` | `domain/WorkflowDefinitionRegistry.java` | any | Maps `ORDER` to `OrderWorkflowDefinition`. |
-| `OrderWorkflowDefinition` | `definition/OrderWorkflowDefinition.java` | any | Five forward steps, each with a compensator and a 5-minute timeout. |
+| `OrderWorkflowDefinition` | `definition/OrderWorkflowDefinition.java` | any | Projection layout: five forward names and their compensators. Does not decide. |
 | `WorkflowInstanceRepository` | `persistence/WorkflowInstanceRepository.java` | any | Loads and inserts the instance and its steps. |
 | `WorkflowExecutionConfig` | `config/WorkflowExecutionConfig.java` | startup | Builds the `workflow-` pool and the `schedule-` thread. |
 | `WorkflowDispatcher` | `runtime/WorkflowDispatcher.java` | HTTP or `schedule-` | One inflight `run` per id on `workflowTaskExecutor`. |
-| `WorkflowExecutor` | `runtime/WorkflowExecutor.java` | `workflow-*`, result listener, or `schedule-` | `choose`, `startStep`, `republishIfDue`, `applyResult`, `failStep`, `planCompensation`, `completeMidStep`, `completeLastStep`, `completeCompensation`, `timeoutIfDue`. Each committed transition appends history in that transaction. |
-| `WorkflowHistory` | `history/WorkflowHistory.java` | the caller's transaction, or a read on `schedule-` | Appends `workflow_event` and reads it in `event_id` order. `RecoveryScanner` reads this log before it uses the projection. |
-| `KafkaTaskPublisher` | `runtime/KafkaTaskPublisher.java` | `workflow-*` | Sends `ActivityContext` after the step-start commit. |
+| `WorkflowExecutor` | `runtime/WorkflowExecutor.java` | `workflow-*`, Kafka listeners, or `schedule-` | `run` publishes; `onWorkflowTaskCompleted`, `onActivityResult`, and `timeoutIfDue` each run one locked append transaction, then `afterCommit` publishes. |
+| `CommandMatcher` | `runtime/CommandMatcher.java` | caller's | Pure match-or-extend check; returns the new commands or a rejection cause. |
+| `WorkflowHistory` | `history/WorkflowHistory.java` | the caller's transaction | Assigns `event_id`, applies the projection, persists `workflow_event`; reads history oldest first. |
+| `WorkflowProjection` | `history/WorkflowProjection.java` | the caller's transaction | Applies one event to `workflow_instance` and `workflow_step`, including the outstanding workflow task's dispatch time and deadline. |
+| `KafkaTaskPublisher` | `runtime/KafkaTaskPublisher.java` | any engine thread, after commit | Sends `WorkflowTask` on `workflow.tasks` and `ActivityContext` on `activity.tasks`. |
+| `WorkflowTaskResultListener` | `runtime/WorkflowTaskResultListener.java` | Kafka listener | Delivers `WorkflowTaskCompletion` to `onWorkflowTaskCompleted`. |
 | `ActivityResultListener` | `runtime/ActivityResultListener.java` | Kafka listener | Delivers `ActivityCompletion` to `onActivityResult`. |
-| `RecoveryScanner` | `runtime/RecoveryScanner.java` | `schedule-` | `scan` and `due` submit a never-started admit or a due running step. |
-| `TimeoutPoller` | `runtime/TimeoutPoller.java` | `schedule-` | `scan` asks `timeoutIfDue` to fail a due `RUNNING` step with `TIMED_OUT`. |
-| `TaskListener` | `worker/src/main/java/com/workflowengine/worker/TaskListener.java` | worker listener | Consumes a task, skips a stored attempt, publishes `ActivityCompletion`. |
+| `RecoveryScanner` | `runtime/RecoveryScanner.java` | `schedule-` | Reads history, finds the outstanding workflow task, submits what is due and unpublished. |
+| `TimeoutPoller` | `runtime/TimeoutPoller.java` | `schedule-` | Asks `timeoutIfDue` to record due activity and workflow-task deadlines. |
+| `WorkflowTaskListener` | `worker/src/main/java/com/workflowengine/worker/workflow/WorkflowTaskListener.java` | worker listener | Runs the decider for the task's type and publishes `WorkflowTaskCompletion`. |
+| `OrderWorkflowDecider` | `worker/src/main/java/com/workflowengine/worker/workflow/OrderWorkflowDecider.java` | worker listener | Deterministic ORDER saga over history: forward activities, compensation, close. |
+| `TaskListener` | `worker/src/main/java/com/workflowengine/worker/TaskListener.java` | worker listener | Consumes an activity task, skips a stored attempt, publishes `ActivityCompletion`. |
 | `ActivityIdempotencyStore` | `worker/src/main/java/com/workflowengine/worker/idempotency/ActivityIdempotencyStore.java` | worker listener | `find` and `record` on `activity_completion`. |
 | `WorkerActivityInvoker` | `worker/src/main/java/com/workflowengine/worker/WorkerActivityInvoker.java` | worker listener | Looks up the `Activity` bean and calls `execute`. |
-| `ActivityContext` | `engine-api/src/main/java/com/workflowengine/api/activity/ActivityContext.java` | Kafka | Task record. JSON inside it stays text. |
-| `ActivityCompletion` | `engine-api/src/main/java/com/workflowengine/api/activity/ActivityCompletion.java` | Kafka | Result record. |
+| `WorkflowTask`, `WorkflowTaskCompletion`, `WorkflowCommand`, `HistoryEvent` | `engine-api/src/main/java/com/workflowengine/api/workflow/` | Kafka | Workflow-task and command records. JSON inside them stays text. |
+| `ActivityContext` | `engine-api/src/main/java/com/workflowengine/api/activity/ActivityContext.java` | Kafka | Activity task record. |
+| `ActivityCompletion` | `engine-api/src/main/java/com/workflowengine/api/activity/ActivityCompletion.java` | Kafka | Activity result record. |

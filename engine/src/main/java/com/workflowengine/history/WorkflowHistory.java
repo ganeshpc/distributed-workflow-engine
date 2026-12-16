@@ -102,6 +102,9 @@ public class WorkflowHistory {
         row.setError(event.error());
         row.setDetail(event.detail());
         row.setTimeoutMs(event.timeoutMillis());
+        row.setParentWorkflowId(event.parentWorkflowId());
+        row.setRelatedWorkflowId(event.relatedWorkflowId());
+        row.setWorkflowType(event.workflowType());
         if (step != null) {
             row.setStepName(step.getName());
             row.setStepPosition(step.getPosition());
@@ -189,7 +192,10 @@ public class WorkflowHistory {
                 row.getAttempt(),
                 row.getPayloadJson(),
                 row.getError(),
-                row.getTimeoutMs()
+                row.getTimeoutMs(),
+                row.getParentWorkflowId(),
+                row.getRelatedWorkflowId(),
+                row.getWorkflowType()
         );
     }
 }

@@ -27,6 +27,22 @@ class StickyHistoryCacheTest {
         assertThat(cache.extend(id, List.of(event(3)))).isEmpty();
     }
 
+    /**
+     * A new run starts at event 1 under its own id. Extending it must not
+     * return another run's cached prefix, even when that prefix is still present.
+     */
+    @Test
+    void aNewRunDoesNotReuseAnotherRunsCache() {
+        StickyHistoryCache cache = new StickyHistoryCache(10);
+        UUID continued = UUID.randomUUID();
+        UUID next = UUID.randomUUID();
+        List<HistoryEvent> previous = List.of(event(1), event(2), event(3));
+        cache.put(continued, previous);
+
+        assertThat(cache.extend(next, List.of(event(1)))).isEmpty();
+        assertThat(cache.extend(continued, List.of(event(4)))).contains(List.of(event(1), event(2), event(3), event(4)));
+    }
+
     @Test
     void capacityEvictsTheLeastRecentlyUsedExecution() {
         StickyHistoryCache cache = new StickyHistoryCache(1);

@@ -21,7 +21,11 @@
  * saga, on a workflow-sdk thread, and compensation is a try/catch in that
  * function. {@link com.workflowengine.worker.workflow.OrderChange} can deploy
  * {@link com.workflowengine.worker.workflow.VersionedOrderWorkflow} for a test;
- * production does not. Activities still run through
+ * production does not. Phase 19 probe functions ({@code PARENT_CHILD},
+ * {@code CHILD_ECHO}, {@code CONTINUE_RUN}) are registered only on the
+ * {@code test} profile. A new run, child or continued, has its own id, so
+ * {@link com.workflowengine.worker.workflow.StickyHistoryCache} does not reuse
+ * another run's prefix. Activities still run through
  * {@link com.workflowengine.worker.TaskListener}; the workflow function never
  * executes them.
  */

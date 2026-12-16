@@ -166,6 +166,7 @@ public class StartWorkflowService {
     private WorkflowInstanceEntity insert(StartWorkflowCommand command, WorkflowDefinition definition) {
         WorkflowInstanceEntity instance = new WorkflowInstanceEntity();
         instance.setId(UUID.randomUUID());
+        instance.setLineageId(instance.getId());
         instance.setType(definition.type());
         instance.setDefinitionVersion(definition.version());
         instance.setStatus(WorkflowStatus.PENDING);

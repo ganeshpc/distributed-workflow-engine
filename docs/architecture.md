@@ -250,7 +250,7 @@ Later options, only in the phase that owns them:
 - History, workflow tasks, matching, and the Java workflow SDK (Phases 13–16).
 - Timers, signals, and queries as history events (Phase 17).
 - Observability after the history service exists (Phase 11, scheduled after Phase 13).
-- Production auth, TLS, namespaces, and retention (Phase 22).
+- Production auth, TLS, and separate database roles (Phase 22, implemented). Namespaces and retention are design-only in `docs/production.md`.
 
 ### Phase 1 architecture (the only slice we implement next)
 
@@ -283,7 +283,7 @@ flowchart TB
 
 What this diagram deliberately omits: Kafka, gRPC, five workers, Redis, Elasticsearch, a UI, a history service.
 
-**Phase 1 performance posture:** correctness-first, single instance, no SLA. Throughput targets (workflows/sec) are irrelevant. Local/dev only. Tests are local (Maven + Testcontainers). There is no CI requirement in Phase 1. A second current-state engine is optional Phase 9. The clone's multi-instance rule is Phase 21 (implemented): one shard owner per execution history. Compose still runs one engine replica until Phase 22.
+**Phase 1 performance posture:** correctness-first, single instance, no SLA. Throughput targets (workflows/sec) are irrelevant. Local/dev only. Tests are local (Maven + Testcontainers). There is no CI job in the repository; the shape of one is in [`docs/production.md`](production.md). A second current-state engine is optional Phase 9. The clone's multi-instance rule is Phase 21 (implemented): one shard owner per execution history. Compose runs one engine replica. Running more is a deployment of that lease, described in `docs/production.md`.
 
 ### Distributed-systems concepts in play in Phase 1
 
@@ -959,7 +959,7 @@ sequenceDiagram
 
 Phase 1 API is small and real. No fake endpoints for signals, cancel, query-handlers, or list-with-filters. No `?wait=`.
 
-Base path: `/api/v1`. JSON. No auth (**Phase 1** local-only; see Security).
+Base path: `/api/v1`. JSON. Since Phase 22 every `/api/v1` path requires `Authorization: Bearer`. `/actuator/health` stays open. Phase 1 had no auth; that shape is historical. See [Phase 22](#phase-22--production-platform-implemented-pr-25).
 
 ### `POST /api/v1/workflows`
 
@@ -1006,6 +1006,7 @@ Two concurrent POSTs with the same key: one INSERT wins and submits once; the lo
 
 - `200 OK` — snapshot, steps `ORDER BY position`. Includes Phase 1 leftovers (`PENDING` / `RUNNING` stuck). Never turns an executor-thread failure into `500`.
 - `404 Not Found`.
+- `401` when the bearer token is missing or unknown. The body is `Unauthorized`.
 - `503` / `500` only if **this GET** cannot talk to the database or hits an unexpected request-thread error.
 
 This is how clients and tests wait for `COMPLETED` or `FAILED`. Poll with a test timeout (e.g. 5 seconds). There is no list API and no `GET` by idempotency key: the key's job is retry-of-POST.
@@ -1360,7 +1361,7 @@ Depends on Phase 13.
 
 ### Phase 21 — Shard ownership (**implemented**, PR-24)
 
-Depends on Phase 13. This is the clone's horizontal scale. It replaces Phase 9 for that purpose. `docker-compose.yml` still runs one engine replica; running a second replica in Compose is Phase 22. Tests start two engine contexts against one Postgres and one Kafka.
+Depends on Phase 13. This is the clone's horizontal scale. It replaces Phase 9 for that purpose. `docker-compose.yml` runs one engine replica. Running more is a deployment choice in [`docs/production.md`](production.md), using the lease this phase implements. Tests start two engine contexts against one Postgres and one Kafka.
 
 **Shard map.** The shard count is `workflow.shard.count` (default 16) and is fixed for the life of the database. An execution's shard is `Math.floorMod(workflowId.hashCode(), count)`. `UUID.hashCode` is the Java specification (stable across JVMs). `floorMod` is required because a negative hash must still land in `0 .. count-1`. Admission stores that number on `workflow_instance.shard_id` and never changes it. A stored value that disagrees with the hash is not appended.
 
@@ -1390,15 +1391,19 @@ Every append transaction calls `ShardOwnership.fence` before it dirties the inst
 
 `@Version` counts are unchanged: the lease update is a different row, and a fenced append does not dirty the instance. Happy path is still 11, `failAt=CREATE_ORDER` is still 3, and `failAt=PROCESS_PAYMENT` is still 11.
 
-### Phase 22 — Production platform (**Planned**)
+### Phase 22 — Production platform (**implemented**, PR-25)
 
-Depends on Phase 15 and Phase 21.
+Depends on Phase 21. Three items are in the code. Namespaces, history retention and archival, more than one Compose replica, CI, Kafka authentication, and observability past health and logs are specified in [`docs/production.md`](production.md) and are not built here. Real side effects still go through the Phase 6 activity completion row.
 
-- Authentication, TLS at the edge, and separate database credentials. The laptop bind and the Compose password `workflow` stop being the deployment story.
-- Namespaces once a single tenant is operable.
-- History retention and archival.
-- More than one replica of a shard owner, with the ownership rule from Phase 21.
-- CI. Real side effects go through the Phase 6 activity completion row.
+**Authentication.** `ApiKeyAuthFilter` requires `Authorization: Bearer` on `/api/v1` and every path under it. Tokens are `workflow.auth.api-keys` (`WORKFLOW_AUTH_API_KEYS`), a comma-separated secret with no default. An empty value aborts startup. Missing, malformed, and unknown tokens return `401` and `{"error":"Unauthorized"}`. The token is not logged and is not taken from the query string. Comparison is SHA-256 plus `MessageDigest.isEqual` over every configured token. `/actuator/health` stays open. `/scalar` and `/v3/api-docs` are outside the prefix. A later route under `/api/v1/` (signals, queries, cancel, terminate, list) is covered without editing the filter. Phase 22 keys are full access. The denial writer can emit `{"error":"Forbidden"}` for a later authorization check; nothing returns 403 today.
+
+**TLS.** Caddy publishes `127.0.0.1:8443`, terminates a certificate from `scripts/generate-dev-certs.sh` (gitignored, not a committed key), and reverse-proxies to `engine:8080` on the Compose network. The engine port is not published. The engine process still speaks HTTP. Tests call the engine directly and do not start the proxy.
+
+**Database credentials.** The image bootstrap user is a superuser and is not an application user. Compose init creates `workflow_migrator` (Flyway) and `workflow_runtime` (the engine), and the same split on the worker database (`worker_migrator`, `worker_runtime`). The runtime role has DML only. `ALTER DEFAULT PRIVILEGES FOR ROLE` the migrator covers tables a later migration creates. `V14` revokes the engine runtime role's privileges on `flyway_schema_history` when that role exists. Demo passwords in Compose are local-only. A laptop volume from before this phase needs `docker compose down -v`. Tests other than the privilege tests still use the Testcontainers superuser.
+
+**Replicas.** Compose still runs one engine. Phase 21 leases are how a second process appends. How to run N of them, with disjoint `workflow.shard.prefer` ranges, is [`docs/production.md`](production.md). Do not set Compose `replicas` above 1.
+
+`@Version` counts are unchanged: happy path 11, `failAt=CREATE_ORDER` 3, `failAt=PROCESS_PAYMENT` 11.
 
 ### Phase 23 — Cancellation, termination, heartbeats, and activity retry policy (**Planned**)
 
@@ -1476,7 +1481,7 @@ This is the Phase 1 fork that actually affects correctness.
 
 ### Phase 1 threat model
 
-The engine binds to localhost for a developer laptop. There is no authentication, no TLS termination in-app, and no multi-tenant isolation. **Do not expose port 8080 past the laptop.**
+Phase 1 bound the engine to the laptop with no authentication and no TLS. Phase 22 is the deployment story: bearer tokens on `/api/v1/**`, TLS at Caddy, and separate database roles. There is still no multi-tenant isolation (namespaces are design-only in [`docs/production.md`](production.md)). The engine port is not published. Hosts use `https://127.0.0.1:8443`. Do not publish port 8080.
 
 Threats that already exist locally:
 
@@ -1486,13 +1491,14 @@ Threats that already exist locally:
 - **`failAt` kill switch:** client-supplied. Acceptable only because stubs are demo adapters. Phase 5 workers ignore it outside the test profile.
 - **Actuator:** expose **`health` only** (`management.endpoints.web.exposure.include=health`). Do not enable `env`, `heapdump`, `beans`, or `configprops`.
 
-### Planned before any non-local deploy
+### In place since Phase 22
 
-- Authn on REST (API key first; OIDC if we have users).
-- Separate DB credentials, no superuser in `application.yml`.
-- Secrets not in git.
-- TLS at the edge.
-- Audit of who started a workflow (**pairs naturally with `workflow_event`**).
+- Authn on REST: bearer API keys from `WORKFLOW_AUTH_API_KEYS`. OIDC waits until there are users. See [`docs/production.md`](production.md).
+- Separate DB credentials. The bootstrap superuser is not in `application.yml`. Flyway uses the migrator role; the process uses the runtime role.
+- TLS at the edge (Caddy). The dev certificate is generated, not committed.
+- Compose demo passwords and `local-demo-key` are local-only.
+
+Still design-only, in [`docs/production.md`](production.md): namespaces, retention and archival, Kafka authentication, CI, and an audit record of which API key admitted a workflow. `workflow_event.owner_id` records which engine appended. It does not record the caller.
 
 ### Workers (**Planned**)
 
@@ -1546,9 +1552,9 @@ Phase 1 has no migrator-down story beyond "drop the database" on a laptop. Flywa
 - Activity idempotency if side effects exist (Phase 6).
 - For the current-state engine: claiming and a multi-instance scheduler (optional Phase 9).
 - For the clone: one shard owner appends each execution's history (Phase 21, implemented). Phase 9's row claim is not that design. Tests run two engine contexts against one Postgres.
-- `docker-compose.yml` still has one engine service. Setting `replicas: 2` there is Phase 22, not this phase.
+- `docker-compose.yml` has one engine service. Setting `replicas: 2` there is a deployment change described in [`docs/production.md`](production.md), not a switch this file turns on.
 
-Turning `replicas: 2` on the Compose engine before Phase 22 is a defect, not a scale-up. Two processes are supported when each appends only for shards it currently leases.
+Two processes are supported when each appends only for shards it currently leases. Compose stays at one engine so the laptop path stays one process.
 
 ---
 
@@ -1601,6 +1607,8 @@ curl -s http://localhost:8080/api/v1/workflows/<id>
 # poll until status=COMPLETED
 ```
 
+Phase 22 replaced the live run story. The engine port is not published. TLS ends at Caddy on `https://localhost:8443`, and `/api/v1` requires a bearer token. The current commands are in the README.
+
 ---
 
 ## Risks
@@ -1613,7 +1621,7 @@ curl -s http://localhost:8080/api/v1/workflows/<id>
 | Phase 2 auto-resume double-charges once stubs become real | High | Phase 2 tests prove double-invoke; Phase 6 is the fix; PR-09 is a hard dep of side-effect PRs |
 | `@Version` plus manual increment | Medium | Forbidden; tests lock `version==10` |
 | Persist-then-publish in Phase 5 loses a Kafka message | Medium | `RUNNING` scanner republishes; outbox *replaces* the dashed path |
-| Compose `replicas > 1` before Phase 22 | High | Phase 21 leases are implemented and tested with two contexts. Compose stays one engine replica until Phase 22. |
+| Compose `replicas > 1` without disjoint shard preferences | High | Phase 21 leases fence appends. Compose stays one engine. N replicas are a deployment choice in `docs/production.md`. |
 | Describing Phase 7 as the finished Temporal clone | High | Status table; product-destination list |
 | `failAt` ships in production workers | Medium | Phase 5 profile rule |
 
@@ -1819,14 +1827,14 @@ gRPC-if-Kafka-is-slow is not this PR. Task queues and task tokens are PR-18.
 - **Title:** One history owner per shard
 - **Files/components:** `shard_lease` (`V13`); `ShardOwnership` fence and `shard-lease-` renewal; per-owner Kafka groups; two-server test
 - **Depends on:** PR-16
-- **Description:** One server appends each execution. A higher epoch fences the previous owner. Compose stays one engine replica until Phase 22. See [Phase 21](#phase-21--shard-ownership-implemented-pr-24).
+- **Description:** One server appends each execution. A higher epoch fences the previous owner. Compose stays one engine replica. See [Phase 21](#phase-21--shard-ownership-implemented-pr-24).
 
-### PR-25 — Production platform (**Phase 22**)
+### PR-25 — Production platform (**Phase 22**, **implemented**)
 
-- **Title:** Auth, TLS, retention, and a replicated shard owner
-- **Files/components:** edge auth and TLS; namespace; history retention; CI
-- **Depends on:** PR-18 and PR-24
-- **Description:** Real side effects still go through the Phase 6 activity completion row.
+- **Title:** Auth, TLS at the edge, and least-privilege database roles
+- **Files/components:** `ApiKeyAuthFilter` on `/api/v1/**`; Caddy on `127.0.0.1:8443`; migrator and runtime roles; `V14` revoke on `flyway_schema_history`; [`docs/production.md`](production.md) for namespaces, retention, replicas, CI
+- **Depends on:** PR-24
+- **Description:** Bearer tokens, TLS terminated in front of the engine, Flyway as owner and the process as DML-only. Namespaces, retention, archival, a second Compose replica, and CI are design-only. Real side effects still go through the Phase 6 activity completion row. See [Phase 22](#phase-22--production-platform-implemented-pr-25).
 
 ### PR-26 — Cancellation, termination, and heartbeats (**Phase 23**)
 

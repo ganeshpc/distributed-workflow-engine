@@ -4,13 +4,17 @@ server:
 spring:
   datasource:
     url: jdbc:postgresql://localhost:5432/workflow
-    username: workflow
-    password: workflow
+    # Least-privilege role. Local demo password only. Not the bootstrap superuser.
+    username: ${WORKFLOW_DB_USERNAME:workflow_runtime}
+    password: ${WORKFLOW_DB_PASSWORD:workflow_runtime}
   jpa:
     hibernate:
       ddl-auto: none
   flyway:
     enabled: true
+    # User and password stay unset so tests keep the datasource user.
+    # Compose and the host run set SPRING_FLYWAY_URL, SPRING_FLYWAY_USER, and
+    # SPRING_FLYWAY_PASSWORD to the migrator role. Do not set the bootstrap superuser.
   kafka:
     bootstrap-servers: localhost:9092
     consumer:
@@ -55,6 +59,9 @@ workflow:
     timeout-ms: 10000
     retry-initial-backoff-ms: 1000
     retry-max-backoff-ms: 60000
+  auth:
+    # Comma-separated bearer tokens. Empty refuses startup. No default token.
+    api-keys: ${WORKFLOW_AUTH_API_KEYS:}
 
 springdoc:
   paths-to-match: /api/**

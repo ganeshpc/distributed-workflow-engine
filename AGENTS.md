@@ -30,9 +30,11 @@ Honesty labels used in `docs/architecture.md`:
 - **Planned** — later increment. Do not start unless the user asked for that phase.
 - **Theoretical** — discussed, and not part of the Temporal-clone destination unless a later revision promotes it.
 
-Current code is Phase 21: history in `workflow_event` is the source of truth, and `workflow_instance` / `workflow_step` are a projection that `WorkflowProjection` updates in the same transaction as each event. The engine schedules a workflow task (`workflow.tasks`). The worker's `OrderWorkflowDecider` replays the history and returns commands (`workflow.task.results`). `CommandMatcher` appends only commands that match or extend recorded history. A mismatch appends `WORKFLOW_TASK_FAILED` and a retry, and nothing for the commands. Activities still use `activity.tasks` / `activity.results`, and the worker still stores a finished attempt so a redelivery of the same `(workflowId, step, attempt)` publishes the stored result. Compensation is decider code. `FAILED`, `COMPENSATED`, and `COMPLETED` are not retried. `RecoveryScanner` republishes the outstanding workflow task from history, and `TimeoutPoller` times out activities and workflow tasks, and both do that only for shards this process holds.
+Current code is Phase 22: bearer authentication on `/api/v1/**`, TLS terminated by the Compose edge proxy, and separate migrator and runtime database roles. Under that, history in `workflow_event` is the source of truth, and `workflow_instance` / `workflow_step` are a projection that `WorkflowProjection` updates in the same transaction as each event. The engine schedules a workflow task (`workflow.tasks`). The worker's `OrderWorkflowDecider` replays the history and returns commands (`workflow.task.results`). `CommandMatcher` appends only commands that match or extend recorded history. A mismatch appends `WORKFLOW_TASK_FAILED` and a retry, and nothing for the commands. Activities still use `activity.tasks` / `activity.results`, and the worker still stores a finished attempt so a redelivery of the same `(workflowId, step, attempt)` publishes the stored result. Compensation is decider code. `FAILED`, `COMPENSATED`, and `COMPLETED` are not retried. `RecoveryScanner` republishes the outstanding workflow task from history, and `TimeoutPoller` times out activities and workflow tasks, and both do that only for shards this process holds.
 
-Phase 21 shard ownership: `shard_id = floorMod(UUID.hashCode(), workflow.shard.count)` (default 16) is stored on the execution at admission and does not change. `shard_lease.epoch` is the fencing token. Acquiring, stealing, or releasing a shard increments it. `ShardOwnership.fence`, inside the append transaction, locks that row and appends only when this process still holds the epoch it acquired. A stale owner writes zero events. Renewal runs on the `shard-lease-` thread using the engine `Clock`; a failed renew drops that shard immediately. Admission picks a workflow id on a shard this process holds. Each process uses its own Kafka consumer group (the group id contains `workflow.shard.owner-id`) and acknowledges results for other shards without appending. `GET` and an idempotent `POST` do not append. Graceful shutdown clears the owner and increments the epoch. Process death leaves the row until `leased_until`. `docker-compose.yml` still runs one engine replica; do not set `replicas > 1` there (Phase 22). `@Version` counts stay 11 / 3 / 11. The next clone phase is Phase 15 (matching) when that phase is requested. Phases 8 and 9 are not planned (Phase 15 and Phase 21 replace them). Phases 10 and 12 are withdrawn. Phase 23 (cancellation, termination, activity heartbeats, and activity retry policy) was added to the roadmap after Phase 22. Do not scaffold signals, timer steps, a second worker, task queues, task tokens, a workflow SDK, or a designer until the phase that owns them.
+Phase 21 shard ownership: `shard_id = floorMod(UUID.hashCode(), workflow.shard.count)` (default 16) is stored on the execution at admission and does not change. `shard_lease.epoch` is the fencing token. Acquiring, stealing, or releasing a shard increments it. `ShardOwnership.fence`, inside the append transaction, locks that row and appends only when this process still holds the epoch it acquired. A stale owner writes zero events. Renewal runs on the `shard-lease-` thread using the engine `Clock`; a failed renew drops that shard immediately. Admission picks a workflow id on a shard this process holds. Each process uses its own Kafka consumer group (the group id contains `workflow.shard.owner-id`) and acknowledges results for other shards without appending. `GET` and an idempotent `POST` do not append. Graceful shutdown clears the owner and increments the epoch. Process death leaves the row until `leased_until`. `docker-compose.yml` runs one engine replica. More replicas are a deployment of this lease, described in `docs/production.md`. Do not set `replicas` above 1 in Compose. `@Version` counts stay 11 / 3 / 11. The next clone phase is Phase 15 (matching) when that phase is requested. Phases 8 and 9 are not planned (Phase 15 and Phase 21 replace them). Phases 10 and 12 are withdrawn. Phase 23 (cancellation, termination, activity heartbeats, and activity retry policy) was added to the roadmap after Phase 22. Do not scaffold signals, timer steps, a second worker, task queues, task tokens, a workflow SDK, or a designer until the phase that owns them.
+
+Phase 22 authentication: `ApiKeyAuthFilter` matches the prefix `/api/v1`, so a later route under that prefix is covered without an edit. Tokens come from `workflow.auth.api-keys` (`WORKFLOW_AUTH_API_KEYS`). There is no default. Empty configuration refuses startup. `401` body is `{"error":"Unauthorized"}`. Do not log the credential. `/actuator/health` is open. HTTP tests send `TestCredentials.AUTHORIZATION`. Flyway uses the migrator role when `SPRING_FLYWAY_USER` is set (`workflow_migrator` on the engine database, `worker_migrator` on the worker database). The datasource user is the runtime role and has DML only. `ALTER DEFAULT PRIVILEGES FOR ROLE` the migrator covers tables later migrations create. `V14` revokes `workflow_runtime` on `flyway_schema_history` when that role exists. The Postgres bootstrap user is `postgres` and is not an application credential. Compose demo passwords and `local-demo-key` are local-only. TLS material comes from `scripts/generate-dev-certs.sh` and is gitignored. Namespaces, retention, archival, CI, and Kafka SASL are design-only in `docs/production.md`.
 
 
 ---
@@ -47,9 +49,9 @@ Phase 21 shard ownership: `shard_id = floorMod(UUID.hashCode(), workflow.shard.c
 | Persistence | PostgreSQL 16, Flyway SQL, Spring Data JPA |
 | API | REST JSON under `/api/v1` |
 | Tests | JUnit Jupiter (managed JUnit 6), AssertJ, Spring Boot Test, Testcontainers 2 PostgreSQL |
-| Local infra | `docker-compose.yml` — Postgres, worker Postgres, Kafka, engine, and worker |
+| Local infra | `docker-compose.yml` — Postgres, worker Postgres, Kafka, engine, Caddy (TLS), and worker |
 
-Do not add Spring Statemachine, Kafka, Redis, Elasticsearch, gRPC, Micrometer dashboards, or extra Compose services unless the matching phase is in progress.
+Do not add Spring Statemachine, Kafka, Redis, Elasticsearch, gRPC, or Micrometer dashboards unless the matching phase is in progress. Phase 22 adds the Caddy edge proxy. Do not add further Compose services without a phase that asks for them.
 
 ---
 
@@ -186,14 +188,14 @@ The worker's invoker is local to that process. Lookup miss → `ActivityResult(f
 
 | Where | What | Client sees |
 |---|---|---|
-| Request thread (POST/GET) | Validation, admit transaction, unique-violation reload, GET load, no shard held | `400` / `404` / `413` / `503` / `500`. Generic body. **No SQL.** |
+| Request thread (POST/GET) | Missing credential, validation, admit transaction, unique-violation reload, GET load, no shard held | `401` / `400` / `404` / `413` / `503` / `500`. Generic body. **No SQL.** `401` is written by `ApiKeyAuthFilter` before the controller. |
 | Executor / `TaskExecutor` thread | Persistence, `@Version` conflict, unexpected transition failure | Log ERROR with `workflowId`. **Stop.** Do not retry the activity. Do not mark the step `FAILED`. Subsequent `GET` is `200` with the leftover. |
 
 ---
 
 ## REST surface (Phase 1)
 
-Base path `/api/v1`. JSON. No auth. Bind for local use only.
+Base path `/api/v1`. JSON. Bearer API key required (`Authorization: Bearer`). `/actuator/health` stays open. The Compose edge binds to localhost.
 
 | Method | Path | Contract |
 |---|---|---|
@@ -208,7 +210,7 @@ Payload limit **65536 bytes** via servlet `Filter` on `/api/` POST/PUT/PATCH. `C
 
 Actuator: expose **`health` only**. Do not enable `env`, `heapdump`, `beans`, or `configprops`.
 
-Error bodies are generic (`Bad Request`, `Not Found`, `Payload Too Large`, `Service Unavailable`, `Internal Server Error`). Never include SQLSTATE, SQL text, connection strings, or stack traces.
+Error bodies are generic (`Bad Request`, `Unauthorized`, `Forbidden`, `Not Found`, `Payload Too Large`, `Service Unavailable`, `Internal Server Error`). Never include SQLSTATE, SQL text, connection strings, stack traces, or credentials. `Forbidden` is the body a later authorization check must use. Phase 22 keys are full access, so requests that fail the bearer check are `401`.
 
 ---
 
@@ -221,7 +223,7 @@ Error bodies are generic (`Bad Request`, `Not Found`, `Payload Too Large`, `Serv
 - Do not add `CANCELED` / `TIMED_OUT` / `COMPENSATING` status values or check constraints until a phase branches on that status. Phase 3 records timeouts as `FAILED` with error `TIMED_OUT` and column `deadline_at`.
 - Schema PRs after Phase 1 are expand/contract if rows exist that matter.
 
-New migrations: `V{n}__{snake_description}.sql`. Never edit an applied `V1__init.sql` once this database has been used beyond a disposable laptop drop.
+New migrations: `V{n}__{snake_description}.sql`. Never edit an applied `V1__init.sql` once this database has been used beyond a disposable laptop drop. Phase 22 database roles are created by the Compose init scripts, not by Flyway. `V14` only revokes `workflow_runtime` on `flyway_schema_history`.
 
 ---
 
@@ -328,6 +330,7 @@ When a type or package introduces a project concept, the Javadoc (type, `package
 | Admit snapshot vs polled `GET` | `WorkflowController`, `AdmissionResult` |
 | Engine metadata consistency vs business saga eventual consistency | `docs/architecture.md` and engine `package-info` / application types as touched |
 | Shard, lease, epoch (fencing token) | `ShardOwnership`, `shard_lease` |
+| Bearer API key | `ApiKeyAuthFilter`, `ApiKeyAuthProperties` |
 
 When you add a new concept (retry policy, `next_attempt_at`, outbox, compensation, `SKIP LOCKED`, …), define it in Javadoc at the first type that implements it, not only in the design doc.
 
@@ -392,7 +395,7 @@ Required fields: `workflowId`, `type`, `step`, `attempt`, `status`, `version`.
 - INFO: lifecycle transitions. Do not log full `input_json` / `output_json` at INFO (PII).
 - DEBUG: stub output if needed.
 - ERROR: executor-thread infrastructure failures, unexpected request-thread errors.
-- WARN: database unreachable on the request thread (`503`).
+- WARN: database unreachable on the request thread (`503`), and a rejected API key (`401`) with `path` and `reason` only. Never log the credential.
 
 No Prometheus, Jaeger, ELK, or Zipkin in Compose until Phase 11.
 
@@ -415,7 +418,7 @@ No Prometheus, Jaeger, ELK, or Zipkin in Compose until Phase 11.
 - Shard ownership: two engine contexts and one Postgres. Each shard has one owner. An execution started on either server completes with gap-free `event_id`s appended only by that shard's owner. A stale epoch appends nothing. After lease expiry (move the `Clock`) the survivor acquires a crashed owner's shards and finishes the execution. Graceful shutdown clears the owner before the method returns.
 - Concurrent admit with the same key: one instance, one executor submit. Test the unique-violation path, not only sequential SELECT-then-INSERT.
 - Idempotent `200` must not submit a second executor.
-- HTTP: unknown type / missing key → `400`; unknown id → `404`; body `> 64 KB` → `413`.
+- HTTP: unknown type / missing key → `400`; unknown id → `404`; body `> 64 KB` → `413`. Missing or unknown bearer token on `/api/v1/**` → `401` with body `Unauthorized`. `/actuator/health` stays open. HTTP tests send `Authorization: Bearer` from `TestCredentials`. `TestApiKeyEnvironmentPostProcessor` installs that key. Do not add `engine/src/test/resources/application.yml`; a second file of that name hides the engine config, including the Kafka JSON serializer. The runtime DB role cannot `CREATE TABLE`; Flyway as the migrator role still applies.
 - Keep `WorkflowExecutorPackageTest` (no worker references from `runtime` or `history`) passing.
 - Reset stub hooks/counters in `@BeforeEach` / `@AfterEach` when tests share JVM-static stub state.
 - New behavior needs a test that would fail if the invariant were broken. Do not add features that cannot be tested locally with Maven + Testcontainers.
@@ -427,29 +430,51 @@ Run `mvn test` before considering work done. There is no CI requirement in Phase
 ## Local run
 
 ```text
+./scripts/generate-dev-certs.sh
 docker compose up -d --build
-# Postgres, Kafka, engine on 127.0.0.1:8080, and the worker
+# Postgres, worker Postgres, Kafka, engine (internal :8080), Caddy on 127.0.0.1:8443, worker
 ```
 
-Host-side `mvn spring-boot:run` stays available: `docker compose up -d postgres worker-postgres kafka`, then run `engine` and `worker` on the laptop. The engine uses `localhost:5432`. The worker uses `localhost:5433`. Both use `localhost:9092`. Containers use `postgres:5432`, `worker-postgres:5432`, and `kafka:19092`.
+Health: `curl -sk https://localhost:8443/actuator/health` → `{"status":"UP"}`.
 
-Health: `curl -s http://localhost:8080/actuator/health` → `{"status":"UP"}`.
+API (local demo token `local-demo-key`):
+
+```text
+curl -sk -D - -X POST https://localhost:8443/api/v1/workflows \
+  -H 'Authorization: Bearer local-demo-key' \
+  -H 'Content-Type: application/json' \
+  -d '{"type":"ORDER","idempotencyKey":"order-1001","input":{"customerId":"cust-9","amountCents":4999}}'
+```
+
+Host-side `mvn spring-boot:run` stays available: `docker compose up -d postgres worker-postgres kafka`, then run `engine` and `worker` on the laptop. Pass the migrator on the command, not as a shell export that `mvn test` would inherit:
+
+```text
+SPRING_FLYWAY_URL=jdbc:postgresql://localhost:5432/workflow \
+SPRING_FLYWAY_USER=workflow_migrator \
+SPRING_FLYWAY_PASSWORD=workflow_migrator \
+WORKFLOW_AUTH_API_KEYS=local-demo-key \
+mvn -pl engine -am spring-boot:run
+```
+
+The worker command sets `SPRING_FLYWAY_URL=jdbc:postgresql://localhost:5433/worker`, `SPRING_FLYWAY_USER=worker_migrator`, and `SPRING_FLYWAY_PASSWORD=worker_migrator`. The engine datasource default is `workflow_runtime` on `localhost:5432`. The worker datasource default is `worker_runtime` on `localhost:5433`. Both use `localhost:9092`. Containers use `postgres:5432`, `worker-postgres:5432`, and `kafka:19092`.
 
 Parent POM skips `spring-boot-maven-plugin` so reactor CLI goals do not run against `engine-api`. `engine` sets `<skip>false</skip>` and `mainClass` `com.workflowengine.WorkflowEngineApplication`. Keep that split.
 
-Do not expose port 8080 past the laptop. Demo idempotency keys should be unguessable if the API is ever networked.
+Do not publish port 8080. Demo idempotency keys should be unguessable. Demo passwords and `local-demo-key` are local-only. A volume from before Phase 22 needs `docker compose down -v`.
 
 ---
 
 ## Security
 
-Phase 1 is localhost, no auth, no TLS.
+Phase 22: bearer API keys on `/api/v1/**`, TLS at Caddy, runtime DB roles with DML only. Details and the design-only items (namespaces, retention, Kafka SASL, CI) are in `docs/production.md`.
 
-- 64 KB body filter is required (DoS).
-- Do not log PII payloads at INFO.
-- Do not commit secrets, `.env`, or real credentials. Compose demo password `workflow` is local-only.
+- 64 KB body filter is required (DoS). It runs after the auth filter, so an anonymous oversized body is `401`.
+- Do not log PII payloads at INFO. Do not log `Authorization` or configured API keys.
+- Do not commit secrets, `.env`, private keys, or real credentials. `docker/certs/` is gitignored. Compose demo passwords and `local-demo-key` are local-only.
+- The Postgres bootstrap user `postgres` is not an application credential. Do not put it in `application.yml`.
+- `401` and `403` bodies are generic (`Unauthorized`, `Forbidden`).
 - Do not treat `failAt` as a production kill switch.
-- Planned before any non-local deploy: authn, separate DB credentials, TLS at the edge, no superuser in committed config.
+- Actuator stays health-only. `env` would print the API keys.
 
 ---
 
@@ -468,7 +493,7 @@ Refuse even if it photographs well. Changing these requires an architecture-doc 
 - Spring Statemachine as the durability story
 - One `@Transactional` around admission + all invokes
 - Starting the executor on idempotent `200` (scanner resumes leftovers; POST `200` must not submit)
-- `replicas > 1` in `docker-compose.yml` until Phase 22. Phase 21 shard ownership is implemented: a second engine process may append only for shards it currently leases, and tests cover that. Compose still runs one engine.
+- `replicas > 1` in `docker-compose.yml`. Phase 21 shard ownership is implemented: a second engine process may append only for shards it currently leases, and tests cover that. Compose runs one engine. N replicas are described in `docs/production.md`.
 - Optional idempotency keys before a list or lookup-by-key API exists
 - Output chaining between steps
 - Query handlers inside the current-state API. `GET` of stored state is the Phase 7 query. History query handlers arrive with replay.

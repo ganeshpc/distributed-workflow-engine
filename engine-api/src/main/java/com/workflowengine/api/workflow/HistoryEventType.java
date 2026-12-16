@@ -14,9 +14,11 @@ package com.workflowengine.api.workflow;
  * non-determinism checks compare commands against exactly these. Workflow-task
  * events record the decision loop itself. External events
  * ({@link #ACTIVITY_COMPLETED}, {@link #ACTIVITY_FAILED},
- * {@link #ACTIVITY_TIMED_OUT}, {@link #TIMER_FIRED}, {@link #WORKFLOW_SIGNALED})
- * record something the workflow did not decide and therefore cause a new
- * workflow task when none is outstanding.
+ * {@link #ACTIVITY_TIMED_OUT}, {@link #TIMER_FIRED}, {@link #WORKFLOW_SIGNALED},
+ * {@link #WORKFLOW_CANCEL_REQUESTED}) record something the workflow did not
+ * decide and therefore cause a new workflow task when none is outstanding.
+ * {@link #WORKFLOW_TERMINATED} closes the execution in the same transaction
+ * and does not schedule a workflow task. Heartbeats are not events.
  *
  * <p>Immutable and safe to share across threads.
  */
@@ -113,5 +115,27 @@ public enum HistoryEventType {
      * name and the payload is the JSON body. Order in history is the delivery
      * order. Schedules a workflow task when none is outstanding.
      */
-    WORKFLOW_SIGNALED
+    WORKFLOW_SIGNALED,
+
+    /**
+     * External event: a client asked the workflow to cancel. The workflow
+     * observes it at the next yield and may run cleanup. A second request
+     * while this event is already in an open execution appends nothing.
+     * Schedules a workflow task when none is outstanding.
+     */
+    WORKFLOW_CANCEL_REQUESTED,
+
+    /**
+     * Command event: the workflow finished as canceled after it had observed
+     * {@link #WORKFLOW_CANCEL_REQUESTED}. The execution is closed. The
+     * projection status is {@code CANCELED}.
+     */
+    WORKFLOW_CANCELED,
+
+    /**
+     * External event: a client terminated the execution. The projection status
+     * is {@code TERMINATED}. Workflow code does not run. No later event is
+     * appended for this execution.
+     */
+    WORKFLOW_TERMINATED
 }

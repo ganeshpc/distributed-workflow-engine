@@ -1,5 +1,6 @@
 package com.workflowengine.runtime;
 
+import com.workflowengine.api.activity.ActivityHeartbeatResponse;
 import com.workflowengine.api.activity.ActivityTask;
 import com.workflowengine.api.matching.TaskQueueNames;
 import com.workflowengine.api.workflow.QueryTask;
@@ -35,6 +36,7 @@ public class KafkaTaskPublisher implements TaskPublisher {
     private final String activityTopicPrefix;
     private final String workflowTopicPrefix;
     private final String queryTopicPrefix;
+    private final String heartbeatResultsTopic;
 
     /**
      * Builds the publisher.
@@ -43,17 +45,20 @@ public class KafkaTaskPublisher implements TaskPublisher {
      * @param activityTopicPrefix prefix for activity queues, default {@code activity.tasks.}
      * @param workflowTopicPrefix prefix for workflow queues, default {@code workflow.tasks.}
      * @param queryTopicPrefix prefix for query queues, default {@code workflow.queries.}
+     * @param heartbeatResultsTopic topic of heartbeat replies, default {@code activity.heartbeat.results}
      */
     public KafkaTaskPublisher(
             KafkaTemplate<String, Object> kafka,
             @Value("${workflow.dispatch.activity-task-topic-prefix:activity.tasks.}") String activityTopicPrefix,
             @Value("${workflow.dispatch.workflow-task-topic-prefix:workflow.tasks.}") String workflowTopicPrefix,
-            @Value("${workflow.dispatch.query-topic-prefix:workflow.queries.}") String queryTopicPrefix
+            @Value("${workflow.dispatch.query-topic-prefix:workflow.queries.}") String queryTopicPrefix,
+            @Value("${workflow.dispatch.heartbeat-results-topic:activity.heartbeat.results}") String heartbeatResultsTopic
     ) {
         this.kafka = kafka;
         this.activityTopicPrefix = activityTopicPrefix;
         this.workflowTopicPrefix = workflowTopicPrefix;
         this.queryTopicPrefix = queryTopicPrefix;
+        this.heartbeatResultsTopic = heartbeatResultsTopic;
     }
 
     /** {@inheritDoc} */
@@ -68,6 +73,12 @@ public class KafkaTaskPublisher implements TaskPublisher {
     public void publishQuery(QueryTask task) {
         send(TaskQueueNames.topic(queryTopicPrefix, task.taskQueue()), task.workflowId(), task,
                 "query queue=" + task.taskQueue() + " name=" + task.queryName());
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public void publishHeartbeatResponse(String taskToken, ActivityHeartbeatResponse response) {
+        send(heartbeatResultsTopic, taskToken, response, "heartbeat response");
     }
 
     /** {@inheritDoc} */
@@ -87,15 +98,31 @@ public class KafkaTaskPublisher implements TaskPublisher {
      * @throws IllegalStateException when the send fails or is interrupted
      */
     private void send(String topic, UUID workflowId, Object value, String what) {
+        send(topic, workflowId.toString(), value, what + " workflowId=" + workflowId);
+    }
+
+    /**
+     * Sends one record and waits up to 10 seconds for the broker ack.
+     *
+     * <p>The key is not logged. Heartbeat replies use the activity token as the
+     * key; workflow and activity tasks use the workflow id.
+     *
+     * @param topic destination topic
+     * @param key record key
+     * @param value record value
+     * @param what description for the failure message; must not contain a token
+     * @throws IllegalStateException when the send fails or is interrupted
+     */
+    private void send(String topic, String key, Object value, String what) {
         try {
-            kafka.send(topic, workflowId.toString(), value).get(10, TimeUnit.SECONDS);
+            kafka.send(topic, key, value).get(10, TimeUnit.SECONDS);
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("interrupted publishing " + what, ex);
         } catch (RuntimeException ex) {
             throw ex;
         } catch (Exception ex) {
-            throw new IllegalStateException("publish failed workflowId=" + workflowId + " " + what, ex);
+            throw new IllegalStateException("publish failed " + what, ex);
         }
     }
 }

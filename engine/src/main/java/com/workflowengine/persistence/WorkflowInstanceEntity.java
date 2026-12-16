@@ -113,6 +113,14 @@ public class WorkflowInstanceEntity {
     private String error;
 
     /**
+     * True after {@code WORKFLOW_CANCEL_REQUESTED} has been appended. Phase 23
+     * projection of that event. A second cancel sees this flag and appends
+     * nothing. Not cleared when the execution later closes as {@code CANCELED}.
+     */
+    @Column(name = "cancel_requested", nullable = false)
+    private boolean cancelRequested;
+
+    /**
      * Id of the newest {@code workflow_event} row for this execution, or 0
      * before admission appends. The next append uses this plus one.
      */

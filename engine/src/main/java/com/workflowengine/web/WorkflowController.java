@@ -2,11 +2,13 @@ package com.workflowengine.web;
 
 import com.workflowengine.api.StartWorkflowCommand;
 import com.workflowengine.application.AdmissionResult;
+import com.workflowengine.application.CancelWorkflowService;
 import com.workflowengine.application.GetWorkflowService;
 import com.workflowengine.application.InvalidStartWorkflowException;
 import com.workflowengine.application.QueryWorkflowService;
 import com.workflowengine.application.SignalWorkflowService;
 import com.workflowengine.application.StartWorkflowService;
+import com.workflowengine.application.TerminateWorkflowService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.headers.Header;
@@ -54,6 +56,8 @@ public class WorkflowController {
     private final GetWorkflowService getWorkflowService;
     private final SignalWorkflowService signalWorkflowService;
     private final QueryWorkflowService queryWorkflowService;
+    private final CancelWorkflowService cancelWorkflowService;
+    private final TerminateWorkflowService terminateWorkflowService;
     private final ObjectMapper objectMapper;
 
     /**
@@ -156,6 +160,60 @@ public class WorkflowController {
             @RequestBody JsonNode body
     ) {
         signalWorkflowService.signal(id, name, write(body));
+    }
+
+    /**
+     * Asks the workflow to cancel.
+     *
+     * <p>The first request appends {@code WORKFLOW_CANCEL_REQUESTED} and is
+     * 202. A second request while that cancel is still pending appends nothing
+     * and is 200. A closed execution is 409. An unknown id is 404. Runs on
+     * the request thread and does not wait for the workflow to finish cleanup.
+     *
+     * @param id workflow id
+     * @return 202 when the request was appended, 200 when a cancel is already pending
+     * @throws com.workflowengine.application.WorkflowNotFoundException unknown id, 404
+     * @throws com.workflowengine.application.WorkflowClosedException closed execution, 409
+     */
+    @PostMapping("/{id}/cancel")
+    @Operation(summary = "Cancel a workflow", description = "Appends WORKFLOW_CANCEL_REQUESTED and "
+            + "schedules a workflow task when none is outstanding. The workflow may run cleanup "
+            + "and then closes as CANCELED. A second cancel while one is pending is 200 and appends nothing.")
+    @ApiResponses({
+            @ApiResponse(responseCode = "202", description = "Cancel request appended"),
+            @ApiResponse(responseCode = "200", description = "A cancel is already pending; nothing appended"),
+            @ApiResponse(responseCode = "404", description = "Unknown id"),
+            @ApiResponse(responseCode = "409", description = "Execution is closed")
+    })
+    public ResponseEntity<Void> cancel(@PathVariable("id") UUID id) {
+        if (cancelWorkflowService.cancel(id)) {
+            return ResponseEntity.accepted().build();
+        }
+        return ResponseEntity.ok().build();
+    }
+
+    /**
+     * Closes the execution immediately.
+     *
+     * <p>Appends {@code WORKFLOW_TERMINATED}. Workflow code does not run.
+     * Results that arrive after the commit append nothing. A closed execution
+     * is 409. An unknown id is 404.
+     *
+     * @param id workflow id
+     * @throws com.workflowengine.application.WorkflowNotFoundException unknown id, 404
+     * @throws com.workflowengine.application.WorkflowClosedException closed execution, 409
+     */
+    @PostMapping("/{id}/terminate")
+    @ResponseStatus(HttpStatus.ACCEPTED)
+    @Operation(summary = "Terminate a workflow", description = "Appends WORKFLOW_TERMINATED and "
+            + "closes the execution at once. Workflow code does not run. 409 when it is already closed.")
+    @ApiResponses({
+            @ApiResponse(responseCode = "202", description = "Execution terminated"),
+            @ApiResponse(responseCode = "404", description = "Unknown id"),
+            @ApiResponse(responseCode = "409", description = "Execution is closed")
+    })
+    public void terminate(@PathVariable("id") UUID id) {
+        terminateWorkflowService.terminate(id);
     }
 
     /**

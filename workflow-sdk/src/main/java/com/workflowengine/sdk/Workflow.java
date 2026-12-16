@@ -12,8 +12,10 @@ import java.util.function.BooleanSupplier;
  * {@code TIMER_FIRED}. {@link #await} parks with no command until the
  * condition is true. Signal handlers ({@link SignalMethod}) and query
  * handlers ({@link QueryMethod}) are methods on the workflow class; this type
- * does not register them. A version marker (Phase 18), child workflows
- * (Phase 19), and cancellation (Phase 23) are not here yet.
+ * does not register them. Phase 23 throws {@link CanceledFailure} at a yield
+ * when history contains {@code WORKFLOW_CANCEL_REQUESTED} before the next
+ * command. {@link #runDetached} is the cleanup scope that does not throw it.
+ * A version marker (Phase 18) and child workflows (Phase 19) are not here yet.
  *
  * <p>There is no clock, random source, or I/O on this type. {@link #sleep}
  * sends a duration, not a fire time. The engine clock computes the fire time
@@ -70,6 +72,39 @@ public final class Workflow {
             throw new IllegalArgumentException("condition is required");
         }
         session().awaitCondition(condition);
+    }
+
+    /**
+     * Whether {@code WORKFLOW_CANCEL_REQUESTED} is visible before the next command.
+     *
+     * <p>False while replaying a command that was recorded before the request,
+     * and false inside {@link #runDetached}. Workflow code that branches on
+     * this must do so at the same yield on every replay.
+     *
+     * @return true when cancellation should be observed now
+     * @throws IllegalStateException if called outside replay, or from a signal
+     * handler or a query
+     */
+    public static boolean isCancelRequested() {
+        return session().cancelRequested();
+    }
+
+    /**
+     * Runs {@code cleanup} without throwing {@link CanceledFailure}.
+     *
+     * <p>Compensation after a cancel belongs here. Activity calls inside
+     * {@code cleanup} schedule normally. The runnable must be deterministic.
+     *
+     * @param cleanup cleanup; not null
+     * @throws IllegalArgumentException if {@code cleanup} is null
+     * @throws IllegalStateException if called outside replay, or from a signal
+     * handler or a query
+     */
+    public static void runDetached(Runnable cleanup) {
+        if (cleanup == null) {
+            throw new IllegalArgumentException("cleanup is required");
+        }
+        session().runDetached(cleanup);
     }
 
     /**

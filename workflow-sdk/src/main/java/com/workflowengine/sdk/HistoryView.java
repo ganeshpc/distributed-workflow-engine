@@ -16,8 +16,10 @@ import java.util.Set;
  * Read-only index of one workflow task's history for replay.
  *
  * <p>Command events are {@code ACTIVITY_SCHEDULED}, {@code TIMER_STARTED},
- * {@code WORKFLOW_COMPLETED}, and {@code WORKFLOW_FAILED}, in the order the
- * engine recorded them. That is the same set {@code CommandMatcher} compares.
+ * {@code WORKFLOW_COMPLETED}, {@code WORKFLOW_FAILED}, and since Phase 23
+ * {@code WORKFLOW_CANCELED}, in the order the engine recorded them. That is
+ * the same set {@code CommandMatcher} compares. {@code WORKFLOW_CANCEL_REQUESTED}
+ * is remembered so a later yield can observe cancellation. It is not a command.
  * Activity results are indexed by activity name, which Phase 14 uses as the
  * activity's identity. A later result for the same name replaces the earlier
  * one. Signals stay in history order. A timer is fired when history contains
@@ -32,17 +34,20 @@ final class HistoryView {
     private final Map<String, ActivityOutcome> outcomes;
     private final List<Signal> signals;
     private final Set<Long> firedTimers;
+    private final Long cancelEventId;
 
     private HistoryView(
             List<HistoryEvent> commands,
             Map<String, ActivityOutcome> outcomes,
             List<Signal> signals,
-            Set<Long> firedTimers
+            Set<Long> firedTimers,
+            Long cancelEventId
     ) {
         this.commands = commands;
         this.outcomes = outcomes;
         this.signals = signals;
         this.firedTimers = firedTimers;
+        this.cancelEventId = cancelEventId;
     }
 
     /**
@@ -56,6 +61,7 @@ final class HistoryView {
         Map<String, ActivityOutcome> outcomes = new HashMap<>();
         List<Signal> signals = new ArrayList<>();
         Set<Long> firedTimers = new HashSet<>();
+        Long cancelEventId = null;
         for (HistoryEvent event : history) {
             if (commandType(event.eventType()) != null) {
                 commands.add(event);
@@ -71,11 +77,17 @@ final class HistoryView {
                         firedTimers.add(event.scheduledEventId());
                     }
                 }
+                case WORKFLOW_CANCEL_REQUESTED -> {
+                    if (cancelEventId == null) {
+                        cancelEventId = event.eventId();
+                    }
+                }
                 default -> {
                 }
             }
         }
-        return new HistoryView(List.copyOf(commands), Map.copyOf(outcomes), List.copyOf(signals), Set.copyOf(firedTimers));
+        return new HistoryView(List.copyOf(commands), Map.copyOf(outcomes), List.copyOf(signals),
+                Set.copyOf(firedTimers), cancelEventId);
     }
 
     /**
@@ -151,6 +163,7 @@ final class HistoryView {
             case TIMER_STARTED -> WorkflowCommandType.START_TIMER;
             case WORKFLOW_COMPLETED -> WorkflowCommandType.COMPLETE_WORKFLOW;
             case WORKFLOW_FAILED -> WorkflowCommandType.FAIL_WORKFLOW;
+            case WORKFLOW_CANCELED -> WorkflowCommandType.CANCEL_WORKFLOW;
             default -> null;
         };
     }
@@ -163,6 +176,30 @@ final class HistoryView {
      */
     boolean timerFired(long startedEventId) {
         return firedTimers.contains(startedEventId);
+    }
+
+    /**
+     * Whether cancellation is visible before the command at {@code commandIndex}.
+     *
+     * <p>Visible when history contains {@code WORKFLOW_CANCEL_REQUESTED} and
+     * that event is before the recorded command at {@code commandIndex}, or
+     * before the frontier when no command is recorded there. A command that
+     * was recorded before the cancel request stays invisible to cancellation,
+     * so replay reproduces it. The first request wins; a second event is not
+     * stored because the engine does not append one.
+     *
+     * @param commandIndex zero-based command position the workflow is about to issue
+     * @return true when workflow code should observe cancellation before that command
+     */
+    boolean cancelVisible(int commandIndex) {
+        if (cancelEventId == null) {
+            return false;
+        }
+        HistoryEvent next = commandAt(commandIndex);
+        if (next == null) {
+            return true;
+        }
+        return cancelEventId < next.eventId();
     }
 
     /**

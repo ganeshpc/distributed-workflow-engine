@@ -25,7 +25,11 @@ import java.util.concurrent.locks.ReentrantLock;
  * {@code workflow.worker.sticky-cache-size} (default 1000 executions). The
  * cache holds history only, not a suspended workflow. Since Phase 16 the
  * decider is the workflow SDK, which replays the cached prefix plus the new
- * events from the first event.
+ * events from the first event. A version marker is an ordinary event in that
+ * list: one recorded earlier stays in the prefix, and one just appended
+ * arrives in the new events. The key is the run id. A child or a
+ * continue-as-new run has a new id and an empty history, so
+ * {@link #extend} on that id does not return another run's prefix.
  *
  * <p>Thread-safe through one lock. Process-wide singleton. The bound is the
  * memory limit: each entry is the history of one hot execution, and the eldest

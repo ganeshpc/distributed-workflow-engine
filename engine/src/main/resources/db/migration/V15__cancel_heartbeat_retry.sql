@@ -1,12 +1,28 @@
 -- Phase 23: cancellation flag, heartbeat deadline, and durable activity retries.
 -- Heartbeats and intermediate retries are matching state. They are not history events.
 -- CANCELED and TERMINATED are terminal instance statuses. Spelling is one L.
+-- The status checks keep CONTINUED_AS_NEW from V11 and V12 and add the two new statuses
+-- on the instance and on both visibility tables.
 
 ALTER TABLE workflow_instance DROP CONSTRAINT chk_workflow_instance_status;
 ALTER TABLE workflow_instance ADD CONSTRAINT chk_workflow_instance_status
     CHECK (status IN (
         'PENDING', 'RUNNING', 'COMPLETED', 'FAILED', 'COMPENSATING', 'COMPENSATED',
-        'CANCELED', 'TERMINATED'
+        'CONTINUED_AS_NEW', 'CANCELED', 'TERMINATED'
+    ));
+
+ALTER TABLE visibility_task DROP CONSTRAINT chk_visibility_task_status;
+ALTER TABLE visibility_task ADD CONSTRAINT chk_visibility_task_status
+    CHECK (status IN (
+        'PENDING', 'RUNNING', 'COMPLETED', 'FAILED', 'COMPENSATING', 'COMPENSATED',
+        'CONTINUED_AS_NEW', 'CANCELED', 'TERMINATED'
+    ));
+
+ALTER TABLE workflow_visibility DROP CONSTRAINT chk_workflow_visibility_status;
+ALTER TABLE workflow_visibility ADD CONSTRAINT chk_workflow_visibility_status
+    CHECK (status IN (
+        'PENDING', 'RUNNING', 'COMPLETED', 'FAILED', 'COMPENSATING', 'COMPENSATED',
+        'CONTINUED_AS_NEW', 'CANCELED', 'TERMINATED'
     ));
 
 ALTER TABLE workflow_instance ADD COLUMN cancel_requested BOOLEAN NOT NULL DEFAULT FALSE;

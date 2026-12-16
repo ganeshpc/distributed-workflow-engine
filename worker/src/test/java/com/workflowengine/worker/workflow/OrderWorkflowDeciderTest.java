@@ -201,7 +201,7 @@ class OrderWorkflowDeciderTest {
         private History add(HistoryEventType type, String activity, Long scheduled, Integer attempt,
                             String payload, String error, Long timeout) {
             events.add(new HistoryEvent(events.size() + 1L, type, activity, scheduled, attempt, payload, error,
-                    timeout));
+                    timeout, null, null, null));
             return this;
         }
     }

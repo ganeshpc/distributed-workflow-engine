@@ -37,6 +37,15 @@ public final class TaskQueueNames {
     /** Activity task queue {@code ORDER} activities are scheduled on. */
     public static final String ORDER_ACTIVITIES = "order-activities";
 
+    /**
+     * Workflow task queue for the {@code TIMER_SIGNAL} test type. The engine
+     * admits that type only on the {@code test} profile.
+     */
+    public static final String TIMER_SIGNAL_WORKFLOWS = "timer-signal-workflows";
+
+    /** Activity queue named by {@code TIMER_SIGNAL}. That function schedules no activities. */
+    public static final String TIMER_SIGNAL_ACTIVITIES = "timer-signal-activities";
+
     private static final Pattern NAME =
             Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]{0," + (MAX_LENGTH - 1) + "}");
 

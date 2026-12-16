@@ -14,12 +14,11 @@ import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
  * {@code health} only.
  *
  * <p>Entity and repository scans stay on {@code com.workflowengine.persistence},
- * {@code com.workflowengine.history}, {@code com.workflowengine.matching}, and
- * {@code com.workflowengine.timer}.
- * The worker jar is on the engine test classpath and owns
- * {@code activity_completion} in a different database. Scanning
- * {@code com.workflowengine.worker} would map that table onto the engine
- * datasource.
+ * {@code com.workflowengine.history}, {@code com.workflowengine.matching},
+ * {@code com.workflowengine.timer}, and {@code com.workflowengine.visibility}.
+ * The worker jar is on the engine test classpath and owns {@code activity_completion}
+ * in a different database. Scanning {@code com.workflowengine.worker} would map
+ * that table onto the engine datasource.
  *
  * <p>This class is a process singleton created by Spring. Failure to start
  * (missing Postgres, Kafka, or Flyway) is a JVM exit, not an HTTP mapping.
@@ -34,19 +33,22 @@ import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
         "com.workflowengine.persistence",
         "com.workflowengine.runtime",
         "com.workflowengine.timer",
+        "com.workflowengine.visibility",
         "com.workflowengine.web"
 })
 @EntityScan({
         "com.workflowengine.persistence",
         "com.workflowengine.history",
         "com.workflowengine.matching",
-        "com.workflowengine.timer"
+        "com.workflowengine.timer",
+        "com.workflowengine.visibility"
 })
 @EnableJpaRepositories({
         "com.workflowengine.persistence",
         "com.workflowengine.history",
         "com.workflowengine.matching",
-        "com.workflowengine.timer"
+        "com.workflowengine.timer",
+        "com.workflowengine.visibility"
 })
 public class WorkflowEngineApplication {
 

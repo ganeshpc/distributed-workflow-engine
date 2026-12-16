@@ -9,7 +9,10 @@
  * every transaction that appends history; {@link
  * com.workflowengine.runtime.CommandMatcher} decides whether commands match or
  * extend history (a mismatch is non-determinism and fails the workflow task
- * without appending any command).
+ * without appending any command). A timer start, a version marker, and a child
+ * start are commands in that same completion. A marker does not change the
+ * projection. A child start does not close the parent. {@code UNSUPPORTED_VERSION}
+ * fails the task and leaves the execution open.
  *
  * <p><strong>Commit-before-publish</strong> means each unit of work is its own
  * committed transaction, and tasks are published only after it commits. No
@@ -23,8 +26,11 @@
  * ({@code TIMED_OUT}) and a due workflow task (rescheduled with the next
  * attempt). {@link com.workflowengine.runtime.TimerPoller} is a different
  * pass: it fires durable timers from {@code workflow_timer}.
- * {@code FAILED}, {@code COMPLETED}, and {@code COMPENSATED} stay terminal.
- * A query waits on {@link com.workflowengine.runtime.QueryDispatcher} and
- * appends nothing.
+ * {@code FAILED}, {@code COMPLETED}, {@code COMPENSATED}, and
+ * {@code CONTINUED_AS_NEW} stay terminal. A query waits on
+ * {@link com.workflowengine.runtime.QueryDispatcher} and appends nothing.
+ * Phase 19 admits a child run or the next continue-as-new run in the same
+ * transaction as the parent's command. Continue-as-new drops unfired timers
+ * and does not copy signals onto the new run.
  */
 package com.workflowengine.runtime;

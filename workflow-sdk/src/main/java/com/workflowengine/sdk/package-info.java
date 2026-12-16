@@ -33,10 +33,23 @@
  * {@link com.workflowengine.sdk.SignalMethod}, and {@link com.workflowengine.sdk.QueryMethod}.
  * Sleep records a timer command and parks until {@code TIMER_FIRED}. Await parks
  * with no command. A query runs the handler after replay and must not call
- * {@link com.workflowengine.sdk.Workflow}. Phase 23 throws
- * {@link com.workflowengine.sdk.CanceledFailure} when {@code WORKFLOW_CANCEL_REQUESTED}
- * is visible before the next command. {@code Workflow.runDetached} schedules
- * cleanup without that exception. Versioning (Phase 18) and child workflows
- * (Phase 19) are not in this package yet.
+ * {@link com.workflowengine.sdk.Workflow}. Phase 18 adds
+ * {@link com.workflowengine.sdk.Workflow#getVersion}: it records a marker when
+ * the call extends history and returns {@link com.workflowengine.sdk.Workflow#DEFAULT_VERSION}
+ * with no command when the next recorded command is not that marker. Phase 19
+ * adds {@link com.workflowengine.sdk.Workflow#executeChild}, which parks like an
+ * activity, and {@link com.workflowengine.sdk.Workflow#continueAsNew}. The new
+ * run starts with an empty history on the sticky path keyed by that run id.
+ * Pending timers are not copied. A query of a parent parked on a child answers
+ * from that replay and appends nothing. The SDK runs on the Phase 15 sticky
+ * worker path: every task still starts the function from the first event of
+ * the cached prefix plus the new events, so a marker, a timer, a signal, a
+ * child event, or a cancel request in either part stays at its position.
+ * Phase 23 throws {@link com.workflowengine.sdk.CanceledFailure} when
+ * {@code WORKFLOW_CANCEL_REQUESTED} is visible before the next command.
+ * {@code Workflow.runDetached} schedules cleanup without that exception.
+ * Heartbeats and retry policies travel on the activity command and are applied
+ * by the engine using the activity task token. A cancel while a parent is
+ * parked on a running child closes the parent and abandons the child.
  */
 package com.workflowengine.sdk;

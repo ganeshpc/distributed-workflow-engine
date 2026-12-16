@@ -20,7 +20,8 @@
  * {@code RUNNING} activity at the same attempt. {@link
  * com.workflowengine.runtime.TimeoutPoller} times out a due activity attempt
  * ({@code TIMED_OUT}) and a due workflow task (rescheduled with the next
- * attempt). {@code FAILED}, {@code COMPLETED}, and {@code COMPENSATED} stay
- * terminal.
+ * attempt). {@code FAILED}, {@code COMPLETED}, {@code COMPENSATED}, and
+ * {@code CONTINUED_AS_NEW} stay terminal. Phase 19 admits a child run or the
+ * next continue-as-new run in the same transaction as the parent's command.
  */
 package com.workflowengine.runtime;

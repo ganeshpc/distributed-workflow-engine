@@ -20,16 +20,21 @@
  * against a workflow class and fails with {@code NON_DETERMINISTIC} when the
  * commands disagree.
  *
- * <p>An {@link com.workflowengine.sdk.ActivityFailure} or a
- * {@link com.workflowengine.sdk.WorkflowFailure} is workflow control flow.
- * Any other exception fails the workflow task ({@code WORKER_FAILURE}) and
- * does not close the execution. The workflow thread is one of a bounded pool
+ * <p>An {@link com.workflowengine.sdk.ActivityFailure}, a
+ * {@link com.workflowengine.sdk.WorkflowFailure}, or an uncaught
+ * {@link com.workflowengine.sdk.ChildWorkflowFailure} is workflow control flow
+ * and closes the execution. {@link com.workflowengine.sdk.ContinueAsNew}
+ * closes the run and starts another. Any other exception fails the workflow
+ * task ({@code WORKER_FAILURE}) and does not close the execution. The workflow
+ * thread is one of a bounded pool
  * ({@link com.workflowengine.sdk.WorkflowRuntime#MAX_WORKFLOW_THREADS}) and is
  * released when the task returns. There is no sticky cache in this phase;
- * Phase 15 may keep a hot thread across tasks. Timers, signals, queries
- * (Phase 17), versioning (Phase 18), child workflows (Phase 19), and
- * cancellation or activity retry (Phase 23) are not in this package yet.
- * New commands should enter through {@link com.workflowengine.sdk.Workflow}
- * the same way activity stubs do.
+ * Phase 15 may keep a hot thread across tasks. Phase 19 adds child workflows
+ * and continue-as-new through {@link com.workflowengine.sdk.Workflow}: a child
+ * call parks the same way an activity does, and continue-as-new throws
+ * {@link com.workflowengine.sdk.ContinueAsNew}. Timers, signals, queries
+ * (Phase 17), versioning (Phase 18), and cancellation or activity retry
+ * (Phase 23) are not in this package yet. New commands should enter through
+ * {@link com.workflowengine.sdk.Workflow} the same way activity stubs do.
  */
 package com.workflowengine.sdk;

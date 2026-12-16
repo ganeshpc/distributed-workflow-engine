@@ -27,6 +27,10 @@ import java.util.UUID;
  * @param createdAt database {@code created_at}
  * @param updatedAt database {@code updated_at}
  * @param steps ordered by {@code position}, never null
+ * @param parentWorkflowId run that started this execution, or null when it is not a child
+ * @param lineageId first run in the continue-as-new chain; equal to {@code id} when this is that run
+ * @param continuedFromWorkflowId previous run, or null when this run was not started by continue-as-new
+ * @param continuedWorkflowId next run when {@code status} is {@code CONTINUED_AS_NEW}; otherwise null
  */
 public record WorkflowSnapshot(
         UUID id,
@@ -41,6 +45,10 @@ public record WorkflowSnapshot(
         String error,
         Instant createdAt,
         Instant updatedAt,
-        List<StepSnapshot> steps
+        List<StepSnapshot> steps,
+        UUID parentWorkflowId,
+        UUID lineageId,
+        UUID continuedFromWorkflowId,
+        UUID continuedWorkflowId
 ) {
 }

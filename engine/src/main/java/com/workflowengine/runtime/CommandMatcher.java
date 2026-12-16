@@ -9,18 +9,21 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.UUID;
 
 /**
  * Decides whether a worker's commands may be appended to history.
  *
  * <p>The worker replays the whole history and returns every command its
  * decision code produced, from the beginning. The recorded <em>command
- * events</em> are the history's {@code ACTIVITY_SCHEDULED},
- * {@code WORKFLOW_COMPLETED}, and {@code WORKFLOW_FAILED} events, in order.
- * Command {@code i} must match recorded command event {@code i}: the same
- * command type and, for an activity, the same activity name. The commands past
- * the last recorded command event <em>extend</em> history and are the only ones
- * appended.
+ * events</em> are {@code ACTIVITY_SCHEDULED}, {@code WORKFLOW_COMPLETED},
+ * {@code WORKFLOW_FAILED}, and since Phase 19 {@code CHILD_WORKFLOW_STARTED}
+ * and {@code WORKFLOW_CONTINUED_AS_NEW}, in order. Command {@code i} must match
+ * recorded command event {@code i}: the same command type and, for an activity,
+ * the same activity name. A child start must also name the same type and child
+ * id. Input JSON is not compared, because JSONB may rewrite whitespace, the
+ * same way an activity timeout is not compared. The commands past the last
+ * recorded command event <em>extend</em> history and are the only ones appended.
  *
  * <p>Rejections:
  * <ul>
@@ -28,9 +31,9 @@ import java.util.Set;
  *   at its position, or the replay produced fewer commands than history
  *   records. The decision code did not reproduce history.</li>
  *   <li>{@link #BAD_COMMAND}: the extension is invalid. A command follows a
- *   closing command, or an activity name is scheduled a second time (in Phase
+ *   closing command, an activity name is scheduled a second time (in Phase
  *   14 an activity name identifies one activity in the execution and one
- *   projection row).</li>
+ *   projection row), or an explicit child id is started a second time.</li>
  * </ul>
  * A rejection appends nothing for any command in the list.
  *
@@ -95,12 +98,19 @@ public final class CommandMatcher {
         }
 
         Set<String> scheduled = new HashSet<>();
+        Set<String> children = new HashSet<>();
         boolean closed = false;
         for (HistoryEvent event : recordedCommands) {
-            if (event.eventType() == HistoryEventType.ACTIVITY_SCHEDULED) {
-                scheduled.add(event.activityName());
-            } else {
-                closed = true;
+            switch (event.eventType()) {
+                case ACTIVITY_SCHEDULED -> scheduled.add(event.activityName());
+                case CHILD_WORKFLOW_STARTED -> {
+                    if (event.relatedWorkflowId() != null) {
+                        children.add(event.relatedWorkflowId().toString());
+                    }
+                }
+                case WORKFLOW_COMPLETED, WORKFLOW_FAILED, WORKFLOW_CONTINUED_AS_NEW -> closed = true;
+                default -> {
+                }
             }
         }
         List<WorkflowCommand> extension = new ArrayList<>();
@@ -117,6 +127,12 @@ public final class CommandMatcher {
                     && !scheduled.add(command.scheduleActivity().activityName())) {
                 return new Rejected(BAD_COMMAND, "command " + i + " schedules "
                         + command.scheduleActivity().activityName() + " a second time");
+            }
+            if (command.type() == WorkflowCommandType.START_CHILD_WORKFLOW
+                    && command.startChild().workflowId() != null
+                    && !children.add(command.startChild().workflowId())) {
+                return new Rejected(BAD_COMMAND, "command " + i + " starts child "
+                        + command.startChild().workflowId() + " a second time");
             }
             closed = command.closesWorkflow();
             extension.add(command);
@@ -136,6 +152,8 @@ public final class CommandMatcher {
             case ACTIVITY_SCHEDULED -> WorkflowCommandType.SCHEDULE_ACTIVITY;
             case WORKFLOW_COMPLETED -> WorkflowCommandType.COMPLETE_WORKFLOW;
             case WORKFLOW_FAILED -> WorkflowCommandType.FAIL_WORKFLOW;
+            case CHILD_WORKFLOW_STARTED -> WorkflowCommandType.START_CHILD_WORKFLOW;
+            case WORKFLOW_CONTINUED_AS_NEW -> WorkflowCommandType.CONTINUE_AS_NEW;
             default -> null;
         };
     }
@@ -147,21 +165,38 @@ public final class CommandMatcher {
         if (actual.type() == WorkflowCommandType.SCHEDULE_ACTIVITY) {
             return actual.scheduleActivity().activityName().equals(expected.activityName());
         }
+        if (actual.type() == WorkflowCommandType.START_CHILD_WORKFLOW) {
+            String childId = actual.startChild().workflowId();
+            UUID recordedId = expected.relatedWorkflowId();
+            return childId != null
+                    && recordedId != null
+                    && childId.equals(recordedId.toString())
+                    && actual.startChild().workflowType().equals(expected.workflowType());
+        }
         return true;
     }
 
     private static String describe(HistoryEvent event) {
-        return event.eventType() == HistoryEventType.ACTIVITY_SCHEDULED
-                ? "ACTIVITY_SCHEDULED(" + event.activityName() + ")"
-                : event.eventType().name();
+        if (event.eventType() == HistoryEventType.ACTIVITY_SCHEDULED) {
+            return "ACTIVITY_SCHEDULED(" + event.activityName() + ")";
+        }
+        if (event.eventType() == HistoryEventType.CHILD_WORKFLOW_STARTED) {
+            return "CHILD_WORKFLOW_STARTED(" + event.workflowType() + "," + event.relatedWorkflowId() + ")";
+        }
+        return event.eventType().name();
     }
 
     private static String describe(WorkflowCommand command) {
         if (command == null) {
             return "null";
         }
-        return command.type() == WorkflowCommandType.SCHEDULE_ACTIVITY
-                ? "SCHEDULE_ACTIVITY(" + command.scheduleActivity().activityName() + ")"
-                : command.type().name();
+        if (command.type() == WorkflowCommandType.SCHEDULE_ACTIVITY) {
+            return "SCHEDULE_ACTIVITY(" + command.scheduleActivity().activityName() + ")";
+        }
+        if (command.type() == WorkflowCommandType.START_CHILD_WORKFLOW) {
+            return "START_CHILD_WORKFLOW(" + command.startChild().workflowType() + ","
+                    + command.startChild().workflowId() + ")";
+        }
+        return command.type().name();
     }
 }

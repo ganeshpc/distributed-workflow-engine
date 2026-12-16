@@ -106,6 +106,10 @@ public final class WorkflowReplayer {
                         WorkflowCommand.scheduleActivity(event.activityName(), event.timeoutMillis()));
                 case WORKFLOW_COMPLETED -> commands.add(WorkflowCommand.completeWorkflow(event.payloadJson()));
                 case WORKFLOW_FAILED -> commands.add(WorkflowCommand.failWorkflow(event.error()));
+                case CHILD_WORKFLOW_STARTED -> commands.add(WorkflowCommand.startChild(
+                        event.workflowType(), event.payloadJson(),
+                        event.relatedWorkflowId() == null ? null : event.relatedWorkflowId().toString()));
+                case WORKFLOW_CONTINUED_AS_NEW -> commands.add(WorkflowCommand.continueAsNew(event.payloadJson()));
                 default -> {
                 }
             }
@@ -135,6 +139,12 @@ public final class WorkflowReplayer {
         }
         if (command.type() == WorkflowCommandType.COMPLETE_WORKFLOW) {
             return "COMPLETE_WORKFLOW(" + command.completeWorkflow().resultJson() + ")";
+        }
+        if (command.type() == WorkflowCommandType.START_CHILD_WORKFLOW) {
+            return "START_CHILD_WORKFLOW(" + command.startChild().workflowType() + ")";
+        }
+        if (command.type() == WorkflowCommandType.CONTINUE_AS_NEW) {
+            return "CONTINUE_AS_NEW(" + command.continueAsNew().inputJson() + ")";
         }
         return "FAIL_WORKFLOW(" + command.failWorkflow().error() + ")";
     }

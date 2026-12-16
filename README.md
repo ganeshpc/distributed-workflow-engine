@@ -4,7 +4,7 @@ A Java 21 / Spring Boot 4.1 workflow engine. The product aim is a **production-r
 
 It coordinates a linear e-commerce **ORDER** saga (create order → reserve inventory → process payment → create shipment → send notification). Since Phase 14 the execution's **history** in `workflow_event` is the source of truth, and the decisions are made by a worker that replays that history.
 
-**Current stage: Phase 16 (Java workflow SDK).** The engine schedules a *workflow task* whenever the workflow must decide. The worker replays the ORDER saga as a Java workflow function (`OrderWorkflowImpl`) on a workflow-sdk thread and returns commands: schedule an activity, complete the workflow, or fail it. Compensation is ordinary code in that function. The engine appends a command only if it matches recorded history or extends it. A command that disagrees fails that workflow task and appends nothing for it. The instance and step rows that `GET` reads are a projection updated in the same transaction as each event. The engine and one worker process run beside Postgres, a separate worker Postgres, and Kafka. The worker runs each canned stub once per attempt. A forward failure after completed activities compensates them newest first and ends `COMPENSATED`. A failure with nothing to undo ends `FAILED`. The stubs are still canned JSON.
+**Current stage: Phase 19 (child workflows and continue-as-new).** The engine schedules a *workflow task* whenever the workflow must decide. The worker replays the ORDER saga as a Java workflow function (`OrderWorkflowImpl`) on a workflow-sdk thread and returns commands: schedule an activity, complete the workflow, fail it, start a child workflow, or continue-as-new. Compensation is ordinary code in that function. The engine appends a command only if it matches recorded history or extends it. A command that disagrees fails that workflow task and appends nothing for it. The instance and step rows that `GET` reads are a projection updated in the same transaction as each event. A child is a new run linked from the parent's history. Continue-as-new closes that run as `CONTINUED_AS_NEW` and starts another run with the input the function passed. `GET /api/v1/workflows/{id}` returns that run and does not follow the chain. The engine and one worker process run beside Postgres, a separate worker Postgres, and Kafka. The worker runs each canned stub once per attempt. A forward failure after completed activities compensates them newest first and ends `COMPENSATED`. A failure with nothing to undo ends `FAILED`. The stubs are still canned JSON.
 
 The design contract is [`docs/architecture.md`](docs/architecture.md). Agent rules are in [`AGENTS.md`](AGENTS.md). The class-by-class path from `POST /api/v1/workflows` is in [`engine/code-flow.md`](engine/code-flow.md).
 
@@ -25,11 +25,12 @@ The design contract is [`docs/architecture.md`](docs/architecture.md). Agent rul
 11. [What changed in Phase 3](#what-changed-in-phase-3)
 12. [What changed in Phase 14](#what-changed-in-phase-14)
 13. [What changed in Phase 16](#what-changed-in-phase-16)
-14. [Current code vs the end goal](#current-code-vs-the-end-goal)
-15. [HTTP contract](#http-contract)
-16. [Configuration](#configuration)
-17. [Tests](#tests)
-18. [Roadmap](#roadmap)
+14. [What changed in Phase 19](#what-changed-in-phase-19)
+15. [Current code vs the end goal](#current-code-vs-the-end-goal)
+16. [HTTP contract](#http-contract)
+17. [Configuration](#configuration)
+18. [Tests](#tests)
+19. [Roadmap](#roadmap)
 
 ---
 
@@ -162,7 +163,7 @@ Do not put `@Transactional` on `StartWorkflowService.start` or `WorkflowExecutor
 
 ### Workflow task (Phase 14)
 
-A workflow task asks the worker "what next?". The engine appends `WORKFLOW_TASK_SCHEDULED` after admission, after each activity result or timeout, and after a failed or timed-out workflow task. At most one is outstanding per execution. Its identity is `(workflowId, scheduledEventId, attempt)`. The worker replays `OrderWorkflowImpl` from the beginning on a workflow-sdk thread and returns every command it issues. Activity calls park until history has a result. `CommandMatcher` checks that command `i` matches recorded command event `i` (`ACTIVITY_SCHEDULED` by name, `WORKFLOW_COMPLETED`, `WORKFLOW_FAILED`) and appends only the commands past them. A mismatch is non-determinism: the engine appends `WORKFLOW_TASK_FAILED` and a retry, and nothing for the commands. An unexpected exception in the function fails the task the same way and does not close the execution.
+A workflow task asks the worker "what next?". The engine appends `WORKFLOW_TASK_SCHEDULED` after admission, after each activity result or timeout, and after a failed or timed-out workflow task. At most one is outstanding per execution. Its identity is `(workflowId, scheduledEventId, attempt)`. The worker replays `OrderWorkflowImpl` from the beginning on a workflow-sdk thread and returns every command it issues. Activity calls park until history has a result. `CommandMatcher` checks that command `i` matches recorded command event `i` (`ACTIVITY_SCHEDULED` by name, `WORKFLOW_COMPLETED`, `WORKFLOW_FAILED`, and since Phase 19 `CHILD_WORKFLOW_STARTED` by type and child id and `WORKFLOW_CONTINUED_AS_NEW`) and appends only the commands past them. A mismatch is non-determinism: the engine appends `WORKFLOW_TASK_FAILED` and a retry, and nothing for the commands. An unexpected exception in the function fails the task the same way and does not close the execution. `WorkflowFailure`, an uncaught activity or child failure, and `ContinueAsNew` do close the run.
 
 ### Leftover
 
@@ -172,7 +173,7 @@ Committed state that nothing is currently acting on:
 |---|---|
 | Workflow task outstanding, never published or never answered | Recovery republishes it after a restart. The workflow-task timeout retries it with the next attempt. |
 | Activity `RUNNING`, worker never answered | Republished at the same attempt after `next_attempt_at`. The deadline records `ACTIVITY_TIMED_OUT`. |
-| Instance `FAILED` / `COMPENSATED` / `COMPLETED` | Terminal. Not retried. |
+| Instance `FAILED` / `COMPENSATED` / `COMPLETED` / `CONTINUED_AS_NEW` | Terminal. Not retried. |
 
 ### Optimistic locking
 
@@ -475,15 +476,25 @@ An execution still open from Phase 13 code has no workflow-task history and is n
 
 ---
 
+## What changed in Phase 19
+
+A **child workflow** is a new run. The parent's history records `CHILD_WORKFLOW_STARTED` with the child's id, and the child's `WORKFLOW_ADMITTED` records the parent. Both are written in one Postgres transaction, so a crash cannot leave one without the other. When the child completes or fails, that same kind of transaction appends `CHILD_WORKFLOW_COMPLETED` or `CHILD_WORKFLOW_FAILED` on the parent and schedules the parent's next workflow task. A running child is left running when the parent closes (abandon).
+
+**Continue-as-new** closes the current run as `CONTINUED_AS_NEW` and starts a new run of the same lineage with the input the workflow function passed. The new run's history starts empty. `GET /api/v1/workflows/{id}` returns that run. `continuedWorkflowId` and `continuedFromWorkflowId` are how a client walks the chain. `lineageId` is the first run's id.
+
+ORDER's terminal versions stay 11 / 3 / 11. The probe types `PARENT_CHILD`, `CHILD_ECHO`, and `CONTINUE_RUN` are registered only when `spring.profiles.active=test`.
+
+---
+
 ## Current code vs the end goal
 
 The **end goal** is a production-ready Temporal clone: history, deterministic replay, task-queue matching, and worker SDKs. Phases 1–7 are the current-state core. The clone roadmap starts at Phase 13 (history log), then workflow tasks, matching, a Java workflow SDK, and history-backed timers, signals, and queries. The Java SDK is Phase 16. Phases 8 and 9 are optional current-state work and are not that path.
 
-Since Phase 14 the history in Postgres is the source of truth, and the instance and step rows are a projection. Since Phase 16 the ORDER saga is a workflow function replayed against that history. Kafka carries workflow and activity tasks until matching (Phase 15) replaces that dispatch model with task queues and task tokens.
+Since Phase 14 the history in Postgres is the source of truth, and the instance and step rows are a projection. Since Phase 16 the ORDER saga is a workflow function replayed against that history. Since Phase 19 a workflow can start a child run or continue as a new run. Kafka carries workflow and activity tasks until matching (Phase 15) replaces that dispatch model with task queues and task tokens.
 
 ### Topology
 
-| Concern | Now (Phase 16) | Later |
+| Concern | Now (Phase 19) | Later |
 |---|---|---|
 | Processes | Engine JVM + one worker JVM | Optional split into service-owned workers (Phase 8). |
 | Compose | Postgres + Kafka | No five microservices. |
@@ -562,7 +573,7 @@ Base path `/api/v1`. JSON. No auth (localhost).
 | Method | Path | Result |
 |---|---|---|
 | `POST` | `/api/v1/workflows` | Admit. `201` + Location + admit body, or `200` existing snapshot |
-| `GET` | `/api/v1/workflows/{id}` | Current snapshot, steps by `position` |
+| `GET` | `/api/v1/workflows/{id}` | That run's snapshot, steps by `position`. Does not follow continue-as-new |
 | `GET` | `/scalar` | Interactive Scalar API reference (try-it-out) |
 | `GET` | `/v3/api-docs` | OpenAPI 3 JSON |
 
@@ -578,9 +589,13 @@ Request:
 }
 ```
 
-`201` body: `status=PENDING`, `version=0`, `currentStep=null`, five `PENDING` steps, `output=null`. That is **not** terminal.
+`201` body: `status=PENDING`, `version=0`, `currentStep=null`, five `PENDING` steps for `ORDER`, `output=null`, `lineageId` equal to `id`. That is **not** terminal. `parentWorkflowId`, `continuedFromWorkflowId`, and `continuedWorkflowId` are null on a root run that has not continued.
 
-Statuses: `400` validation, `404` unknown id, `413` payload too large, `503` database unreachable on the **request** thread, `500` unexpected request-thread failure (generic body, no SQL). Executor-thread failures are not HTTP 500.
+`GET` of a continued run returns `status=CONTINUED_AS_NEW`, `output` null, and `continuedWorkflowId` set to the next run. `GET` of a child returns `parentWorkflowId`.
+
+Instance statuses include `CONTINUED_AS_NEW` as well as `PENDING`, `RUNNING`, `COMPLETED`, `FAILED`, `COMPENSATING`, and `COMPENSATED`.
+
+HTTP errors: `400` validation, `404` unknown id, `413` payload too large, `503` database unreachable on the **request** thread, `500` unexpected request-thread failure (generic body, no SQL). Executor-thread failures are not HTTP 500.
 
 ---
 
@@ -634,6 +649,8 @@ Testcontainers starts its own `postgres:16`. You do not need Compose for tests.
 | `BodySizeFilterTest` | 64 KB cap without Spring |
 | `WorkflowExecutorPackageTest` | `runtime` and `history` bytecode does not name the worker module |
 | `OrderWorkflowDeciderTest` | ORDER replay: first task, extension, completion, compensation, determinism, unknown version |
+| `ChildWorkflowTest` | Parent and child link and complete; child failure is caught; restart leaves one child; continue-as-new yields six short runs |
+| `ParentChildReplayTest` | A parent history with a child replays to the same commands |
 | `ActivityIdempotencyTest` | Second delivery of the same attempt does not execute; a restarted worker republishes the stored result |
 
 Manual leftover checks (SQL plant + restart) are described in the Phase 2 PR discussion; automated tests are the gate.
@@ -658,10 +675,10 @@ Manual leftover checks (SQL plant + restart) are described in the Phase 2 PR dis
 | 13 | Done | Append-only history log in `workflow_event`. |
 | 14 | Done | Workflow tasks: a worker replays history and returns commands. |
 | 15 | Planned | Matching: task queues, task tokens, sticky workers. |
-| 16 | Planned | Java workflow SDK. ORDER becomes a workflow function. |
+| 16 | Done | Java workflow SDK. ORDER becomes a workflow function. |
 | 17 | Planned | Durable timers, signals, and query handlers. |
 | 18 | Planned | Versioning with patch markers. |
-| 19 | Planned | Child workflows and continue-as-new. |
+| 19 | Done | Child workflows and continue-as-new. `GET` returns the run you asked for. |
 | 20 | Planned | Visibility: list and search fed from history. |
 | 21 | Planned | Shard ownership: one history owner per execution. |
 | 22 | Planned | Production platform: auth, TLS, namespaces, retention, CI. |

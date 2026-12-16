@@ -2,6 +2,7 @@ package com.workflowengine.sdk;
 
 import com.workflowengine.api.workflow.HistoryEvent;
 import com.workflowengine.api.workflow.WorkflowCommand;
+import com.workflowengine.api.workflow.WorkflowCommandType;
 import com.workflowengine.api.workflow.WorkflowTask;
 import lombok.extern.slf4j.Slf4j;
 
@@ -139,15 +140,45 @@ final class ReplayDriver {
                 int index = session.commands.size() - 1;
                 WorkflowCommand command = session.commands.get(index);
                 HistoryEvent recorded = session.history.commandAt(index);
-                if (recorded == null || !session.history.matches(recorded, command)
-                        || session.history.outcome(command.scheduleActivity().activityName()) == null) {
+                if (recorded == null || !session.history.matches(recorded, command) || !resumable(session, command)) {
                     session.destroy();
                     waitUntilFinished(session, deadlineNanos);
                     return;
                 }
-                session.resume(session.history.outcome(command.scheduleActivity().activityName()));
+                session.resume(recordedResult(session, command));
             }
         }
+    }
+
+    /**
+     * Whether history already holds the result of a parked activity or child call.
+     *
+     * @param session handshake; caller holds its lock
+     * @param command the command the workflow just parked on
+     * @return true when replay can resume the call
+     */
+    private static boolean resumable(ReplaySession session, WorkflowCommand command) {
+        if (command.type() == WorkflowCommandType.SCHEDULE_ACTIVITY) {
+            return session.history.outcome(command.scheduleActivity().activityName()) != null;
+        }
+        if (command.type() == WorkflowCommandType.START_CHILD_WORKFLOW) {
+            return session.history.childOutcome(command.startChild().workflowId()) != null;
+        }
+        return false;
+    }
+
+    /**
+     * The recorded result for a parked command that {@link #resumable} accepted.
+     *
+     * @param session handshake
+     * @param command parked command
+     * @return an activity or child outcome
+     */
+    private static Object recordedResult(ReplaySession session, WorkflowCommand command) {
+        if (command.type() == WorkflowCommandType.START_CHILD_WORKFLOW) {
+            return session.history.childOutcome(command.startChild().workflowId());
+        }
+        return session.history.outcome(command.scheduleActivity().activityName());
     }
 
     /**

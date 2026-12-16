@@ -2,6 +2,8 @@ package com.workflowengine.history;
 
 import com.workflowengine.api.workflow.HistoryEventType;
 
+import java.util.UUID;
+
 /**
  * An event a transaction is about to append, before it has an id.
  *
@@ -17,10 +19,13 @@ import com.workflowengine.api.workflow.HistoryEventType;
  * @param scheduledEventId scheduling event this one answers
  * @param attempt workflow-task attempt on {@code WORKFLOW_TASK_*} events; ignored
  * for activity events, whose attempt comes from the projection row
- * @param payloadJson input, activity output, or workflow result JSON
+ * @param payloadJson input, activity output, workflow result, child input, or next-run input
  * @param error failure text
  * @param detail human-readable explanation, not replayed
  * @param timeoutMillis start-to-close timeout on {@code ACTIVITY_SCHEDULED}
+ * @param parentWorkflowId parent run on a child's {@code WORKFLOW_ADMITTED}; null otherwise
+ * @param relatedWorkflowId the other run this event names; null when it has no link
+ * @param workflowType child type on {@code CHILD_WORKFLOW_STARTED}; null otherwise
  */
 public record NewHistoryEvent(
         HistoryEventType type,
@@ -30,17 +35,36 @@ public record NewHistoryEvent(
         String payloadJson,
         String error,
         String detail,
-        Long timeoutMillis
+        Long timeoutMillis,
+        UUID parentWorkflowId,
+        UUID relatedWorkflowId,
+        String workflowType
 ) {
 
     /**
-     * Admission. Always the first event.
+     * Admission of a root run. Always the first event.
      *
      * @param inputJson workflow input JSON
      * @return draft
      */
     public static NewHistoryEvent admitted(String inputJson) {
-        return new NewHistoryEvent(HistoryEventType.WORKFLOW_ADMITTED, null, null, null, inputJson, null, null, null);
+        return admitted(inputJson, null, null);
+    }
+
+    /**
+     * Admission that records a parent, a previous run, or both.
+     *
+     * <p>A child sets {@code parentWorkflowId}. A continue-as-new run sets
+     * {@code continuedFrom} as {@code relatedWorkflowId}. A continued child sets both.
+     *
+     * @param inputJson workflow input JSON
+     * @param parentWorkflowId parent run, or null
+     * @param continuedFrom previous run, or null
+     * @return draft
+     */
+    public static NewHistoryEvent admitted(String inputJson, UUID parentWorkflowId, UUID continuedFrom) {
+        return new NewHistoryEvent(HistoryEventType.WORKFLOW_ADMITTED,
+                null, null, null, inputJson, null, null, null, parentWorkflowId, continuedFrom, null);
     }
 
     /**
@@ -50,7 +74,8 @@ public record NewHistoryEvent(
      * @return draft
      */
     public static NewHistoryEvent workflowTaskScheduled(int attempt) {
-        return new NewHistoryEvent(HistoryEventType.WORKFLOW_TASK_SCHEDULED, null, null, attempt, null, null, null, null);
+        return new NewHistoryEvent(HistoryEventType.WORKFLOW_TASK_SCHEDULED,
+                null, null, attempt, null, null, null, null, null, null, null);
     }
 
     /**
@@ -62,7 +87,7 @@ public record NewHistoryEvent(
      */
     public static NewHistoryEvent workflowTaskCompleted(long scheduledEventId, int attempt) {
         return new NewHistoryEvent(HistoryEventType.WORKFLOW_TASK_COMPLETED,
-                null, scheduledEventId, attempt, null, null, null, null);
+                null, scheduledEventId, attempt, null, null, null, null, null, null, null);
     }
 
     /**
@@ -76,7 +101,7 @@ public record NewHistoryEvent(
      */
     public static NewHistoryEvent workflowTaskFailed(long scheduledEventId, int attempt, String cause, String detail) {
         return new NewHistoryEvent(HistoryEventType.WORKFLOW_TASK_FAILED,
-                null, scheduledEventId, attempt, null, cause, detail, null);
+                null, scheduledEventId, attempt, null, cause, detail, null, null, null, null);
     }
 
     /**
@@ -88,7 +113,7 @@ public record NewHistoryEvent(
      */
     public static NewHistoryEvent workflowTaskTimedOut(long scheduledEventId, int attempt) {
         return new NewHistoryEvent(HistoryEventType.WORKFLOW_TASK_TIMED_OUT,
-                null, scheduledEventId, attempt, null, null, null, null);
+                null, scheduledEventId, attempt, null, null, null, null, null, null, null);
     }
 
     /**
@@ -100,7 +125,7 @@ public record NewHistoryEvent(
      */
     public static NewHistoryEvent activityScheduled(String activityName, Long timeoutMillis) {
         return new NewHistoryEvent(HistoryEventType.ACTIVITY_SCHEDULED,
-                activityName, null, null, null, null, null, timeoutMillis);
+                activityName, null, null, null, null, null, timeoutMillis, null, null, null);
     }
 
     /**
@@ -113,7 +138,7 @@ public record NewHistoryEvent(
      */
     public static NewHistoryEvent activityCompleted(String activityName, Long scheduledEventId, String outputJson) {
         return new NewHistoryEvent(HistoryEventType.ACTIVITY_COMPLETED,
-                activityName, scheduledEventId, null, outputJson, null, null, null);
+                activityName, scheduledEventId, null, outputJson, null, null, null, null, null, null);
     }
 
     /**
@@ -128,7 +153,7 @@ public record NewHistoryEvent(
     public static NewHistoryEvent activityFailed(
             String activityName, Long scheduledEventId, String outputJson, String error) {
         return new NewHistoryEvent(HistoryEventType.ACTIVITY_FAILED,
-                activityName, scheduledEventId, null, outputJson, error, null, null);
+                activityName, scheduledEventId, null, outputJson, error, null, null, null, null, null);
     }
 
     /**
@@ -141,7 +166,7 @@ public record NewHistoryEvent(
      */
     public static NewHistoryEvent activityTimedOut(String activityName, Long scheduledEventId, String error) {
         return new NewHistoryEvent(HistoryEventType.ACTIVITY_TIMED_OUT,
-                activityName, scheduledEventId, null, null, error, null, null);
+                activityName, scheduledEventId, null, null, error, null, null, null, null, null);
     }
 
     /**
@@ -151,7 +176,8 @@ public record NewHistoryEvent(
      * @return draft
      */
     public static NewHistoryEvent workflowCompleted(String resultJson) {
-        return new NewHistoryEvent(HistoryEventType.WORKFLOW_COMPLETED, null, null, null, resultJson, null, null, null);
+        return new NewHistoryEvent(HistoryEventType.WORKFLOW_COMPLETED,
+                null, null, null, resultJson, null, null, null, null, null, null);
     }
 
     /**
@@ -161,6 +187,56 @@ public record NewHistoryEvent(
      * @return draft
      */
     public static NewHistoryEvent workflowFailed(String error) {
-        return new NewHistoryEvent(HistoryEventType.WORKFLOW_FAILED, null, null, null, null, error, null, null);
+        return new NewHistoryEvent(HistoryEventType.WORKFLOW_FAILED,
+                null, null, null, null, error, null, null, null, null, null);
+    }
+
+    /**
+     * An accepted start-child command. The child run is admitted in the same transaction.
+     *
+     * @param workflowType child workflow type; not blank
+     * @param childWorkflowId child run id the engine assigned or the command named
+     * @param inputJson child input JSON
+     * @return draft
+     */
+    public static NewHistoryEvent childStarted(String workflowType, UUID childWorkflowId, String inputJson) {
+        return new NewHistoryEvent(HistoryEventType.CHILD_WORKFLOW_STARTED,
+                null, null, null, inputJson, null, null, null, null, childWorkflowId, workflowType);
+    }
+
+    /**
+     * The child lineage completed. Appended to the parent in the child's close transaction.
+     *
+     * @param childLineageId lineage id the parent recorded when it started the child
+     * @param resultJson child's result JSON; may be null
+     * @return draft
+     */
+    public static NewHistoryEvent childCompleted(UUID childLineageId, String resultJson) {
+        return new NewHistoryEvent(HistoryEventType.CHILD_WORKFLOW_COMPLETED,
+                null, null, null, resultJson, null, null, null, null, childLineageId, null);
+    }
+
+    /**
+     * The child lineage failed or compensated. Appended to the parent in the child's close transaction.
+     *
+     * @param childLineageId lineage id the parent recorded when it started the child
+     * @param error child's failure text; not blank
+     * @return draft
+     */
+    public static NewHistoryEvent childFailed(UUID childLineageId, String error) {
+        return new NewHistoryEvent(HistoryEventType.CHILD_WORKFLOW_FAILED,
+                null, null, null, null, error, null, null, null, childLineageId, null);
+    }
+
+    /**
+     * An accepted continue-as-new command. The next run is admitted in the same transaction.
+     *
+     * @param nextWorkflowId new run id
+     * @param inputJson input passed to that run
+     * @return draft
+     */
+    public static NewHistoryEvent continuedAsNew(UUID nextWorkflowId, String inputJson) {
+        return new NewHistoryEvent(HistoryEventType.WORKFLOW_CONTINUED_AS_NEW,
+                null, null, null, inputJson, null, null, null, null, nextWorkflowId, null);
     }
 }

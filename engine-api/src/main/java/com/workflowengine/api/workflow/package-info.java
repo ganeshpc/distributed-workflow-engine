@@ -16,7 +16,7 @@
  * {@link com.workflowengine.api.workflow.WorkflowTaskCompletion}.
  *
  * <p>A <strong>command</strong> is a decision: schedule an activity, complete the
- * workflow, or fail it. The engine compares the commands with the command events
+ * workflow, fail it, start a child workflow, or continue-as-new. The engine compares the commands with the command events
  * already in history, in order. A command that matches the next recorded event
  * advances replay. Commands past the end of the recorded ones extend history and
  * are appended. A command that disagrees with a recorded event is

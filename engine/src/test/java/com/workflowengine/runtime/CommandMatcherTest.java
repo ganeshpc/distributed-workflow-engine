@@ -96,6 +96,6 @@ class CommandMatcherTest {
     }
 
     private static HistoryEvent event(long id, HistoryEventType type, String activity) {
-        return new HistoryEvent(id, type, activity, null, 1, null, null, null);
+        return new HistoryEvent(id, type, activity, null, 1, null, null, null, null, null, null);
     }
 }

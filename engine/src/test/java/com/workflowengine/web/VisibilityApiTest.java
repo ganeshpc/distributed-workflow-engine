@@ -17,6 +17,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.context.ActiveProfiles;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.context.ConfigurableApplicationContext;
@@ -57,6 +58,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  */
 @SpringBootTest
 @AutoConfigureMockMvc
+@ActiveProfiles("test")
 @Testcontainers
 class VisibilityApiTest {
 
@@ -84,7 +86,8 @@ class VisibilityApiTest {
 
     @BeforeAll
     static void startWorker() {
-        worker = KafkaWorkers.startWorker(kafka);
+        worker = KafkaWorkers.startWorker(kafka,
+                "--workflow.worker.workflow-task-queues=order-workflows,timer-signal-workflows");
     }
 
     @AfterAll
@@ -180,8 +183,9 @@ class VisibilityApiTest {
         assertThat(listBody).doesNotContain(completedKey, failedKey, compensatedKey, "cust-visibility");
         JsonNode hit = item(listed, completed);
         assertThat(hit.propertyNames()).containsExactlyInAnyOrder(
-                "workflowId", "type", "status", "startTime", "closeTime", "taskQueue");
-        assertThat(hit.path("taskQueue").isNull()).isTrue();
+                "workflowId", "type", "status", "startTime", "closeTime", "taskQueue", "parentWorkflowId");
+        assertThat(hit.path("taskQueue").asString()).isEqualTo("order-workflows");
+        assertThat(hit.path("parentWorkflowId").isNull()).isTrue();
         assertThat(hit.path("closeTime").isNull()).isFalse();
         assertThat(hit.has("input")).isFalse();
         assertThat(hit.has("output")).isFalse();
@@ -322,10 +326,67 @@ class VisibilityApiTest {
                 .andExpect(jsonPath("$.input.customerId").value("cust-visibility"));
     }
 
+    /**
+     * The index lists a continued run, a child (with its parent id), and a
+     * signal-only workflow that never schedules an activity.
+     */
+    @Test
+    void listFindsContinuedRunsChildrenAndSignalOnlyWorkflows() throws Exception {
+        String continueKey = "vis-can-" + UUID.randomUUID();
+        UUID continued = admitType(continueKey, "CONTINUE_RUN", "{\"n\":0}");
+        pollGet(continued, "CONTINUED_AS_NEW");
+        JsonNode continuedPage = pollList("?type=CONTINUE_RUN&status=CONTINUED_AS_NEW", body ->
+                statusOf(body, continued).equals("CONTINUED_AS_NEW"));
+        JsonNode continuedHit = item(continuedPage, continued);
+        assertThat(continuedHit.path("closeTime").isNull()).isFalse();
+        assertThat(continuedHit.path("parentWorkflowId").isNull()).isTrue();
+        assertThat(continuedHit.path("taskQueue").asString()).isEqualTo("order-workflows");
+        assertThat(continuedPage.toString()).doesNotContain(continueKey);
+
+        String parentKey = "vis-parent-" + UUID.randomUUID();
+        UUID parentId = admitType(parentKey, "PARENT_CHILD", "{\"echo\":1}");
+        pollGet(parentId, "COMPLETED");
+        UUID childId = instances.findByParentWorkflowId(parentId).getFirst().getId();
+        JsonNode childPage = pollList("?type=CHILD_ECHO&status=COMPLETED", body ->
+                statusOf(body, childId).equals("COMPLETED"));
+        JsonNode childHit = item(childPage, childId);
+        assertThat(childHit.path("parentWorkflowId").asString()).isEqualTo(parentId.toString());
+        assertThat(childHit.path("taskQueue").asString()).isEqualTo("order-workflows");
+        assertThat(childPage.toString()).doesNotContain(parentKey);
+
+        String signalKey = "vis-signal-" + UUID.randomUUID();
+        UUID signalId = admitType(signalKey, "TIMER_SIGNAL", "{\"mode\":\"signal\"}");
+        JsonNode signalPage = pollList("?type=TIMER_SIGNAL&status=RUNNING", body ->
+                statusOf(body, signalId).equals("RUNNING"));
+        JsonNode signalHit = item(signalPage, signalId);
+        assertThat(signalHit.path("closeTime").isNull()).isTrue();
+        assertThat(signalHit.path("parentWorkflowId").isNull()).isTrue();
+        assertThat(signalHit.path("taskQueue").asString()).isEqualTo("timer-signal-workflows");
+        assertThat(signalPage.toString()).doesNotContain(signalKey);
+        JsonNode signalGet = read(mockMvc.perform(get("/api/v1/workflows/" + signalId))
+                .andExpect(status().isOk())
+                .andReturn());
+        assertThat(signalGet.path("status").asString()).isEqualTo("RUNNING");
+        assertThat(signalGet.path("version").asInt()).isEqualTo(1);
+        assertThat(signalGet.path("steps")).isEmpty();
+    }
+
     private UUID admit(String key, String inputJson) throws Exception {
         MvcResult created = mockMvc.perform(post("/api/v1/workflows")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"type\":\"ORDER\",\"idempotencyKey\":\"" + key + "\",\"input\":" + inputJson + "}"))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.version").value(0))
+                .andExpect(jsonPath("$.status").value("PENDING"))
+                .andReturn();
+        return UUID.fromString(read(created).path("id").asString());
+    }
+
+    private UUID admitType(String key, String type, String inputJson) throws Exception {
+        MvcResult created = mockMvc.perform(post("/api/v1/workflows")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"type\":\"" + type + "\",\"idempotencyKey\":\"" + key
+                                + "\",\"input\":" + inputJson + "}"))
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.version").value(0))
                 .andExpect(jsonPath("$.status").value("PENDING"))

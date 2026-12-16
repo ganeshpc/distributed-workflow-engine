@@ -33,14 +33,16 @@ import java.util.List;
  * The executor appends {@code WORKFLOW_TASK_TIMED_OUT} and a new
  * {@code WORKFLOW_TASK_SCHEDULED} with the next attempt; a late completion for
  * the timed-out task is discarded. This keeps a crashed decision from stalling
- * the execution.
+ * the execution. When those deadlines are not due, the same pass republishes a
+ * workflow task whose sticky schedule-to-start deadline has passed. That
+ * republish appends no event.
  *
  * <p>Depends on {@link WorkflowInstanceRepository} for the scan. It does not
  * call {@link WorkflowDispatcher}. Phase 21: a deadline is written only for a
  * shard this process holds. Runs on the scheduler thread and once at
  * {@link ApplicationReadyEvent}. Spring singleton. Terminal executions are
- * never selected. A null deadline is never due. This is not a durable timer;
- * timers are history events in Phase 17.
+ * never selected. A null deadline is never due. This is not a durable timer.
+ * {@link TimerPoller} fires due rows in {@code workflow_timer}.
  *
  * <p>Failure handling: {@link WorkflowExecutor#timeoutIfDue} logs
  * infrastructure failures and the next poll retries. Disabling
@@ -110,6 +112,8 @@ public class TimeoutPoller {
                 log.info("timeout due workflowId={} type={} status={} version={}",
                         instance.getId(), instance.getType(), instance.getStatus(), instance.getVersion());
                 executor.timeoutIfDue(instance.getId());
+            } else {
+                executor.republishWorkflowTaskIfNeeded(instance.getId());
             }
         }
     }

@@ -19,8 +19,9 @@ import java.time.Clock;
  * <p>Daemon threads, prefix {@code workflow-}. Shutdown does not wait for
  * in-flight publishes: outstanding tasks stay recorded in history for the
  * recovery scanner.
- * Enables scheduling for {@link com.workflowengine.runtime.RecoveryScanner}
- * and {@link com.workflowengine.runtime.TimeoutPoller}. The visibility indexer
+ * Enables scheduling for {@link com.workflowengine.runtime.RecoveryScanner},
+ * {@link com.workflowengine.runtime.TimeoutPoller}, and
+ * {@link com.workflowengine.runtime.TimerPoller}. The visibility indexer
  * uses a separate {@code visibility-} scheduler so a list pass does not share
  * their thread.
  */
@@ -60,9 +61,9 @@ public class WorkflowExecutionConfig {
     }
 
     /**
-     * Daemon scheduler so recovery and timeout ticks do not keep the JVM alive
-     * after tests or {@code spring-boot:run} shutdown. Both pollers share this
-     * single thread; neither sleeps for a step's timeout.
+     * Daemon scheduler so recovery, timeout, and timer ticks do not keep the JVM
+     * alive after tests or {@code spring-boot:run} shutdown. Those pollers share
+     * this single thread; none sleeps for a step's timeout.
      *
      * @return single-thread scheduler named {@code schedule-}
      */

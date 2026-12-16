@@ -43,7 +43,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 class WorkflowRecoveryTest {
 
-    private static final String LOST_TOPIC = "lost.workflow.tasks";
+    private static final String LOST_PREFIX = "lost.workflow.tasks.";
 
     private static PostgreSQLContainer postgres;
     private static KafkaContainer kafka;
@@ -86,7 +86,7 @@ class WorkflowRecoveryTest {
     @Test
     void lostWorkflowTaskIsRepublishedFromHistoryAfterRestart() {
         UUID workflowId;
-        ConfigurableApplicationContext first = startContext(false, LOST_TOPIC);
+        ConfigurableApplicationContext first = startContext(false, LOST_PREFIX);
         try {
             StartWorkflowService start = first.getBean(StartWorkflowService.class);
             WorkflowInstanceRepository instances = first.getBean(WorkflowInstanceRepository.class);
@@ -104,7 +104,7 @@ class WorkflowRecoveryTest {
             first.close();
         }
 
-        ConfigurableApplicationContext recovered = startContext(true, "workflow.tasks");
+        ConfigurableApplicationContext recovered = startContext(true, "workflow.tasks.");
         try {
             WorkflowInstanceRepository instances = recovered.getBean(WorkflowInstanceRepository.class);
             WorkflowHistory history = recovered.getBean(WorkflowHistory.class);
@@ -129,7 +129,7 @@ class WorkflowRecoveryTest {
         UUID workflowId;
         int invocations;
 
-        ConfigurableApplicationContext first = startContext(true, "workflow.tasks");
+        ConfigurableApplicationContext first = startContext(true, "workflow.tasks.");
         try {
             StartWorkflowService start = first.getBean(StartWorkflowService.class);
             WorkflowInstanceRepository instances = first.getBean(WorkflowInstanceRepository.class);
@@ -148,7 +148,7 @@ class WorkflowRecoveryTest {
             first.close();
         }
 
-        ConfigurableApplicationContext second = startContext(true, "workflow.tasks");
+        ConfigurableApplicationContext second = startContext(true, "workflow.tasks.");
         try {
             WorkflowInstanceRepository instances = second.getBean(WorkflowInstanceRepository.class);
             try {
@@ -169,11 +169,12 @@ class WorkflowRecoveryTest {
      * Starts an engine against the shared Postgres and Kafka.
      *
      * @param recoveryEnabled whether the recovery scanner runs
-     * @param workflowTasksTopic topic workflow tasks are published to; a topic no
-     * worker reads simulates a lost publish
+     * @param workflowTaskTopicPrefix prefix for workflow task topics; a prefix no
+     * worker subscribes to simulates a lost publish. The worker listens on
+     * {@code workflow.tasks.}
      * @return running context; the caller closes it
      */
-    private static ConfigurableApplicationContext startContext(boolean recoveryEnabled, String workflowTasksTopic) {
+    private static ConfigurableApplicationContext startContext(boolean recoveryEnabled, String workflowTaskTopicPrefix) {
         return new SpringApplicationBuilder(WorkflowEngineApplication.class)
                 .web(WebApplicationType.NONE)
                 .run(
@@ -185,7 +186,7 @@ class WorkflowRecoveryTest {
                         "--spring.flyway.enabled=true",
                         "--workflow.recovery.enabled=" + recoveryEnabled,
                         "--workflow.recovery.interval-ms=200",
-                        "--workflow.dispatch.workflow-tasks-topic=" + workflowTasksTopic,
+                        "--workflow.dispatch.workflow-task-topic-prefix=" + workflowTaskTopicPrefix,
                         KafkaWorkers.bootstrapArg(kafka)
                 );
     }

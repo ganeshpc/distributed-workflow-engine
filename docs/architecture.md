@@ -283,7 +283,7 @@ flowchart TB
 
 What this diagram deliberately omits: Kafka, gRPC, five workers, Redis, Elasticsearch, a UI, a history service.
 
-**Phase 1 performance posture:** correctness-first, single instance, no SLA. Throughput targets (workflows/sec) are irrelevant. Local/dev only. Tests are local (Maven + Testcontainers). There is no CI requirement in Phase 1. A second current-state engine is optional Phase 9. The clone's multi-instance rule is Phase 21, one shard owner per execution history.
+**Phase 1 performance posture:** correctness-first, single instance, no SLA. Throughput targets (workflows/sec) are irrelevant. Local/dev only. Tests are local (Maven + Testcontainers). There is no CI requirement in Phase 1. A second current-state engine is optional Phase 9. The clone's multi-instance rule is Phase 21 (implemented): one shard owner per execution history. Compose still runs one engine replica until Phase 22.
 
 ### Distributed-systems concepts in play in Phase 1
 
@@ -762,7 +762,7 @@ Admit-then-run means most executor work has **no** HTTP request to fail.
 
 | Where | What | Client sees |
 |---|---|---|
-| Request thread (POST/GET) | Validation, admit transaction, unique-violation reload, GET load | `400` / `404` / `413` / `503` (DB unreachable on that request) / `500` (unexpected on that request). Generic body; no SQL. |
+| Request thread (POST/GET) | Validation, admit transaction, unique-violation reload, GET load, no shard for a new key | `400` / `404` / `413` / `503` (database unreachable, or this process holds no shard for a new key) / `500` (unexpected on that request). Generic body; no SQL. An existing idempotency key is still `200`. |
 | Executor / `TaskExecutor` thread | Persistence failure, `@Version` conflict, unexpected runtime while applying a transition | Log at ERROR with `workflowId`. **Stop.** Do not retry the activity. Do not convert to step `FAILED`. Instance stays at the last **committed** leftover (`PENDING` never-started, or `RUNNING` mid-step) from the [Phase 1 leftover table](#phase-1-non-guarantees--leftovers-the-later-scanner-must-see). Subsequent `GET` is **`200`** with that leftover. Phase 2 may resume it. |
 
 A controller that calls `executor.run()` on the request thread violates admit-then-run and is out of spec.
@@ -989,15 +989,16 @@ Responses:
 - `200 OK` — `idempotencyKey` already existed (including unique-violation on insert → reload). Body: existing snapshot at current status. **Do not** re-run and **do not** submit the executor. No requirement to compare payloads. Same key + different input still returns the original instance (payload compare is **Planned** if abuse shows up).
 - `400 Bad Request` — unknown type, malformed JSON, missing `input`, missing/blank/too-long key.
 - `413 Payload Too Large` — body larger than 64 KB (see Security).
-- `503 Service Unavailable` — database unreachable **on this request thread**.
+- `503 Service Unavailable` — database unreachable **on this request thread**, or this process holds no shard and the idempotency key is new. An existing key is still `200`.
 - `500 Internal Server Error` — unexpected failure **on this request thread** (admit, reload, GET load). Body is a generic error; **no** SQLSTATE, SQL text, or connection string. Executor-thread failures are **not** HTTP `500` — see [Executor-thread infrastructure failures](#executor-thread-infrastructure-failures-phase-1).
 
 Admission algorithm (normative):
 
 1. Validate.
-2. Begin the **admit transaction**; `INSERT` instance + steps.
-3. On unique-key violation (constraint `uq_workflow_instance_idempotency_key` / `DataIntegrityViolationException`): roll back, `SELECT` by key, if found return `200` + snapshot; if not found (shouldn't happen) `500`.
-4. On success: commit the admit transaction, submit `WorkflowExecutor.run(id)` to the `TaskExecutor`, return `201` + `Location` + **the admit aggregate already in hand**. Do not `SELECT` again after submit.
+2. If this process holds no shard: an existing idempotency key returns `200` and does not append; a new key is `503`.
+3. Pick an id on a shard this process holds. Begin the **admit transaction**, fence that shard, then `INSERT` instance (with `shard_id`) + steps and the first two history events.
+4. On unique-key violation (constraint `uq_workflow_instance_idempotency_key` / `DataIntegrityViolationException`): roll back, `SELECT` by key, if found return `200` + snapshot; if not found (shouldn't happen) `500`. Do not submit the executor.
+5. On success: commit the admit transaction, submit `WorkflowExecutor.run(id)` to the `TaskExecutor`, return `201` + `Location` + **the admit aggregate already in hand**. Do not `SELECT` again after submit.
 
 Two concurrent POSTs with the same key: one INSERT wins and submits once; the loser takes the unique-violation path and returns `200`.
 
@@ -1217,7 +1218,7 @@ Depends on Phase 13. History is now the source of truth. `workflow_instance` and
 1. The engine appends `WORKFLOW_TASK_SCHEDULED` whenever the workflow must decide. That happens at admission, after an activity result or timeout, and after a failed or timed-out workflow task. At most one workflow task is outstanding per execution. A task is identified by `(workflowId, scheduledEventId, attempt)`.
 2. After commit, the engine publishes a `WorkflowTask` on `workflow.tasks`. The task carries the type, `definitionVersion`, input, and the history up to and including its own `WORKFLOW_TASK_SCHEDULED`.
 3. The worker (`WorkflowTaskListener`, group `workflow-worker-workflow-tasks`) runs the `WorkflowDecider` for the type. `OrderWorkflowDecider` replays the ORDER saga from the beginning and returns **every** command it issues, up to the first activity whose result is not in history yet. It publishes a `WorkflowTaskCompletion` on `workflow.task.results`. An unknown type or a decider exception is sent as `failure` (`UNKNOWN_WORKFLOW_TYPE:` or `DECIDER_EXCEPTION:`).
-4. The engine (`WorkflowTaskResultListener`, group `workflow-engine-workflow-task-results`) locks the instance row and discards a completion that does not name the outstanding task and attempt. `CommandMatcher` compares command `i` with recorded command event `i`. The command events are `ACTIVITY_SCHEDULED`, `WORKFLOW_COMPLETED`, and `WORKFLOW_FAILED`. Type and activity name must match; the timeout is not compared. The commands past the recorded ones are the extension, and only the extension is appended.
+4. The engine (`WorkflowTaskResultListener`, group `workflow-engine-workflow-tasks-` plus this server's owner id) fences the shard, locks the instance row, and discards a completion that does not name the outstanding task and attempt. `CommandMatcher` compares command `i` with recorded command event `i`. The command events are `ACTIVITY_SCHEDULED`, `WORKFLOW_COMPLETED`, and `WORKFLOW_FAILED`. Type and activity name must match; the timeout is not compared. The commands past the recorded ones are the extension, and only the extension is appended.
 5. On acceptance, one transaction appends `WORKFLOW_TASK_COMPLETED`, then one event per new command. If an activity result arrived after the task's scheduled event, it also appends a follow-up `WORKFLOW_TASK_SCHEDULED` (attempt 1). After commit, the engine publishes each new activity task on `activity.tasks`.
 6. An activity result (`activity.results`) appends `ACTIVITY_COMPLETED` or `ACTIVITY_FAILED`. It also appends `WORKFLOW_TASK_SCHEDULED` when no task is outstanding. When a task is outstanding, its completion schedules the follow-up.
 
@@ -1249,7 +1250,7 @@ These columns are derived mutable state. Every one of them is set by `WorkflowPr
 
 **Transactions and locking**
 
-Every append transaction loads the instance with `SELECT … FOR UPDATE` and appends at least one event. Every append sets `last_event_id`, so `@Version` increases by exactly one per transaction. A discarded message appends nothing and leaves `version` unchanged. `started_at` and `completed_at` come from PostgreSQL `now()` in the same transaction. Tasks are published only after commit (commit-before-publish).
+Every append transaction fences the shard lease (Phase 21), then loads the instance with `SELECT … FOR UPDATE`, and appends at least one event. Every append sets `last_event_id`, so `@Version` increases by exactly one per transaction. The lease update is a different row and does not change that count. A discarded message appends nothing and leaves `version` unchanged. `started_at` and `completed_at` come from PostgreSQL `now()` in the same transaction. Tasks are published only after commit (commit-before-publish).
 
 | Transaction | Appends | `version` |
 |---|---|---|
@@ -1357,13 +1358,37 @@ Depends on Phase 13.
 - A list and search index is fed from history. It is not the history and not the projection used for replay.
 - `GET` by id stays a point read of the projection.
 
-### Phase 21 — Shard ownership (**Planned**)
+### Phase 21 — Shard ownership (**implemented**, PR-24)
 
-Depends on Phase 13. This is the clone's horizontal scale. It replaces Phase 9 for that purpose.
+Depends on Phase 13. This is the clone's horizontal scale. It replaces Phase 9 for that purpose. `docker-compose.yml` still runs one engine replica; running a second replica in Compose is Phase 22. Tests start two engine contexts against one Postgres and one Kafka.
 
-- History servers own shards. One owner appends events for the executions on its shard.
-- A second server does not append to an execution it does not own.
-- Tests run two history servers against one database and show a single append order per execution.
+**Shard map.** The shard count is `workflow.shard.count` (default 16) and is fixed for the life of the database. An execution's shard is `Math.floorMod(workflowId.hashCode(), count)`. `UUID.hashCode` is the Java specification (stable across JVMs). `floorMod` is required because a negative hash must still land in `0 .. count-1`. Admission stores that number on `workflow_instance.shard_id` and never changes it. A stored value that disagrees with the hash is not appended.
+
+**Lease and fencing.** `shard_lease` has one row per shard: `owner_id`, `epoch`, and `leased_until`. `epoch` starts at 1 and increases when a server acquires, steals, or releases the shard. It is the fencing token (Temporal's `rangeId`), not JPA `@Version`. `leased_until` is an engine `Clock` instant, not PostgreSQL `now()`. Renewal runs on a daemon thread named `shard-lease-` (`workflow.shard.renew-interval-ms`, default 10 seconds, which must be shorter than `workflow.shard.lease-ms`, default 30 seconds). Renewal extends `leased_until` only when `owner_id` and `epoch` still match; it does not increment `epoch`. A failed renew drops that shard from the process immediately. A failed tick drops every shard. If ownership is uncertain, the process does not append.
+
+Every append transaction calls `ShardOwnership.fence` before it dirties the instance. That locks the lease row for the rest of the transaction and requires the epoch this process acquired. A paused or partitioned previous owner, whose lease has been taken at a higher epoch, appends nothing: the transaction rolls back and `workflow_event` is unchanged. The same check rejects a process whose local deadline has passed.
+
+**Who serves a shard.** `workflow.shard.prefer` is empty (every shard) or a list of ids and inclusive ranges such as `0-7`. A single server with an empty preference acquires every shard, which is the Compose and existing-test behavior. A server takes a preferred shard as soon as it is free. It takes a non-preferred shard when the row is not a live lease: the previous owner crashed and `leased_until` has passed, or a graceful shutdown cleared `owner_id`. A missing non-preferred row is left alone for one lease period so two servers starting together do not both grab every shard. `workflow.shard.owner-id` defaults to a random id per process.
+
+**Routing.** Kafka stays the carrier and is not the source of truth.
+
+- **Start.** The server generates ids until the shard is one it holds, then fences and appends `WORKFLOW_ADMITTED` and the first `WORKFLOW_TASK_SCHEDULED`. A server that holds nothing answers `503` for a new key. An idempotent `POST` of an existing key returns the snapshot from any server, including one that holds no shard, and does not append or submit. A second process that reuses a live `owner_id` does not adopt that epoch. It appends only after the lease expires and it takes the shard at `epoch + 1`.
+- **GET.** Any server reads the projection. A read does not take a lease.
+- **Results.** `ShardOwnerEnvironmentPostProcessor` reads `workflow.shard.owner-id` once (the default `${random.uuid}` would otherwise be a new value on every lookup) and sets both consumer groups from that same string: `workflow-engine-<owner>` and `workflow-engine-workflow-tasks-<owner>`, with `auto-offset-reset: earliest`. Every server therefore receives every activity result and workflow-task result. A server that does not hold the shard acknowledges the record and appends nothing. The holder appends. A shared group would stick the partition on the non-owner; not acknowledging would stall that partition for every execution on it. Replaying an old result is safe: a completion that is no longer outstanding appends nothing. A result that arrives while no server holds the shard is recovered by the new owner's `RecoveryScanner`, which republishes the outstanding workflow task or the `RUNNING` activity. Phase 6 dedupe keeps the activity attempt from running twice after the worker has stored it.
+
+**Failure.**
+
+| Case | What happens |
+|---|---|
+| Renew fails, or the engine clock passes `leased_until` before renew | That shard is dropped locally. Appends stop until a successful renew or re-acquire. |
+| Another server acquired a higher epoch | The old owner's append rolls back. Zero events. Its next renew sees the mismatch and drops the shard. |
+| Process crash (`kill -9`, or `ShardOwnership.crash` in tests) | Rows stay owned until the `leased_until` already committed. An in-flight renew or acquire that sees the crash rolls back, so it does not push that deadline later or take a new shard. Peers take the rows after the clock passes that instant, increment `epoch`, and finish in-flight executions from history. |
+| Graceful shutdown | Owner cleared and `epoch` incremented before the process exits. A peer takes the shard on its next pass without waiting out the lease. |
+| Two servers both try to append one execution | The lease row lock plus the epoch check allow one transaction. `event_id` stays gap-free. |
+
+`workflow_event.owner_id` records which server appended the event. It is not part of replay. Rows that existed before `V13` have `shard_id` 0, which may not match the hash, and are not appended. Drop the local volume when upgrading (`docker compose down -v`).
+
+`@Version` counts are unchanged: the lease update is a different row, and a fenced append does not dirty the instance. Happy path is still 11, `failAt=CREATE_ORDER` is still 3, and `failAt=PROCESS_PAYMENT` is still 11.
 
 ### Phase 22 — Production platform (**Planned**)
 
@@ -1520,10 +1545,10 @@ Phase 1 has no migrator-down story beyond "drop the database" on a laptop. Flywa
 - Activities must not run in the engine JVM (Phase 5 done).
 - Activity idempotency if side effects exist (Phase 6).
 - For the current-state engine: claiming and a multi-instance scheduler (optional Phase 9).
-- For the clone: one shard owner appends each execution's history (Phase 21). Phase 9's row claim is not that design.
-- Tests that run two engine processes against one Postgres.
+- For the clone: one shard owner appends each execution's history (Phase 21, implemented). Phase 9's row claim is not that design. Tests run two engine contexts against one Postgres.
+- `docker-compose.yml` still has one engine service. Setting `replicas: 2` there is Phase 22, not this phase.
 
-Turning `replicas: 2` before that is a defect, not a scale-up.
+Turning `replicas: 2` on the Compose engine before Phase 22 is a defect, not a scale-up. Two processes are supported when each appends only for shards it currently leases.
 
 ---
 
@@ -1588,7 +1613,7 @@ curl -s http://localhost:8080/api/v1/workflows/<id>
 | Phase 2 auto-resume double-charges once stubs become real | High | Phase 2 tests prove double-invoke; Phase 6 is the fix; PR-09 is a hard dep of side-effect PRs |
 | `@Version` plus manual increment | Medium | Forbidden; tests lock `version==10` |
 | Persist-then-publish in Phase 5 loses a Kafka message | Medium | `RUNNING` scanner republishes; outbox *replaces* the dashed path |
-| Multi-instance enabled before Phase 5/6/9 | High | Refuse `replicas > 1` until claim/lock + out-of-process activities |
+| Compose `replicas > 1` before Phase 22 | High | Phase 21 leases are implemented and tested with two contexts. Compose stays one engine replica until Phase 22. |
 | Describing Phase 7 as the finished Temporal clone | High | Status table; product-destination list |
 | `failAt` ships in production workers | Medium | Phase 5 profile rule |
 
@@ -1789,12 +1814,12 @@ gRPC-if-Kafka-is-slow is not this PR. Task queues and task tokens are PR-18.
 - **Depends on:** PR-16
 - **Description:** The index is not the history and not the `GET` projection.
 
-### PR-24 — Shard ownership (**Phase 21**)
+### PR-24 — Shard ownership (**Phase 21**, **implemented**)
 
 - **Title:** One history owner per shard
-- **Files/components:** shard map; append fence; two-server test
+- **Files/components:** `shard_lease` (`V13`); `ShardOwnership` fence and `shard-lease-` renewal; per-owner Kafka groups; two-server test
 - **Depends on:** PR-16
-- **Description:** Replaces PR-12 as the scale design for the clone.
+- **Description:** One server appends each execution. A higher epoch fences the previous owner. Compose stays one engine replica until Phase 22. See [Phase 21](#phase-21--shard-ownership-implemented-pr-24).
 
 ### PR-25 — Production platform (**Phase 22**)
 
@@ -1812,4 +1837,4 @@ gRPC-if-Kafka-is-slow is not this PR. Task queues and task tokens are PR-18.
 
 ---
 
-*End of draft. No implementation accompanies this document. Phase 1 begins only after approval, at PR-01.*
+*Implemented phases are marked in the roadmap above. Later phases stay planned until that phase is requested.*

@@ -4,6 +4,7 @@ import com.workflowengine.api.workflow.HistoryEvent;
 import com.workflowengine.api.workflow.HistoryEventType;
 import com.workflowengine.persistence.WorkflowInstanceEntity;
 import com.workflowengine.persistence.WorkflowStepEntity;
+import com.workflowengine.shard.ShardOwnership;
 import jakarta.persistence.EntityManager;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Propagation;
@@ -30,11 +31,12 @@ import java.util.UUID;
  * <p>{@link #read} returns the log oldest first, and {@link #toApi} turns a row
  * into the {@link HistoryEvent} a worker replays.
  *
- * <p>Concurrency: callers lock the instance row before appending, so ids are
- * assigned by one thread at a time per execution; the primary key
+ * <p>Concurrency: callers lock the instance row and the shard lease
+ * ({@link ShardOwnership#fence}) before appending, so ids are assigned by one
+ * owner at a time per execution; the primary key
  * {@code (workflow_instance_id, event_id)} rejects a second writer that skipped
- * the lock. Spring singleton. Append fails without a surrounding transaction
- * rather than opening its own.
+ * the lock. Each row records that owner's id. Spring singleton. Append fails
+ * without a surrounding transaction rather than opening its own.
  */
 @Component
 public class WorkflowHistory {
@@ -42,6 +44,7 @@ public class WorkflowHistory {
     private final WorkflowEventRepository events;
     private final WorkflowProjection projection;
     private final EntityManager entityManager;
+    private final ShardOwnership ownership;
 
     /**
      * Builds the history writer and reader.
@@ -49,11 +52,18 @@ public class WorkflowHistory {
      * @param events history table
      * @param projection applies each appended event to the projection rows
      * @param entityManager persists event rows and reads the database clock
+     * @param ownership server id stamped on each new event; the caller fences
      */
-    public WorkflowHistory(WorkflowEventRepository events, WorkflowProjection projection, EntityManager entityManager) {
+    public WorkflowHistory(
+            WorkflowEventRepository events,
+            WorkflowProjection projection,
+            EntityManager entityManager,
+            ShardOwnership ownership
+    ) {
         this.events = events;
         this.projection = projection;
         this.entityManager = entityManager;
+        this.ownership = ownership;
     }
 
     /**
@@ -111,6 +121,7 @@ public class WorkflowHistory {
             row.setStepName(event.activityName());
             row.setAttempt(event.attempt());
         }
+        row.setOwnerId(ownership.ownerId());
         return row;
     }
 
@@ -169,7 +180,8 @@ public class WorkflowHistory {
 
     /**
      * Copies the replayable fields of one row into the worker-facing record.
-     * Projection statuses and {@code detail} are not copied.
+     * Projection statuses, {@code detail}, and the appending server's
+     * {@code owner_id} are not copied.
      *
      * @param row stored event
      * @return replay event

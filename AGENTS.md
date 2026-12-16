@@ -30,7 +30,9 @@ Honesty labels used in `docs/architecture.md`:
 - **Planned** — later increment. Do not start unless the user asked for that phase.
 - **Theoretical** — discussed, and not part of the Temporal-clone destination unless a later revision promotes it.
 
-Current code is Phase 14: history in `workflow_event` is the source of truth, and `workflow_instance` / `workflow_step` are a projection that `WorkflowProjection` updates in the same transaction as each event. The engine schedules a workflow task (`workflow.tasks`). The worker's `OrderWorkflowDecider` replays the history and returns commands (`workflow.task.results`). `CommandMatcher` appends only commands that match or extend recorded history. A mismatch appends `WORKFLOW_TASK_FAILED` and a retry, and nothing for the commands. Activities still use `activity.tasks` / `activity.results`, and the worker still stores a finished attempt so a redelivery of the same `(workflowId, step, attempt)` publishes the stored result. Compensation is decider code. `FAILED`, `COMPENSATED`, and `COMPLETED` are not retried. `RecoveryScanner` republishes the outstanding workflow task from history, and `TimeoutPoller` times out activities and workflow tasks. The next clone phase is Phase 15 (matching) when that phase is requested. Phases 8 and 9 are not planned (Phase 15 and Phase 21 replace them). Phases 10 and 12 are withdrawn. Phase 23 (cancellation, termination, activity heartbeats, and activity retry policy) was added to the roadmap after Phase 22. Do not scaffold signals, timer steps, a second worker, task queues, task tokens, a workflow SDK, or a designer until the phase that owns them.
+Current code is Phase 21: history in `workflow_event` is the source of truth, and `workflow_instance` / `workflow_step` are a projection that `WorkflowProjection` updates in the same transaction as each event. The engine schedules a workflow task (`workflow.tasks`). The worker's `OrderWorkflowDecider` replays the history and returns commands (`workflow.task.results`). `CommandMatcher` appends only commands that match or extend recorded history. A mismatch appends `WORKFLOW_TASK_FAILED` and a retry, and nothing for the commands. Activities still use `activity.tasks` / `activity.results`, and the worker still stores a finished attempt so a redelivery of the same `(workflowId, step, attempt)` publishes the stored result. Compensation is decider code. `FAILED`, `COMPENSATED`, and `COMPLETED` are not retried. `RecoveryScanner` republishes the outstanding workflow task from history, and `TimeoutPoller` times out activities and workflow tasks, and both do that only for shards this process holds.
+
+Phase 21 shard ownership: `shard_id = floorMod(UUID.hashCode(), workflow.shard.count)` (default 16) is stored on the execution at admission and does not change. `shard_lease.epoch` is the fencing token. Acquiring, stealing, or releasing a shard increments it. `ShardOwnership.fence`, inside the append transaction, locks that row and appends only when this process still holds the epoch it acquired. A stale owner writes zero events. Renewal runs on the `shard-lease-` thread using the engine `Clock`; a failed renew drops that shard immediately. Admission picks a workflow id on a shard this process holds. Each process uses its own Kafka consumer group (the group id contains `workflow.shard.owner-id`) and acknowledges results for other shards without appending. `GET` and an idempotent `POST` do not append. Graceful shutdown clears the owner and increments the epoch. Process death leaves the row until `leased_until`. `docker-compose.yml` still runs one engine replica; do not set `replicas > 1` there (Phase 22). `@Version` counts stay 11 / 3 / 11. The next clone phase is Phase 15 (matching) when that phase is requested. Phases 8 and 9 are not planned (Phase 15 and Phase 21 replace them). Phases 10 and 12 are withdrawn. Phase 23 (cancellation, termination, activity heartbeats, and activity retry policy) was added to the roadmap after Phase 22. Do not scaffold signals, timer steps, a second worker, task queues, task tokens, a workflow SDK, or a designer until the phase that owns them.
 
 
 ---
@@ -81,6 +83,7 @@ A worker module depends on `engine-api`, never on `engine`.
 | `com.workflowengine.history` | `WorkflowHistory` (append, read) and `WorkflowProjection` (event → rows) |
 | `com.workflowengine.worker` (worker module) | One worker process. Workflow-task listener and deciders (`.workflow`), activity listener and stubs. |
 | `com.workflowengine.runtime` | `WorkflowExecutor`, `CommandMatcher`, `RecoveryScanner`, `TimeoutPoller`, Kafka publisher and listeners |
+| `com.workflowengine.shard` | `ShardOwnership`: lease, epoch fence, renew thread. `ShardLeaseEntity`. |
 | `com.workflowengine.persistence` | Entities, Spring Data, Flyway-aligned mapping |
 | `com.workflowengine.config` | Boot configuration beans |
 
@@ -125,7 +128,7 @@ Since Phase 14 the last activity result and the instance close are two transacti
 ### Workflow tasks (Phase 14)
 
 - History is the source of truth. Only `WorkflowHistory.append` writes events, and every projection change goes through `WorkflowProjection` in that transaction. Nothing that decides reads the projection.
-- Every append transaction locks the instance row (`PESSIMISTIC_WRITE`) first and appends at least one event. A discarded message appends nothing.
+- Every append transaction fences the shard lease, then locks the instance row (`PESSIMISTIC_WRITE`), and appends at least one event. A discarded message appends nothing. A stale epoch appends nothing.
 - At most one workflow task is outstanding. Identity is `(workflowId, scheduledEventId, attempt)`. A completion that does not name it is discarded.
 - The worker returns every command from the beginning. Command `i` must match recorded command event `i` (type, and activity name). Only the extension is appended. A rejection (`NON_DETERMINISTIC`, `BAD_COMMAND`, `WORKER_FAILURE`) appends `WORKFLOW_TASK_FAILED` plus `WORKFLOW_TASK_SCHEDULED(attempt+1)` and **nothing** for the commands. Rejections never close the execution.
 - Deciders are deterministic: no clock, randomness, I/O, or database. Tasks are published only after the scheduling transaction commits.
@@ -183,7 +186,7 @@ The worker's invoker is local to that process. Lookup miss → `ActivityResult(f
 
 | Where | What | Client sees |
 |---|---|---|
-| Request thread (POST/GET) | Validation, admit transaction, unique-violation reload, GET load | `400` / `404` / `413` / `503` / `500`. Generic body. **No SQL.** |
+| Request thread (POST/GET) | Validation, admit transaction, unique-violation reload, GET load, no shard held | `400` / `404` / `413` / `503` / `500`. Generic body. **No SQL.** |
 | Executor / `TaskExecutor` thread | Persistence, `@Version` conflict, unexpected transition failure | Log ERROR with `workflowId`. **Stop.** Do not retry the activity. Do not mark the step `FAILED`. Subsequent `GET` is `200` with the leftover. |
 
 ---
@@ -324,6 +327,7 @@ When a type or package introduces a project concept, the Javadoc (type, `package
 | `failAt` demo failure injection | stub package / `StubSupport` |
 | Admit snapshot vs polled `GET` | `WorkflowController`, `AdmissionResult` |
 | Engine metadata consistency vs business saga eventual consistency | `docs/architecture.md` and engine `package-info` / application types as touched |
+| Shard, lease, epoch (fencing token) | `ShardOwnership`, `shard_lease` |
 
 When you add a new concept (retry policy, `next_attempt_at`, outbox, compensation, `SKIP LOCKED`, …), define it in Javadoc at the first type that implements it, not only in the design doc.
 
@@ -408,6 +412,7 @@ No Prometheus, Jaeger, ELK, or Zipkin in Compose until Phase 11.
 - Activity idempotency: after the worker has committed the attempt, a second delivery of the same task does not increment the stub counter and publishes the stored result. Prove it with Testcontainers Kafka, including a new worker process against the same worker database.
 - Timeout: move the engine `Clock` (do not `Thread.sleep` for the deadline). An in-flight step past `deadline_at` becomes `FAILED` with error `TIMED_OUT` and a late success must not overwrite it. A restarted process past `deadline_at` must not invoke again. An unanswered workflow task past its deadline is retried with the next attempt and the late answer appends nothing.
 - Workflow tasks: a non-deterministic command fails the task and appends no command event; replaying each recorded prefix through the decider must reproduce the appended commands; a workflow task lost before publish is recovered by a restarted engine.
+- Shard ownership: two engine contexts and one Postgres. Each shard has one owner. An execution started on either server completes with gap-free `event_id`s appended only by that shard's owner. A stale epoch appends nothing. After lease expiry (move the `Clock`) the survivor acquires a crashed owner's shards and finishes the execution. Graceful shutdown clears the owner before the method returns.
 - Concurrent admit with the same key: one instance, one executor submit. Test the unique-violation path, not only sequential SELECT-then-INSERT.
 - Idempotent `200` must not submit a second executor.
 - HTTP: unknown type / missing key → `400`; unknown id → `404`; body `> 64 KB` → `413`.
@@ -463,7 +468,7 @@ Refuse even if it photographs well. Changing these requires an architecture-doc 
 - Spring Statemachine as the durability story
 - One `@Transactional` around admission + all invokes
 - Starting the executor on idempotent `200` (scanner resumes leftovers; POST `200` must not submit)
-- `replicas > 1` on the current-state engine until Phase 5, Phase 6, and optional Phase 9. Clone scale is Phase 21 shard ownership, not Phase 9.
+- `replicas > 1` in `docker-compose.yml` until Phase 22. Phase 21 shard ownership is implemented: a second engine process may append only for shards it currently leases, and tests cover that. Compose still runs one engine.
 - Optional idempotency keys before a list or lookup-by-key API exists
 - Output chaining between steps
 - Query handlers inside the current-state API. `GET` of stored state is the Phase 7 query. History query handlers arrive with replay.

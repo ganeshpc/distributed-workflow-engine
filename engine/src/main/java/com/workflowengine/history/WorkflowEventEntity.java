@@ -105,9 +105,23 @@ public class WorkflowEventEntity {
     @ColumnTransformer(write = "?::jsonb")
     private String payloadJson;
 
-    /** Start-to-close timeout from the schedule command on {@code ACTIVITY_SCHEDULED}; null means none. */
+    /** Start-to-close timeout on {@code ACTIVITY_SCHEDULED}, or the timer duration on {@code TIMER_STARTED}. */
     @Column(name = "timeout_ms")
     private Long timeoutMs;
+
+    /**
+     * Timer id on {@code TIMER_STARTED} and {@code TIMER_FIRED}, or the signal
+     * name on {@code WORKFLOW_SIGNALED}. Null on every other event.
+     */
+    @Column(name = "event_name", length = 128)
+    private String eventName;
+
+    /**
+     * Engine-clock fire time of {@code TIMER_STARTED}. Not a database default.
+     * Null on every other event. Workflow code must not branch on it.
+     */
+    @Column(name = "fire_at")
+    private Instant fireAt;
 
     /** Database insert time. Not written by the application. */
     @Setter(AccessLevel.NONE)

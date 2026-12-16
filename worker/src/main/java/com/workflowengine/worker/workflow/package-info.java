@@ -21,6 +21,11 @@
  * saga, on a workflow-sdk thread, and compensation is a try/catch in that
  * function. Activities still run through
  * {@link com.workflowengine.worker.TaskListener}; the workflow function never
- * executes them.
+ * executes them. Phase 17 adds
+ * {@link com.workflowengine.worker.workflow.QueryTaskListener} on
+ * {@code workflow.queries.<queue>}. That listener is not the workflow-task
+ * consumer. A query replays the function and runs a query handler. It does
+ * not append history. {@code TIMER_SIGNAL} is registered only on the
+ * {@code test} profile.
  */
 package com.workflowengine.worker.workflow;

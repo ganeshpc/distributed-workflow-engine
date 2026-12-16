@@ -104,6 +104,8 @@ public final class WorkflowReplayer {
             switch (event.eventType()) {
                 case ACTIVITY_SCHEDULED -> commands.add(
                         WorkflowCommand.scheduleActivity(event.activityName(), event.timeoutMillis()));
+                case TIMER_STARTED -> commands.add(
+                        WorkflowCommand.startTimer(event.eventName(), event.timeoutMillis()));
                 case WORKFLOW_COMPLETED -> commands.add(WorkflowCommand.completeWorkflow(event.payloadJson()));
                 case WORKFLOW_FAILED -> commands.add(WorkflowCommand.failWorkflow(event.error()));
                 default -> {
@@ -132,6 +134,9 @@ public final class WorkflowReplayer {
     private static String describe(WorkflowCommand command) {
         if (command.type() == WorkflowCommandType.SCHEDULE_ACTIVITY) {
             return "SCHEDULE_ACTIVITY(" + command.scheduleActivity().activityName() + ")";
+        }
+        if (command.type() == WorkflowCommandType.START_TIMER) {
+            return "START_TIMER(" + command.startTimer().timerId() + ")";
         }
         if (command.type() == WorkflowCommandType.COMPLETE_WORKFLOW) {
             return "COMPLETE_WORKFLOW(" + command.completeWorkflow().resultJson() + ")";

@@ -38,4 +38,22 @@ public interface WorkflowDecider {
      * unsupported {@code definitionVersion}
      */
     List<WorkflowCommand> decide(WorkflowTask task);
+
+    /**
+     * Replays {@code task} and runs the named query handler.
+     *
+     * <p>The default rejects every query. A workflow that defines handlers
+     * overrides this. The method must not append history. A failure message
+     * that starts with {@code UNKNOWN_QUERY} means the name is not a handler.
+     *
+     * @param task full history; not null
+     * @param queryName handler name; not blank
+     * @param queryPayloadJson JSON text; may be null
+     * @return the handler's string; may be null
+     * @throws IllegalArgumentException when this type has no such query
+     * @throws IllegalStateException when replay or the handler fails
+     */
+    default String answerQuery(WorkflowTask task, String queryName, String queryPayloadJson) {
+        throw new IllegalArgumentException("UNKNOWN_QUERY:" + queryName);
+    }
 }

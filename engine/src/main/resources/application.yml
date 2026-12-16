@@ -45,6 +45,9 @@ workflow:
     workflow-task-topic-prefix: workflow.tasks.
     workflow-task-results-topic: workflow.task.results
     workflow-task-results-group: workflow-engine-workflow-task-results
+    query-topic-prefix: workflow.queries.
+    query-results-topic: workflow.query.results
+    query-results-group: workflow-engine-query-results
     republish-after-ms: 30000
   matching:
     sticky-schedule-to-start-ms: 5000
@@ -52,6 +55,12 @@ workflow:
     timeout-ms: 10000
     retry-initial-backoff-ms: 1000
     retry-max-backoff-ms: 60000
+  timer:
+    enabled: true
+    interval-ms: 1000
+    batch-size: 100
+  query:
+    timeout-ms: 3000
 
 springdoc:
   paths-to-match: /api/**

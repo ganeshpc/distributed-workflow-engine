@@ -16,9 +16,10 @@ import java.util.Set;
  * <p>The worker replays the whole history and returns every command its
  * decision code produced, from the beginning. The recorded <em>command
  * events</em> are the history's {@code ACTIVITY_SCHEDULED},
- * {@code WORKFLOW_COMPLETED}, and {@code WORKFLOW_FAILED} events, in order.
- * Command {@code i} must match recorded command event {@code i}: the same
- * command type and, for an activity, the same activity name. The commands past
+ * {@code TIMER_STARTED}, {@code WORKFLOW_COMPLETED}, and {@code WORKFLOW_FAILED}
+ * events, in order. Command {@code i} must match recorded command event
+ * {@code i}: the same command type, the same activity name, or the same timer
+ * id and duration. The fire time is not compared. The commands past
  * the last recorded command event <em>extend</em> history and are the only ones
  * appended.
  *
@@ -28,9 +29,9 @@ import java.util.Set;
  *   at its position, or the replay produced fewer commands than history
  *   records. The decision code did not reproduce history.</li>
  *   <li>{@link #BAD_COMMAND}: the extension is invalid. A command follows a
- *   closing command, or an activity name is scheduled a second time (in Phase
+ *   closing command, an activity name is scheduled a second time (in Phase
  *   14 an activity name identifies one activity in the execution and one
- *   projection row).</li>
+ *   projection row), or a timer id is started a second time.</li>
  * </ul>
  * A rejection appends nothing for any command in the list.
  *
@@ -95,10 +96,13 @@ public final class CommandMatcher {
         }
 
         Set<String> scheduled = new HashSet<>();
+        Set<String> timers = new HashSet<>();
         boolean closed = false;
         for (HistoryEvent event : recordedCommands) {
             if (event.eventType() == HistoryEventType.ACTIVITY_SCHEDULED) {
                 scheduled.add(event.activityName());
+            } else if (event.eventType() == HistoryEventType.TIMER_STARTED) {
+                timers.add(event.eventName());
             } else {
                 closed = true;
             }
@@ -118,6 +122,11 @@ public final class CommandMatcher {
                 return new Rejected(BAD_COMMAND, "command " + i + " schedules "
                         + command.scheduleActivity().activityName() + " a second time");
             }
+            if (command.type() == WorkflowCommandType.START_TIMER
+                    && !timers.add(command.startTimer().timerId())) {
+                return new Rejected(BAD_COMMAND, "command " + i + " starts timer "
+                        + command.startTimer().timerId() + " a second time");
+            }
             closed = command.closesWorkflow();
             extension.add(command);
         }
@@ -134,6 +143,7 @@ public final class CommandMatcher {
     static WorkflowCommandType commandTypeOf(HistoryEventType type) {
         return switch (type) {
             case ACTIVITY_SCHEDULED -> WorkflowCommandType.SCHEDULE_ACTIVITY;
+            case TIMER_STARTED -> WorkflowCommandType.START_TIMER;
             case WORKFLOW_COMPLETED -> WorkflowCommandType.COMPLETE_WORKFLOW;
             case WORKFLOW_FAILED -> WorkflowCommandType.FAIL_WORKFLOW;
             default -> null;
@@ -147,21 +157,34 @@ public final class CommandMatcher {
         if (actual.type() == WorkflowCommandType.SCHEDULE_ACTIVITY) {
             return actual.scheduleActivity().activityName().equals(expected.activityName());
         }
+        if (actual.type() == WorkflowCommandType.START_TIMER) {
+            return actual.startTimer().timerId().equals(expected.eventName())
+                    && expected.timeoutMillis() != null
+                    && expected.timeoutMillis() == actual.startTimer().durationMillis();
+        }
         return true;
     }
 
     private static String describe(HistoryEvent event) {
-        return event.eventType() == HistoryEventType.ACTIVITY_SCHEDULED
-                ? "ACTIVITY_SCHEDULED(" + event.activityName() + ")"
-                : event.eventType().name();
+        if (event.eventType() == HistoryEventType.ACTIVITY_SCHEDULED) {
+            return "ACTIVITY_SCHEDULED(" + event.activityName() + ")";
+        }
+        if (event.eventType() == HistoryEventType.TIMER_STARTED) {
+            return "TIMER_STARTED(" + event.eventName() + ")";
+        }
+        return event.eventType().name();
     }
 
     private static String describe(WorkflowCommand command) {
         if (command == null) {
             return "null";
         }
-        return command.type() == WorkflowCommandType.SCHEDULE_ACTIVITY
-                ? "SCHEDULE_ACTIVITY(" + command.scheduleActivity().activityName() + ")"
-                : command.type().name();
+        if (command.type() == WorkflowCommandType.SCHEDULE_ACTIVITY) {
+            return "SCHEDULE_ACTIVITY(" + command.scheduleActivity().activityName() + ")";
+        }
+        if (command.type() == WorkflowCommandType.START_TIMER) {
+            return "START_TIMER(" + command.startTimer().timerId() + ")";
+        }
+        return command.type().name();
     }
 }

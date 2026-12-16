@@ -52,6 +52,9 @@ final class WorkflowInvocation {
             Constructor<?> constructor = workflowClass.getDeclaredConstructor();
             constructor.setAccessible(true);
             Object implementation = constructor.newInstance();
+            session.bind(implementation,
+                    WorkflowMethods.annotated(workflowClass, SignalMethod.class, WorkflowMethods::signalName),
+                    WorkflowMethods.annotated(workflowClass, QueryMethod.class, WorkflowMethods::queryName));
             Method method = workflowMethod(workflowClass);
             Object result;
             try {
@@ -63,9 +66,15 @@ final class WorkflowInvocation {
             if (session.failure() != null) {
                 return;
             }
+            if (session.queryName() != null) {
+                session.answerQuery();
+                return;
+            }
             complete(method, result);
         } catch (DestroyWorkflowThreadError ignored) {
-            // Replay stopped at an unresolved or mismatched command.
+            if (session.queryName() != null) {
+                session.answerQuery();
+            }
         } catch (Throwable ex) {
             session.finishFailure(describe(ex), ex);
         } finally {
@@ -81,6 +90,13 @@ final class WorkflowInvocation {
      */
     private void handle(Throwable cause) {
         if (cause instanceof DestroyWorkflowThreadError) {
+            if (session.queryName() != null) {
+                session.answerQuery();
+            }
+            return;
+        }
+        if (session.queryName() != null && (cause instanceof WorkflowFailure || cause instanceof ActivityFailure)) {
+            session.answerQuery();
             return;
         }
         if (cause instanceof WorkflowFailure failure) {

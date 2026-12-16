@@ -9,12 +9,14 @@ package com.workflowengine.api.workflow;
  * and sent to workers inside {@link HistoryEvent}.
  *
  * <p>Three groups exist. Command events ({@link #ACTIVITY_SCHEDULED},
- * {@link #WORKFLOW_COMPLETED}, {@link #WORKFLOW_FAILED}) are written only when
- * the engine accepts a {@link WorkflowCommand}; non-determinism checks compare
- * commands against exactly these. Workflow-task events record the decision
- * loop itself. External events ({@link #ACTIVITY_COMPLETED},
- * {@link #ACTIVITY_FAILED}, {@link #ACTIVITY_TIMED_OUT}) record something the
- * workflow did not decide and therefore cause a new workflow task.
+ * {@link #TIMER_STARTED}, {@link #WORKFLOW_COMPLETED}, {@link #WORKFLOW_FAILED})
+ * are written only when the engine accepts a {@link WorkflowCommand};
+ * non-determinism checks compare commands against exactly these. Workflow-task
+ * events record the decision loop itself. External events
+ * ({@link #ACTIVITY_COMPLETED}, {@link #ACTIVITY_FAILED},
+ * {@link #ACTIVITY_TIMED_OUT}, {@link #TIMER_FIRED}, {@link #WORKFLOW_SIGNALED})
+ * record something the workflow did not decide and therefore cause a new
+ * workflow task when none is outstanding.
  *
  * <p>Immutable and safe to share across threads.
  */
@@ -90,5 +92,26 @@ public enum HistoryEventType {
      * {@code FAILED} when every compensation activity the execution scheduled
      * completed.
      */
-    WORKFLOW_FAILED
+    WORKFLOW_FAILED,
+
+    /**
+     * Command event: a durable timer was started. The name is the timer id and
+     * the timeout is the duration. The fire time is computed by the engine
+     * clock when this event is appended; it is not taken from the worker.
+     */
+    TIMER_STARTED,
+
+    /**
+     * External event: a started timer reached its fire time. References the
+     * {@link #TIMER_STARTED} event. Appended at most once per timer. Schedules
+     * a workflow task when none is outstanding.
+     */
+    TIMER_FIRED,
+
+    /**
+     * External event: a client signal was accepted. The name is the signal
+     * name and the payload is the JSON body. Order in history is the delivery
+     * order. Schedules a workflow task when none is outstanding.
+     */
+    WORKFLOW_SIGNALED
 }

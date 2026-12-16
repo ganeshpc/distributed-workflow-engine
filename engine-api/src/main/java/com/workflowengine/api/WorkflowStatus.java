@@ -27,7 +27,7 @@ public enum WorkflowStatus {
      */
     RUNNING,
 
-    /** Last step committed {@code COMPLETED} in the same workflow-complete transaction as this status. Terminal. */
+    /** Set by {@code WORKFLOW_COMPLETED} alone; a run with no activities (for example a timer-only run) completes with no step row. Terminal. */
     COMPLETED,
 
     /**

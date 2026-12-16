@@ -14,6 +14,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -48,8 +49,12 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * <p>Uses Testcontainers Postgres. Stubs are reset per test. The blocked-first
  * stub case proves the request thread does not wait for the saga.
  */
-@SpringBootTest
+@SpringBootTest(properties = {
+        "spring.kafka.consumer.group-id=api-test-activity-results",
+        "workflow.dispatch.workflow-task-results-group=api-test-workflow-results"
+})
 @AutoConfigureMockMvc
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @Testcontainers
 class WorkflowApiTest {
 

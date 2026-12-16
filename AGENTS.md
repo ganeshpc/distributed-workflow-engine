@@ -30,7 +30,7 @@ Honesty labels used in `docs/architecture.md`:
 - **Planned** — later increment. Do not start unless the user asked for that phase.
 - **Theoretical** — discussed, and not part of the Temporal-clone destination unless a later revision promotes it.
 
-Current code is Phase 14: history in `workflow_event` is the source of truth, and `workflow_instance` / `workflow_step` are a projection that `WorkflowProjection` updates in the same transaction as each event. The engine schedules a workflow task (`workflow.tasks`). The worker's `OrderWorkflowDecider` replays the history and returns commands (`workflow.task.results`). `CommandMatcher` appends only commands that match or extend recorded history. A mismatch appends `WORKFLOW_TASK_FAILED` and a retry, and nothing for the commands. Activities still use `activity.tasks` / `activity.results`, and the worker still stores a finished attempt so a redelivery of the same `(workflowId, step, attempt)` publishes the stored result. Compensation is decider code. `FAILED`, `COMPENSATED`, and `COMPLETED` are not retried. `RecoveryScanner` republishes the outstanding workflow task from history, and `TimeoutPoller` times out activities and workflow tasks. The next clone phase is Phase 15 (matching) when that phase is requested. Phases 8 and 9 are not planned (Phase 15 and Phase 21 replace them). Phases 10 and 12 are withdrawn. Phase 23 (cancellation, termination, activity heartbeats, and activity retry policy) was added to the roadmap after Phase 22. Do not scaffold signals, timer steps, a second worker, task queues, task tokens, a workflow SDK, or a designer until the phase that owns them.
+Current code is Phase 15: history in `workflow_event` is the source of truth, and `workflow_instance` / `workflow_step` are a projection that `WorkflowProjection` updates in the same transaction as each event. The engine schedules a workflow task on the execution's workflow task queue (`ORDER` uses `order-workflows`, topic `workflow.tasks.order-workflows`). The worker's `OrderWorkflowDecider` replays the history and returns commands (`workflow.task.results`). `CommandMatcher` appends only commands that match or extend recorded history. A mismatch appends `WORKFLOW_TASK_FAILED` and a retry, and nothing for the commands. Activities use the activity task queue (`order-activities`, topic `activity.tasks.order-activities`) and `activity.results`. Each outstanding attempt has a random task token in `task_attempt`. A completion whose token is unknown, stale, or reused appends nothing. Do not log the token at INFO. After a workflow-task completion the worker may name its sticky queue; the next workflow task for that execution goes there with only the new events until the sticky schedule-to-start timeout (`workflow.matching.sticky-schedule-to-start-ms`, default 5000, engine clock), which republishes the same attempt on the normal queue with full history and appends nothing. The worker cache is `StickyHistoryCache`, LRU, default 1000 executions. The worker still stores a finished attempt so a redelivery of the same `(workflowId, step, attempt)` publishes the stored result, including the token. Compensation is decider code. `FAILED`, `COMPENSATED`, and `COMPLETED` are not retried. `RecoveryScanner` republishes the outstanding workflow task from history and the matching row, onto the queue that row names. `TimeoutPoller` times out activities and workflow tasks, and redirects an expired sticky delivery. `@Version` counts stay 11 / 3 / 11. The next clone phase is Phase 16 (Java workflow SDK) when that phase is requested. Phases 8 and 9 are not planned (Phase 15 and Phase 21 replace them). Phases 10 and 12 are withdrawn. Phase 23 (cancellation, termination, activity heartbeats, and activity retry policy) was added to the roadmap after Phase 22. Do not scaffold signals, timer steps, a second worker, a workflow SDK, or a designer until the phase that owns them.
 
 
 ---
@@ -47,7 +47,7 @@ Current code is Phase 14: history in `workflow_event` is the source of truth, an
 | Tests | JUnit Jupiter (managed JUnit 6), AssertJ, Spring Boot Test, Testcontainers 2 PostgreSQL |
 | Local infra | `docker-compose.yml` — Postgres, worker Postgres, Kafka, engine, and worker |
 
-Do not add Spring Statemachine, Kafka, Redis, Elasticsearch, gRPC, Micrometer dashboards, or extra Compose services unless the matching phase is in progress.
+Do not add Spring Statemachine, Redis, Elasticsearch, gRPC, Micrometer dashboards, or extra Compose services. Kafka is already the task carrier (Phase 5) and stays the carrier after Phase 15 matching. Do not make Kafka the source of truth.
 
 ---
 
@@ -80,6 +80,7 @@ A worker module depends on `engine-api`, never on `engine`.
 | `com.workflowengine.domain` / `definition` | Projection layout (forward and compensation names) and registry. Not a decider. |
 | `com.workflowengine.history` | `WorkflowHistory` (append, read) and `WorkflowProjection` (event → rows) |
 | `com.workflowengine.worker` (worker module) | One worker process. Workflow-task listener and deciders (`.workflow`), activity listener and stubs. |
+| `com.workflowengine.matching` | Task tokens and sticky assignment (`task_attempt`, `workflow_sticky`). Not history. |
 | `com.workflowengine.runtime` | `WorkflowExecutor`, `CommandMatcher`, `RecoveryScanner`, `TimeoutPoller`, Kafka publisher and listeners |
 | `com.workflowengine.persistence` | Entities, Spring Data, Flyway-aligned mapping |
 | `com.workflowengine.config` | Boot configuration beans |
@@ -126,7 +127,7 @@ Since Phase 14 the last activity result and the instance close are two transacti
 
 - History is the source of truth. Only `WorkflowHistory.append` writes events, and every projection change goes through `WorkflowProjection` in that transaction. Nothing that decides reads the projection.
 - Every append transaction locks the instance row (`PESSIMISTIC_WRITE`) first and appends at least one event. A discarded message appends nothing.
-- At most one workflow task is outstanding. Identity is `(workflowId, scheduledEventId, attempt)`. A completion that does not name it is discarded.
+- At most one workflow task is outstanding. Identity is `(workflowId, scheduledEventId, attempt)`, and since Phase 15 the completion must also present the task token for that attempt. A completion that does not name it, or whose token is unknown, is discarded.
 - The worker returns every command from the beginning. Command `i` must match recorded command event `i` (type, and activity name). Only the extension is appended. A rejection (`NON_DETERMINISTIC`, `BAD_COMMAND`, `WORKER_FAILURE`) appends `WORKFLOW_TASK_FAILED` plus `WORKFLOW_TASK_SCHEDULED(attempt+1)` and **nothing** for the commands. Rejections never close the execution.
 - Deciders are deterministic: no clock, randomness, I/O, or database. Tasks are published only after the scheduling transaction commits.
 
@@ -385,7 +386,7 @@ Structured logs (key=value) on admit, each step transition, complete, and fail.
 
 Required fields: `workflowId`, `type`, `step`, `attempt`, `status`, `version`.
 
-- INFO: lifecycle transitions. Do not log full `input_json` / `output_json` at INFO (PII).
+- INFO: lifecycle transitions. Do not log full `input_json` / `output_json` at INFO (PII). Do not log a task token at INFO.
 - DEBUG: stub output if needed.
 - ERROR: executor-thread infrastructure failures, unexpected request-thread errors.
 - WARN: database unreachable on the request thread (`503`).

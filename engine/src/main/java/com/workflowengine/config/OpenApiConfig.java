@@ -42,8 +42,8 @@ public class OpenApiConfig {
                                 projection of that history. GET /api/v1/workflows lists a visibility index \
                                 that can lag that projection. Idempotent POST with the same key returns \
                                 200 and does not start a second run. Outstanding tasks are republished \
-                                after a crash. A step that stays RUNNING past its deadline fails with \
-                                error TIMED_OUT. FAILED is not retried. A child workflow is another \
+                                after a crash. A step past its deadline fails with error TIMED_OUT, or \
+                                HEARTBEAT_TIMEOUT for a missed heartbeat, once its retry policy is spent. FAILED is not retried. A child workflow is another \
                                 run linked from the parent. Continue-as-new closes a run as \
                                 CONTINUED_AS_NEW and GET of that id returns that run, not the next one. \
                                 Every /api/v1 call, including the visibility list, signals, queries, \

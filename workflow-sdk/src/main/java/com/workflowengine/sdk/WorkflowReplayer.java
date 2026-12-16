@@ -19,8 +19,8 @@ import java.util.stream.Collectors;
  *
  * <p>This is the test utility for determinism. {@link #replay} runs the class
  * the same way the worker does, then requires the commands to equal the
- * recorded command events: same type, same activity name, same completion
- * payload, and same failure text. A difference throws
+ * recorded command events: same type, same activity name, same marker change
+ * id and version, same completion payload, and same failure text. A difference throws
  * {@link NonDeterministicWorkflowException}. The live worker does not use
  * this check. It returns the commands and the engine records
  * {@code NON_DETERMINISTIC} itself.
@@ -104,6 +104,7 @@ public final class WorkflowReplayer {
             switch (event.eventType()) {
                 case ACTIVITY_SCHEDULED -> commands.add(
                         WorkflowCommand.scheduleActivity(event.activityName(), event.timeoutMillis()));
+                case MARKER_RECORDED -> commands.add(marker(event));
                 case WORKFLOW_COMPLETED -> commands.add(WorkflowCommand.completeWorkflow(event.payloadJson()));
                 case WORKFLOW_FAILED -> commands.add(WorkflowCommand.failWorkflow(event.error()));
                 default -> {
@@ -111,6 +112,20 @@ public final class WorkflowReplayer {
             }
         }
         return List.copyOf(commands);
+    }
+
+    /**
+     * Rebuilds a marker command from the change id and version stored on the event.
+     *
+     * @param event {@code MARKER_RECORDED} event; not null
+     * @return the command that produced it
+     * @throws IllegalArgumentException if the change id or version is missing
+     */
+    private static WorkflowCommand marker(HistoryEvent event) {
+        if (event.activityName() == null || event.attempt() == null) {
+            throw new IllegalArgumentException("marker event is missing a change id or version");
+        }
+        return WorkflowCommand.recordMarker(event.activityName(), event.attempt());
     }
 
     /**
@@ -130,12 +145,12 @@ public final class WorkflowReplayer {
      * @return a short label
      */
     private static String describe(WorkflowCommand command) {
-        if (command.type() == WorkflowCommandType.SCHEDULE_ACTIVITY) {
-            return "SCHEDULE_ACTIVITY(" + command.scheduleActivity().activityName() + ")";
-        }
-        if (command.type() == WorkflowCommandType.COMPLETE_WORKFLOW) {
-            return "COMPLETE_WORKFLOW(" + command.completeWorkflow().resultJson() + ")";
-        }
-        return "FAIL_WORKFLOW(" + command.failWorkflow().error() + ")";
+        return switch (command.type()) {
+            case SCHEDULE_ACTIVITY -> "SCHEDULE_ACTIVITY(" + command.scheduleActivity().activityName() + ")";
+            case RECORD_MARKER -> "RECORD_MARKER(" + command.recordMarker().changeId()
+                    + "," + command.recordMarker().version() + ")";
+            case COMPLETE_WORKFLOW -> "COMPLETE_WORKFLOW(" + command.completeWorkflow().resultJson() + ")";
+            case FAIL_WORKFLOW -> "FAIL_WORKFLOW(" + command.failWorkflow().error() + ")";
+        };
     }
 }

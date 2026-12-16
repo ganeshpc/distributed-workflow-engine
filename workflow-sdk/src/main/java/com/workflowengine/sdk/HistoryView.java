@@ -13,11 +13,13 @@ import java.util.Map;
 /**
  * Read-only index of one workflow task's history for replay.
  *
- * <p>Command events are {@code ACTIVITY_SCHEDULED}, {@code WORKFLOW_COMPLETED},
- * and {@code WORKFLOW_FAILED}, in the order the engine recorded them. That is
- * the same set {@code CommandMatcher} compares. Activity results are indexed
- * by activity name, which Phase 14 uses as the activity's identity. A later
- * result for the same name replaces the earlier one.
+ * <p>Command events are {@code ACTIVITY_SCHEDULED}, {@code MARKER_RECORDED},
+ * {@code WORKFLOW_COMPLETED}, and {@code WORKFLOW_FAILED}, in the order the
+ * engine recorded them. That is the same set {@code CommandMatcher} compares.
+ * A marker's change id is {@link HistoryEvent#activityName()} and its version
+ * is {@link HistoryEvent#attempt()}. Activity results are indexed by activity
+ * name, which Phase 14 uses as the activity's identity. A later result for
+ * the same name replaces the earlier one.
  *
  * <p>Built once per task on the caller thread and then only read. Safe to
  * share with the workflow thread. It does not read a clock or the projection.
@@ -73,10 +75,11 @@ final class HistoryView {
     /**
      * Whether {@code command} is the same decision as {@code recorded}.
      *
-     * <p>Type must match. An activity must also use the same name. The timeout
-     * and the closing payload are not compared here; the engine's matcher
-     * uses the same rule. {@link WorkflowReplayer} compares closing payloads
-     * when it demands an exact reproduction.
+     * <p>Type must match. An activity must also use the same name. A marker must
+     * use the same change id and version. The timeout and the closing payload
+     * are not compared here; the engine's matcher uses the same rule.
+     * {@link WorkflowReplayer} compares closing payloads when it demands an
+     * exact reproduction.
      *
      * @param recorded command event from history; not null
      * @param command command the workflow just issued; not null
@@ -87,10 +90,13 @@ final class HistoryView {
         if (expected == null || command.type() != expected) {
             return false;
         }
-        if (command.type() == WorkflowCommandType.SCHEDULE_ACTIVITY) {
-            return command.scheduleActivity().activityName().equals(recorded.activityName());
-        }
-        return true;
+        return switch (command.type()) {
+            case SCHEDULE_ACTIVITY -> command.scheduleActivity().activityName().equals(recorded.activityName());
+            case RECORD_MARKER -> recorded.attempt() != null
+                    && recorded.attempt() == command.recordMarker().version()
+                    && command.recordMarker().changeId().equals(recorded.activityName());
+            default -> true;
+        };
     }
 
     /**
@@ -122,6 +128,7 @@ final class HistoryView {
     static WorkflowCommandType commandType(HistoryEventType type) {
         return switch (type) {
             case ACTIVITY_SCHEDULED -> WorkflowCommandType.SCHEDULE_ACTIVITY;
+            case MARKER_RECORDED -> WorkflowCommandType.RECORD_MARKER;
             case WORKFLOW_COMPLETED -> WorkflowCommandType.COMPLETE_WORKFLOW;
             case WORKFLOW_FAILED -> WorkflowCommandType.FAIL_WORKFLOW;
             default -> null;

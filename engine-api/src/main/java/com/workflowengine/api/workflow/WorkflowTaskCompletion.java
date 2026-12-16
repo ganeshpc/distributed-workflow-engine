@@ -12,8 +12,9 @@ import java.util.UUID;
  * matches the leading commands with the recorded command events and appends
  * the rest. When {@code failure} is non-null the worker could not decide (for
  * example the decision code threw, or the workflow type is unknown); the
- * engine records {@code WORKFLOW_TASK_FAILED} with cause {@code WORKER_FAILURE}
- * and ignores {@code commands}.
+ * engine records {@code WORKFLOW_TASK_FAILED} and ignores {@code commands}.
+ * A failure whose text starts with {@code UNSUPPORTED_VERSION} is recorded
+ * with that cause. Any other failure text is {@code WORKER_FAILURE}.
  *
  * <p>The identity fields and {@code taskToken} must echo the task. A completion
  * whose token is unknown, stale, or reused is discarded and appends nothing,

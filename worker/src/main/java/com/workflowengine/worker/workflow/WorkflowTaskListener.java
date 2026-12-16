@@ -4,6 +4,7 @@ import com.workflowengine.api.workflow.HistoryEvent;
 import com.workflowengine.api.workflow.WorkflowCommand;
 import com.workflowengine.api.workflow.WorkflowTask;
 import com.workflowengine.api.workflow.WorkflowTaskCompletion;
+import com.workflowengine.sdk.UnsupportedWorkflowVersion;
 import com.workflowengine.worker.WorkerTaskQueues;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -28,17 +29,24 @@ import java.util.concurrent.TimeUnit;
  * carries full history. A sticky task ({@code partialHistory}) carries only
  * the new events; {@link StickyHistoryCache} appends them to the cached
  * prefix. The decider is the SDK adapter, which replays that full list
- * (cached prefix plus the new events) from the first event. It does not
- * resume a parked workflow thread. A cache miss publishes
+ * (cached prefix plus the new events) from the first event. A
+ * {@code MARKER_RECORDED} event is ordinary history: one that sits in the
+ * cached prefix, or one that arrives in the new events, is in the list the
+ * SDK replays. It does not resume a parked workflow thread. A cache miss publishes
  * {@code cacheMiss} and does not decide. The engine then sends the same
  * attempt to the normal queue with full history and appends nothing.
  *
  * <p>The decision is deterministic and has no side effects, so unlike
  * {@link com.workflowengine.worker.TaskListener} there is no completion store:
- * a redelivered task is decided again. The completion echoes the task token
- * and this worker's sticky queue. An unknown type or a decider exception is
- * a failure completion ({@code UNKNOWN_WORKFLOW_TYPE:} or
- * {@code DECIDER_EXCEPTION:}). The token is not logged.
+ * a redelivered or republished task is simply decided again and yields the same
+ * commands, and the engine discards a completion for a task that is no longer
+ * outstanding or whose token is unknown, stale, or reused. The completion echoes
+ * the task token and this worker's sticky queue. The token is not logged.
+ * An unknown workflow type or a decider exception is reported as a
+ * failure completion ({@code UNKNOWN_WORKFLOW_TYPE:} or
+ * {@code DECIDER_EXCEPTION:}). A failure whose text starts with
+ * {@code UNSUPPORTED_VERSION} is forwarded unchanged so the engine records that
+ * cause. Either way the engine records {@code WORKFLOW_TASK_FAILED} and retries.
  *
  * <p>Runs on the Kafka listener thread for the workflow queues this worker
  * serves, consumer group {@code workflow-worker-workflow-tasks}, separate
@@ -116,10 +124,14 @@ public class WorkflowTaskListener {
     /**
      * Resolves the history the decider should see.
      *
+     * <p>Package-visible so a test can check that a sticky task's marker, whether
+     * it arrived in the new events or only in the cached prefix, is in the list
+     * passed to the SDK. Production calls it from {@link #onWorkflowTask}.
+     *
      * @param task delivered task
      * @return the task with full history, or null when a cache miss was reported
      */
-    private WorkflowTask prepare(WorkflowTask task) {
+    WorkflowTask prepare(WorkflowTask task) {
         if (!task.partialHistory()) {
             cache.put(task.workflowId(), task.history());
             return task;
@@ -153,6 +165,11 @@ public class WorkflowTaskListener {
             return completion(task, commands, null);
         } catch (RuntimeException ex) {
             String message = ex.getMessage();
+            if (message != null && message.startsWith(UnsupportedWorkflowVersion.REASON)) {
+                log.warn("workflow task rejected unsupported version workflowId={} type={} eventId={} attempt={}",
+                        task.workflowId(), task.workflowType(), task.scheduledEventId(), task.attempt());
+                return failure(task, message);
+            }
             String error = "DECIDER_EXCEPTION:" + ex.getClass().getName();
             if (message != null && !message.isBlank()) {
                 error = error + ":" + message;

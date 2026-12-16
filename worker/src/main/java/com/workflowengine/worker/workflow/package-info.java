@@ -19,7 +19,9 @@
  * {@link com.workflowengine.worker.workflow.OrderWorkflowDecider} is a thin
  * adapter: {@link com.workflowengine.worker.workflow.OrderWorkflowImpl} is the
  * saga, on a workflow-sdk thread, and compensation is a try/catch in that
- * function. Activities still run through
+ * function. {@link com.workflowengine.worker.workflow.OrderChange} can deploy
+ * {@link com.workflowengine.worker.workflow.VersionedOrderWorkflow} for a test;
+ * production does not. Activities still run through
  * {@link com.workflowengine.worker.TaskListener}; the workflow function never
  * executes them.
  */

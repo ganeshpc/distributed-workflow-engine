@@ -9,7 +9,9 @@
  * every transaction that appends history; {@link
  * com.workflowengine.runtime.CommandMatcher} decides whether commands match or
  * extend history (a mismatch is non-determinism and fails the workflow task
- * without appending any command).
+ * without appending any command). A version marker is a command in that same
+ * completion and does not change the projection. {@code UNSUPPORTED_VERSION}
+ * fails the task and leaves the execution open.
  *
  * <p><strong>Commit-before-publish</strong> means each unit of work is its own
  * committed transaction, and tasks are published only after it commits. No

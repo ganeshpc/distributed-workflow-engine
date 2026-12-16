@@ -13,10 +13,12 @@ import com.workflowengine.api.workflow.HistoryEventType;
  * <p>Immutable value; confined to the caller's transaction.
  *
  * @param type event kind; not null
- * @param activityName activity for {@code ACTIVITY_*} events
+ * @param activityName activity for {@code ACTIVITY_*} events, or the change id
+ * for {@code MARKER_RECORDED}
  * @param scheduledEventId scheduling event this one answers
- * @param attempt workflow-task attempt on {@code WORKFLOW_TASK_*} events; ignored
- * for activity events, whose attempt comes from the projection row
+ * @param attempt workflow-task attempt on {@code WORKFLOW_TASK_*} events, or the
+ * marker version on {@code MARKER_RECORDED}; ignored for activity events, whose
+ * attempt comes from the projection row
  * @param payloadJson input, activity output, or workflow result JSON
  * @param error failure text
  * @param detail human-readable explanation, not replayed
@@ -70,7 +72,8 @@ public record NewHistoryEvent(
      *
      * @param scheduledEventId the task's scheduling event id
      * @param attempt the task's attempt
-     * @param cause {@code NON_DETERMINISTIC}, {@code BAD_COMMAND}, or {@code WORKER_FAILURE}
+     * @param cause {@code NON_DETERMINISTIC}, {@code BAD_COMMAND},
+     * {@code UNSUPPORTED_VERSION}, or {@code WORKER_FAILURE}
      * @param detail what disagreed, or the worker's failure text
      * @return draft
      */
@@ -162,5 +165,20 @@ public record NewHistoryEvent(
      */
     public static NewHistoryEvent workflowFailed(String error) {
         return new NewHistoryEvent(HistoryEventType.WORKFLOW_FAILED, null, null, null, null, error, null, null);
+    }
+
+    /**
+     * An accepted version-marker command.
+     *
+     * <p>The change id is stored as the activity name and the version as the
+     * attempt, which {@link WorkflowHistory#toApi} copies back onto the replay
+     * event. The projection ignores this event.
+     *
+     * @param changeId change id from the command; 1..64 characters
+     * @param version version the command recorded
+     * @return draft
+     */
+    public static NewHistoryEvent markerRecorded(String changeId, int version) {
+        return new NewHistoryEvent(HistoryEventType.MARKER_RECORDED, changeId, null, version, null, null, null, null);
     }
 }

@@ -6,7 +6,9 @@
  * when they match or extend that history. Since Phase 15 a completion must
  * echo the task token, and a workflow task may arrive on a sticky queue with
  * only the new events. Since Phase 16 the worker's replay is a Java workflow
- * function. The engine keeps the instance and step rows as a projection for
+ * function. Since Phase 18 a version marker is a command in that completion;
+ * a sticky task still carries it, in the new events or in the cached prefix.
+ * The engine keeps the instance and step rows as a projection for
  * {@code GET}. It does not own orders, inventory, payments,
  * shipments, or notifications, and it runs no workflow logic and no activity:
  * the worker process replays history to decide and runs the

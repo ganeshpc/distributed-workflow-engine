@@ -54,10 +54,13 @@ import java.util.concurrent.ConcurrentHashMap;
  *   <li><strong>Workflow-task completion transaction</strong>
  *   ({@link #onWorkflowTaskCompleted}): discard a stale completion; otherwise
  *   match the commands with history through {@link CommandMatcher}. On a match,
- *   append {@code WORKFLOW_TASK_COMPLETED} and one event per new command, and
+ *   append {@code WORKFLOW_TASK_COMPLETED} and one event per new command,
+ *   including a {@code MARKER_RECORDED} in that same transaction, and
  *   schedule a follow-up workflow task when results arrived that the worker did
- *   not see. On a mismatch, append {@code WORKFLOW_TASK_FAILED} and a retry
- *   {@code WORKFLOW_TASK_SCHEDULED}, and nothing for the commands.</li>
+ *   not see. A marker does not change the projection. On a mismatch, or when
+ *   the worker reports {@code UNSUPPORTED_VERSION}, append
+ *   {@code WORKFLOW_TASK_FAILED} and a retry {@code WORKFLOW_TASK_SCHEDULED},
+ *   and nothing for the commands. The execution is not closed.</li>
  *   <li><strong>Activity-result transaction</strong> ({@link #onActivityResult}):
  *   append {@code ACTIVITY_COMPLETED} or {@code ACTIVITY_FAILED} and schedule a
  *   workflow task when none is outstanding. A result for an attempt that is no
@@ -112,6 +115,16 @@ public class WorkflowExecutor {
 
     /** Workflow-task failure cause when the worker reported that it could not decide. */
     public static final String WORKER_FAILURE = "WORKER_FAILURE";
+
+    /**
+     * Workflow-task failure cause when the recorded marker version is outside
+     * the range the worker's code supports. The detail is the worker's failure
+     * text, which starts with this token. The execution stays open and the task
+     * is retried, so a worker that supports the version can take it. The same
+     * code fails again. Same token as {@code UnsupportedWorkflowVersion.REASON}
+     * in the SDK; this module does not depend on the SDK.
+     */
+    public static final String UNSUPPORTED_VERSION = "UNSUPPORTED_VERSION";
 
     private final WorkflowInstanceRepository instances;
     private final TaskPublisher publisher;
@@ -329,7 +342,9 @@ public class WorkflowExecutor {
         Instant databaseNow = history.databaseNow();
 
         if (completion.failure() != null) {
-            return failWorkflowTask(instance, completion, WORKER_FAILURE, completion.failure(), databaseNow);
+            String cause = completion.failure().startsWith(UNSUPPORTED_VERSION)
+                    ? UNSUPPORTED_VERSION : WORKER_FAILURE;
+            return failWorkflowTask(instance, completion, cause, completion.failure(), databaseNow);
         }
         CommandMatcher.Outcome outcome = CommandMatcher.match(recorded, completion.commands());
         if (outcome instanceof CommandMatcher.Rejected rejected) {
@@ -357,6 +372,8 @@ public class WorkflowExecutor {
                         NewHistoryEvent.workflowCompleted(command.completeWorkflow().resultJson()), databaseNow);
                 case FAIL_WORKFLOW -> history.append(instance,
                         NewHistoryEvent.workflowFailed(command.failWorkflow().error()), databaseNow);
+                case RECORD_MARKER -> history.append(instance, NewHistoryEvent.markerRecorded(
+                        command.recordMarker().changeId(), command.recordMarker().version()), databaseNow);
             }
         }
         boolean followUp = open(instance) && hasUnseenResults(recorded, completion.scheduledEventId());

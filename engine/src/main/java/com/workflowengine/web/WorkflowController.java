@@ -55,6 +55,7 @@ public class WorkflowController {
      * @param request JSON body; {@code type}, {@code idempotencyKey}, object {@code input}
      * @return admit body on create, existing snapshot on idempotent retry
      * @throws InvalidStartWorkflowException mapped to 400
+     * @throws com.workflowengine.shard.ShardNotOwnedException mapped to 503 when this process holds no shard for a new key
      */
     @PostMapping
     @Operation(
@@ -79,7 +80,7 @@ public class WorkflowController {
             ),
             @ApiResponse(responseCode = "400", description = "Unknown type, missing key, or invalid input"),
             @ApiResponse(responseCode = "413", description = "Body larger than 64 KB"),
-            @ApiResponse(responseCode = "503", description = "Database unreachable on this request thread")
+            @ApiResponse(responseCode = "503", description = "Database unreachable, or this process holds no shard for a new key")
     })
     public ResponseEntity<WorkflowResponse> start(@RequestBody StartWorkflowRequest request) {
         AdmissionResult admission = startWorkflowService.start(toCommand(request));

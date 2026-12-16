@@ -13,6 +13,8 @@ import com.workflowengine.persistence.WorkflowInstanceEntity;
 import com.workflowengine.persistence.WorkflowInstanceRepository;
 import com.workflowengine.persistence.WorkflowStepEntity;
 import com.workflowengine.runtime.WorkflowDispatcher;
+import com.workflowengine.shard.ShardNotOwnedException;
+import com.workflowengine.shard.ShardOwnership;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
@@ -52,6 +54,12 @@ import java.util.UUID;
  * (HTTP 400). Unique-key conflict reloads the existing row and returns
  * {@code created = false}. Executor-thread failures after a successful admit
  * are not reported on this call; clients poll GET.
+ *
+ * <p>Phase 21: the new id is chosen so its shard is one this process holds.
+ * The admit transaction fences that shard before inserting, and stamps
+ * {@code shard_id}. An idempotent retry of an existing key appends nothing
+ * and does not need to own the shard. When this process holds no shard,
+ * {@link ShardNotOwnedException} leaves the request thread for HTTP 503.
  */
 @Slf4j
 @Service
@@ -61,6 +69,7 @@ public class StartWorkflowService {
     private final WorkflowDefinitionRegistry definitions;
     private final WorkflowDispatcher dispatcher;
     private final WorkflowHistory history;
+    private final ShardOwnership ownership;
     private final TransactionTemplate transactionTemplate;
 
     /**
@@ -71,6 +80,7 @@ public class StartWorkflowService {
      * @param definitions type registry
      * @param dispatcher submit-once runner after the admit transaction
      * @param history prepares {@code WORKFLOW_ADMITTED} and the first {@code WORKFLOW_TASK_SCHEDULED}
+     * @param ownership chooses an id on a held shard and fences the admit transaction
      * @param transactionManager used only for admit insert
      */
     public StartWorkflowService(
@@ -78,12 +88,14 @@ public class StartWorkflowService {
             WorkflowDefinitionRegistry definitions,
             WorkflowDispatcher dispatcher,
             WorkflowHistory history,
+            ShardOwnership ownership,
             PlatformTransactionManager transactionManager
     ) {
         this.instances = instances;
         this.definitions = definitions;
         this.dispatcher = dispatcher;
         this.history = history;
+        this.ownership = ownership;
         this.transactionTemplate = new TransactionTemplate(transactionManager);
     }
 
@@ -93,14 +105,27 @@ public class StartWorkflowService {
      * @param command validated type, key, and input JSON; must not be null
      * @return admit snapshot when {@code created} is true; current snapshot otherwise
      * @throws InvalidStartWorkflowException when type, key, or input is invalid
-     * @apiNote {@code 201} is not terminal. Poll GET.
+     * @throws ShardNotOwnedException when this process holds no shard and the key is new, or loses the lease during admit
+     * @apiNote {@code 201} is not terminal. Poll GET. An existing key is returned even when this process holds no shard.
      */
     public AdmissionResult start(StartWorkflowCommand command) {
         WorkflowDefinition definition = validate(command);
+        UUID workflowId;
+        try {
+            workflowId = ownership.workflowIdOnHeldShard();
+        } catch (ShardNotOwnedException ex) {
+            return instances.findByIdempotencyKey(command.idempotencyKey())
+                    .map(existing -> {
+                        log.info("workflow admitted existing workflowId={} type={} status={} version={}",
+                                existing.getId(), existing.getType(), existing.getStatus(), existing.getVersion());
+                        return new AdmissionResult(false, WorkflowSnapshots.from(existing));
+                    })
+                    .orElseThrow(() -> ex);
+        }
 
         WorkflowInstanceEntity created;
         try {
-            created = transactionTemplate.execute(status -> insert(command, definition));
+            created = transactionTemplate.execute(status -> insert(workflowId, command, definition));
         } catch (DataIntegrityViolationException ex) {
             if (!isIdempotencyKeyViolation(ex)) {
                 throw ex;
@@ -113,10 +138,9 @@ public class StartWorkflowService {
             return new AdmissionResult(false, WorkflowSnapshots.from(existing));
         }
 
-        UUID workflowId = created.getId();
         dispatcher.submit(workflowId);
-        log.info("workflow admitted workflowId={} type={} status=PENDING version=0",
-                workflowId, created.getType());
+        log.info("workflow admitted workflowId={} type={} shard={} status=PENDING version=0",
+                workflowId, created.getType(), created.getShardId());
         return new AdmissionResult(true, WorkflowSnapshots.from(created));
     }
 
@@ -153,13 +177,22 @@ public class StartWorkflowService {
      * row before it is inserted, so the row is written once at version 0. Flushes
      * so unique-key races surface here.
      *
+     * @param workflowId id whose shard this process holds; not null
      * @param command admit command
      * @param definition registration whose version and forward activities are copied
      * @return persisted aggregate still at version 0
+     * @throws ShardNotOwnedException when the lease was lost before insert
      */
-    private WorkflowInstanceEntity insert(StartWorkflowCommand command, WorkflowDefinition definition) {
+    private WorkflowInstanceEntity insert(
+            UUID workflowId,
+            StartWorkflowCommand command,
+            WorkflowDefinition definition
+    ) {
+        int shard = ownership.shardOf(workflowId);
+        ownership.fence(shard);
         WorkflowInstanceEntity instance = new WorkflowInstanceEntity();
-        instance.setId(UUID.randomUUID());
+        instance.setId(workflowId);
+        instance.setShardId(shard);
         instance.setType(definition.type());
         instance.setDefinitionVersion(definition.version());
         instance.setStatus(WorkflowStatus.PENDING);

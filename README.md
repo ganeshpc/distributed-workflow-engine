@@ -4,7 +4,7 @@ A Java 21 / Spring Boot 4.1 workflow engine. The product aim is a **production-r
 
 It coordinates a linear e-commerce **ORDER** saga (create order → reserve inventory → process payment → create shipment → send notification). Since Phase 14 the execution's **history** in `workflow_event` is the source of truth, and the decisions are made by a worker that replays that history.
 
-**Current stage: Phase 14 (workflow tasks).** The engine schedules a *workflow task* whenever the workflow must decide. The worker replays the history through deterministic decision code (`OrderWorkflowDecider`) and returns commands: schedule an activity, complete the workflow, or fail it. The engine appends a command only if it matches recorded history or extends it. A command that disagrees fails that workflow task and appends nothing for it. The instance and step rows that `GET` reads are a projection updated in the same transaction as each event. The engine and one worker process run beside Postgres, a separate worker Postgres, and Kafka. The worker runs each canned stub once per attempt. A forward failure after completed activities compensates them newest first and ends `COMPENSATED`. A failure with nothing to undo ends `FAILED`. The stubs are still canned JSON.
+**Current stage: Phase 21 (shard ownership), on the Phase 14 workflow-task loop.** The engine schedules a *workflow task* whenever the workflow must decide. The worker replays the history through deterministic decision code (`OrderWorkflowDecider`) and returns commands: schedule an activity, complete the workflow, or fail it. The engine appends a command only if it matches recorded history or extends it, and only when this process holds the execution's shard. A command that disagrees fails that workflow task and appends nothing for it. The instance and step rows that `GET` reads are a projection updated in the same transaction as each event. Compose still runs one engine and one worker beside Postgres, a separate worker Postgres, and Kafka. A second engine process may append only for shards it leases; tests cover that, and `replicas` stays 1 until Phase 22. The worker runs each canned stub once per attempt. A forward failure after completed activities compensates them newest first and ends `COMPENSATED`. A failure with nothing to undo ends `FAILED`. The stubs are still canned JSON.
 
 The design contract is [`docs/architecture.md`](docs/architecture.md). Agent rules are in [`AGENTS.md`](AGENTS.md). The class-by-class path from `POST /api/v1/workflows` is in [`engine/code-flow.md`](engine/code-flow.md).
 
@@ -222,6 +222,7 @@ Flyway only. `spring.jpa.hibernate.ddl-auto=none`. Migrations:
 - `V4__compensation_status.sql` — Phase 7: `COMPENSATING` / `COMPENSATED` statuses.
 - `V5__workflow_event.sql` — Phase 13: the append-only `workflow_event` history.
 - `V6__workflow_tasks.sql` — Phase 14: event `scheduled_event_id`, `payload_json`, `timeout_ms`; instance `last_event_id` and the outstanding workflow task (`workflow_task_scheduled_event_id`, `_attempt`, `_dispatch_at`, `_deadline_at`); step `scheduled_event_id`.
+- `V13__shard_ownership.sql` — Phase 21: `workflow_instance.shard_id`, `workflow_event.owner_id`, and `shard_lease` (owner, epoch, engine-clock `leased_until`).
 
 JSON is `JSONB`. `started_at`, `completed_at`, `created_at`, and `updated_at` are `TIMESTAMPTZ` assigned by PostgreSQL (`now()`). `next_attempt_at` and `deadline_at` are written from the engine `Clock`. Tests must not assert equality with `Instant.now()` from the JVM.
 
@@ -237,6 +238,7 @@ JSON is `JSONB`. `started_at`, `completed_at`, `created_at`, and `updated_at` ar
 | `output_json` | Last-step output on `COMPLETED`; otherwise `NULL`. |
 | `current_step` | `NULL` if never started; running/last/failed step name otherwise. |
 | `idempotency_key` | Required, unique, 1–128 chars. |
+| `shard_id` | `floorMod(id.hashCode(), shard count)`, stored at admission and never updated. |
 | `version` | JPA `@Version`. Happy path ends at 11. |
 | `error` | Copy of failed step error. |
 | `created_at` / `updated_at` | DB clock. `updated_at` is a `BEFORE UPDATE` trigger. |
@@ -285,7 +287,8 @@ Diagrams of the same path, with the class that owns each decision, are in [`engi
 2. `WorkflowController.start` maps JSON to `StartWorkflowCommand` (`type`, `idempotencyKey`, `input` serialized with Jackson 3 to a `String`).
 3. `StartWorkflowService.start`:
    - Validates type (`ORDER` only), key 1..128, non-blank input JSON. Failures → `InvalidStartWorkflowException` → HTTP 400, generic body.
-   - **Admit transaction:** insert instance `PENDING` + five `PENDING` steps (`saveAndFlush`). Unique violation on `idempotency_key` → reload by key → `AdmissionResult(created=false)` → HTTP **200**, **no submit**.
+   - When this process holds no shard, an existing key returns HTTP **200** and does not append. A new key is HTTP **503**.
+   - **Admit transaction:** insert instance `PENDING` + five `PENDING` steps (`saveAndFlush`), with `shard_id` set. Unique violation on `idempotency_key` → reload by key → `AdmissionResult(created=false)` → HTTP **200**, **no submit**.
    - INSERT winner: `WorkflowDispatcher.submit(id)` then return `AdmissionResult(created=true)` with the **in-memory admit snapshot**. Do **not** reload after submit. HTTP **201** + `Location: /api/v1/workflows/{id}`. Body is always `PENDING` / `version=0` / `currentStep=null` / five `PENDING` steps.
 4. The request thread never calls `Activity.execute`.
 
@@ -454,6 +457,14 @@ An execution still open from Phase 13 code has no workflow-task history and is n
 
 ---
 
+## What changed in Phase 21
+
+History appends are fenced by shard. `shard_id` is `floorMod(workflowId.hashCode(), 16)` by default and is stored on the execution. `shard_lease` records the one owner and an epoch. The `shard-lease-` thread renews the lease from the engine clock. A second process uses its own Kafka consumer group, acknowledges results for shards it does not hold, and does not append. Graceful shutdown clears the owner immediately. A crash leaves the row until the lease expires. Compose still starts one engine. `@Version` on the happy path is still 11.
+
+Drop the local volume when upgrading (`docker compose down -v`). Rows from before `V13` are not given a real shard id.
+
+---
+
 ## Current code vs the end goal
 
 The **end goal** is a production-ready Temporal clone: history, deterministic replay, task-queue matching, and worker SDKs. Phases 1–7 are the current-state core. The clone roadmap starts at Phase 13 (history log), then workflow tasks, matching, a Java workflow SDK, and history-backed timers, signals, and queries. Phases 8 and 9 are optional current-state work and are not that path.
@@ -467,7 +478,7 @@ Since Phase 14 the history in Postgres is the source of truth, and the instance 
 | Processes | Engine JVM + one worker JVM | Optional split into service-owned workers (Phase 8). |
 | Compose | Postgres + Kafka | No five microservices. |
 | Who runs activities | Worker process implements `Activity` from `engine-api` and skips a stored attempt | Stubs still return canned JSON. No card network or stock database. |
-| Engine replicas | `replicas > 1` is a defect | Current-state claim is optional Phase 9. The clone's scale is shard ownership (Phase 21). |
+| Engine replicas | Compose runs one engine. A second process appends only for shards it leases (Phase 21). | `replicas > 1` in Compose is Phase 22. |
 
 ### How a step runs
 
@@ -559,7 +570,7 @@ Request:
 
 `201` body: `status=PENDING`, `version=0`, `currentStep=null`, five `PENDING` steps, `output=null`. That is **not** terminal.
 
-Statuses: `400` validation, `404` unknown id, `413` payload too large, `503` database unreachable on the **request** thread, `500` unexpected request-thread failure (generic body, no SQL). Executor-thread failures are not HTTP 500.
+Statuses: `400` validation, `404` unknown id, `413` payload too large, `503` when the database is unreachable on the **request** thread or this process holds no shard for a new key, `500` unexpected request-thread failure (generic body, no SQL). An existing idempotency key is still `200`. Executor-thread failures are not HTTP 500.
 
 ---
 
@@ -582,7 +593,12 @@ workflow.workflow-task.retry-initial-backoff-ms: 1000
 workflow.workflow-task.retry-max-backoff-ms: 60000
 workflow.dispatch.workflow-tasks-topic: workflow.tasks
 workflow.dispatch.workflow-task-results-topic: workflow.task.results
+workflow.shard.count: 16
+workflow.shard.lease-ms: 30000
+workflow.shard.renew-interval-ms: 10000
 ```
+
+`workflow.shard.owner-id` defaults to a new id per process and is part of the Kafka consumer group id. `workflow.shard.prefer` is empty (this process may take every shard) or a list such as `0-7`.
 
 Set `workflow.recovery.enabled=false` only in tests that plant leftovers before a second process should resume them. `workflow.timeout.enabled=false` stops the poller only, including workflow-task timeouts.
 
@@ -609,9 +625,10 @@ Testcontainers starts its own `postgres:16`. You do not need Compose for tests.
 | `WorkflowDurabilityTest` | Second connection sees `RUNNING`; new engine republishes the same attempt |
 | `WorkflowRecoveryTest` | Lost workflow task republished from history after restart; `FAILED` not retried |
 | `WorkflowTimeoutTest` | Activity deadline → `FAILED` / `TIMED_OUT`; late success discarded; restart does not re-invoke; unanswered workflow task retried with attempt 2 |
-| `WorkflowPersistenceTest` | Flyway v6, unique keys, `@Version` starts at 0 |
+| `WorkflowPersistenceTest` | Flyway v13, unique keys, `@Version` starts at 0 |
 | `BodySizeFilterTest` | 64 KB cap without Spring |
 | `WorkflowExecutorPackageTest` | `runtime` and `history` bytecode does not name the worker module |
+| `ShardOwnershipTest` | Two engines, one Postgres: one owner per shard, fenced stale append, takeover after the clock passes the lease, immediate release on shutdown |
 | `OrderWorkflowDeciderTest` | ORDER replay: first task, extension, completion, compensation, determinism, unknown version |
 | `ActivityIdempotencyTest` | Second delivery of the same attempt does not execute; a restarted worker republishes the stored result |
 
@@ -642,8 +659,8 @@ Manual leftover checks (SQL plant + restart) are described in the Phase 2 PR dis
 | 18 | Planned | Versioning with patch markers. |
 | 19 | Planned | Child workflows and continue-as-new. |
 | 20 | Planned | Visibility: list and search fed from history. |
-| 21 | Planned | Shard ownership: one history owner per execution. |
+| 21 | Done | Shard ownership: one history owner per execution. Compose stays one engine replica. |
 | 22 | Planned | Production platform: auth, TLS, namespaces, retention, CI. |
 | 23 | Planned | Cancellation, termination, activity heartbeats, per-activity retry policy. |
 
-Do not run `replicas > 1` until out-of-process activities (5), idempotent activities (6), and claim/lock (9) exist.
+Do not set Compose `replicas` above 1. Phase 21 is the ownership rule; Phase 22 is the multi-replica deployment story.

@@ -2,6 +2,7 @@ package com.workflowengine.web;
 
 import com.workflowengine.application.InvalidStartWorkflowException;
 import com.workflowengine.application.WorkflowNotFoundException;
+import com.workflowengine.shard.ShardNotOwnedException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.http.HttpStatus;
@@ -18,9 +19,10 @@ import org.springframework.web.servlet.resource.NoResourceFoundException;
  * Maps request-thread exceptions to generic HTTP bodies. Executor-thread
  * failures never reach this type.
  *
- * <p>SQLSTATE, SQL text, and stack traces stay in logs. 503 is only for
- * database unavailability on the request thread. Payload-too-large is
- * unwrapped even when nested under a parse exception.
+ * <p>SQLSTATE, SQL text, and stack traces stay in logs. 503 is for
+ * database unavailability on the request thread and for admission when this
+ * process holds no shard. Payload-too-large is unwrapped even when nested
+ * under a parse exception.
  *
  * <p>Spring singleton, request thread only.
  */
@@ -68,6 +70,21 @@ public class RestExceptionHandler {
      */
     public ResponseEntity<ErrorResponse> payloadTooLarge(PayloadTooLargeException ex) {
         return tooLarge();
+    }
+
+    /**
+     * Maps a new admission that this process cannot own to HTTP 503.
+     *
+     * <p>An idempotent replay of an existing key does not reach this method.
+     *
+     * @param ex this process holds no shard for a new execution
+     * @return 503 {@code Service Unavailable}
+     */
+    @ExceptionHandler(ShardNotOwnedException.class)
+    public ResponseEntity<ErrorResponse> shardUnavailable(ShardNotOwnedException ex) {
+        log.warn("admission rejected reason=shard_not_owned detail={}", ex.getMessage());
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                .body(new ErrorResponse("Service Unavailable"));
     }
 
     @ExceptionHandler({

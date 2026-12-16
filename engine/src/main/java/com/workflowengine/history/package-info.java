@@ -10,6 +10,8 @@
  * {@link com.workflowengine.history.WorkflowHistory#append} writes it, so a
  * committed {@code GET} never disagrees with committed history. The instance row
  * also carries per-execution mutable state (next event id, outstanding workflow
- * task) that the projection maintains the same way.
+ * task) that the projection maintains the same way. Phase 21 stamps the
+ * appending server on {@code workflow_event.owner_id}; that column is not
+ * replayed.
  */
 package com.workflowengine.history;

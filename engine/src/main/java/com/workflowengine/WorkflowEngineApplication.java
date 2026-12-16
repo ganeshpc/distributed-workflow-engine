@@ -13,8 +13,9 @@ import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
  * classpath contains the worker jar. Listens on port 8080. Actuator exposes
  * {@code health} only.
  *
- * <p>Entity and repository scans stay on {@code com.workflowengine.persistence}
- * and {@code com.workflowengine.history}. The worker jar is on the engine
+ * <p>Entity and repository scans stay on {@code com.workflowengine.persistence},
+ * {@code com.workflowengine.history}, and {@code com.workflowengine.shard}
+ * (the Phase 21 lease). The worker jar is on the engine
  * test classpath and owns {@code activity_completion} in a different database.
  * Scanning {@code com.workflowengine.worker} would map that table onto the
  * engine datasource.
@@ -30,9 +31,14 @@ import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
         "com.workflowengine.history",
         "com.workflowengine.persistence",
         "com.workflowengine.runtime",
+        "com.workflowengine.shard",
         "com.workflowengine.web"
 })
-@EntityScan({"com.workflowengine.persistence", "com.workflowengine.history"})
+@EntityScan({
+        "com.workflowengine.persistence",
+        "com.workflowengine.history",
+        "com.workflowengine.shard"
+})
 @EnableJpaRepositories({"com.workflowengine.persistence", "com.workflowengine.history"})
 public class WorkflowEngineApplication {
 

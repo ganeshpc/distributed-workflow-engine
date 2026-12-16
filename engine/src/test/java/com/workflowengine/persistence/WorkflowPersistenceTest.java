@@ -32,8 +32,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * unique position, {@code @Version} starts at 0, {@code deadline_at} round-trips.
  * No executor and no REST. V7 adds task queues, V9 adds timers, V11 adds child
  * workflows and continue-as-new, V12 adds the visibility index, V13 adds shard
- * ownership, and V15 adds cancel, heartbeats, and activity retry. The current
- * version is 15, the highest migration present.
+ * ownership, V14 revokes the runtime role on {@code flyway_schema_history}, and
+ * V15 adds cancel, heartbeats, and activity retry. The current version is 15,
+ * the highest migration present.
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE, properties = {
         "spring.kafka.consumer.group-id=persistence-test-activity-results",

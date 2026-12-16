@@ -12,6 +12,7 @@
  * finished activity attempt in this
  * process's own database, keyed by {@code (workflowId, stepName, attempt)}. A
  * redelivery publishes that result and does not execute again. The stubs still
- * return canned JSON.
+ * return canned JSON. Phase 22 connects Flyway as {@code worker_migrator} and
+ * the process as {@code worker_runtime} (DML only) when those env vars are set.
  */
 package com.workflowengine.worker;

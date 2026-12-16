@@ -5,6 +5,7 @@ import tools.jackson.databind.ObjectMapper;
 import com.workflowengine.api.WorkflowStatus;
 import com.workflowengine.persistence.WorkflowInstanceRepository;
 import com.workflowengine.support.KafkaWorkers;
+import com.workflowengine.support.TestCredentials;
 import com.workflowengine.visibility.VisibilityTaskRepository;
 import com.workflowengine.visibility.WorkflowVisibilityEntity;
 import com.workflowengine.visibility.WorkflowVisibilityRepository;
@@ -26,6 +27,8 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
+import org.springframework.test.web.servlet.ResultActions;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import org.testcontainers.containers.wait.strategy.Wait;
 import org.testcontainers.containers.wait.strategy.WaitAllStrategy;
 import org.testcontainers.junit.jupiter.Container;
@@ -55,6 +58,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  *
  * <p>Real workflows are polled until the indexer catches up. Pagination and
  * rejected filters use committed rows. Testcontainers Postgres and Kafka.
+ * Every call sends {@link com.workflowengine.support.TestCredentials#AUTHORIZATION}.
+ * The list is not anonymous.
  */
 @SpringBootTest
 @AutoConfigureMockMvc
@@ -148,7 +153,7 @@ class VisibilityApiTest {
                         && statusOf(body, failed).equals("FAILED")
                         && statusOf(body, compensated).equals("COMPENSATED"));
 
-        MvcResult completedPage = mockMvc.perform(get("/api/v1/workflows")
+        MvcResult completedPage = http(get("/api/v1/workflows")
                         .param("type", "ORDER")
                         .param("status", "COMPLETED"))
                 .andExpect(status().isOk())
@@ -157,7 +162,7 @@ class VisibilityApiTest {
         assertThat(ids(completedList)).contains(completed.toString());
         assertThat(ids(completedList)).doesNotContain(failed.toString(), compensated.toString());
 
-        JsonNode failedList = read(mockMvc.perform(get("/api/v1/workflows")
+        JsonNode failedList = read(http(get("/api/v1/workflows")
                         .param("type", "ORDER")
                         .param("status", "FAILED"))
                 .andExpect(status().isOk())
@@ -165,7 +170,7 @@ class VisibilityApiTest {
         assertThat(ids(failedList)).contains(failed.toString());
         assertThat(ids(failedList)).doesNotContain(completed.toString(), compensated.toString());
 
-        JsonNode compensatedList = read(mockMvc.perform(get("/api/v1/workflows")
+        JsonNode compensatedList = read(http(get("/api/v1/workflows")
                         .param("status", "COMPENSATED")
                         .param("type", "ORDER"))
                 .andExpect(status().isOk())
@@ -173,7 +178,7 @@ class VisibilityApiTest {
         assertThat(ids(compensatedList)).contains(compensated.toString());
         assertThat(ids(compensatedList)).doesNotContain(completed.toString(), failed.toString());
 
-        JsonNode otherType = read(mockMvc.perform(get("/api/v1/workflows").param("type", "NO_SUCH"))
+        JsonNode otherType = read(http(get("/api/v1/workflows").param("type", "NO_SUCH"))
                 .andExpect(status().isOk())
                 .andReturn());
         assertThat(otherType.path("workflows")).isEmpty();
@@ -192,7 +197,7 @@ class VisibilityApiTest {
         assertThat(hit.has("idempotencyKey")).isFalse();
         assertThat(hit.has("steps")).isFalse();
 
-        JsonNode again = read(mockMvc.perform(get("/api/v1/workflows/" + completed))
+        JsonNode again = read(http(get("/api/v1/workflows/" + completed))
                 .andExpect(status().isOk())
                 .andReturn());
         assertThat(again.path("version").asInt()).isEqualTo(11);
@@ -206,12 +211,12 @@ class VisibilityApiTest {
         assertThat(indexed.getLastEventId()).isEqualTo(instances.findById(completed).orElseThrow().getLastEventId());
         assertThat(tasks.findByWorkflowId(completed)).isEmpty();
 
-        mockMvc.perform(get("/api/v1/workflows")
+        http(get("/api/v1/workflows")
                         .param("type", "ORDER")
                         .param("startTimeFrom", "2999-01-01T00:00:00Z"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.workflows").isEmpty());
-        mockMvc.perform(get("/api/v1/workflows")
+        http(get("/api/v1/workflows")
                         .param("type", "ORDER")
                         .param("startTimeTo", "2000-01-01T00:00:00Z"))
                 .andExpect(status().isOk())
@@ -237,7 +242,7 @@ class VisibilityApiTest {
             if (token != null) {
                 request.param("nextPageToken", token);
             }
-            JsonNode body = read(mockMvc.perform(request).andExpect(status().isOk()).andReturn());
+            JsonNode body = read(http(request).andExpect(status().isOk()).andReturn());
             assertThat(body.path("workflows").size()).isLessThanOrEqualTo(2);
             for (JsonNode item : body.path("workflows")) {
                 seen.add(item.path("workflowId").asString());
@@ -251,7 +256,7 @@ class VisibilityApiTest {
 
         Instant from = base.plusSeconds(1);
         Instant to = base.plusSeconds(4);
-        JsonNode ranged = read(mockMvc.perform(get("/api/v1/workflows")
+        JsonNode ranged = read(http(get("/api/v1/workflows")
                         .param("type", "PAGE")
                         .param("pageSize", "100")
                         .param("startTimeFrom", from.toString())
@@ -264,27 +269,27 @@ class VisibilityApiTest {
 
     @Test
     void badFilterOrTokenIs400AndGetByIdIsUnchanged() throws Exception {
-        mockMvc.perform(get("/api/v1/workflows").param("status", "NOT_A_STATUS"))
+        http(get("/api/v1/workflows").param("status", "NOT_A_STATUS"))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error").value("Bad Request"));
-        mockMvc.perform(get("/api/v1/workflows").param("pageSize", "0"))
+        http(get("/api/v1/workflows").param("pageSize", "0"))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error").value("Bad Request"));
-        mockMvc.perform(get("/api/v1/workflows").param("pageSize", "101"))
+        http(get("/api/v1/workflows").param("pageSize", "101"))
                 .andExpect(status().isBadRequest());
-        mockMvc.perform(get("/api/v1/workflows").param("pageSize", "nope"))
+        http(get("/api/v1/workflows").param("pageSize", "nope"))
                 .andExpect(status().isBadRequest());
-        mockMvc.perform(get("/api/v1/workflows").param("type", " "))
+        http(get("/api/v1/workflows").param("type", " "))
                 .andExpect(status().isBadRequest());
-        mockMvc.perform(get("/api/v1/workflows").param("startTimeFrom", "yesterday"))
+        http(get("/api/v1/workflows").param("startTimeFrom", "yesterday"))
                 .andExpect(status().isBadRequest());
-        mockMvc.perform(get("/api/v1/workflows")
+        http(get("/api/v1/workflows")
                         .param("startTimeFrom", "2020-01-02T00:00:00Z")
                         .param("startTimeTo", "2020-01-01T00:00:00Z"))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error").value("Bad Request"));
         String secret = "secret-token-value";
-        String body = mockMvc.perform(get("/api/v1/workflows").param("nextPageToken", secret))
+        String body = http(get("/api/v1/workflows").param("nextPageToken", secret))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error").value("Bad Request"))
                 .andReturn()
@@ -292,32 +297,32 @@ class VisibilityApiTest {
                 .getContentAsString();
         assertThat(body).doesNotContain(secret);
         String garbage = Base64.getUrlEncoder().withoutPadding().encodeToString("nope".getBytes());
-        mockMvc.perform(get("/api/v1/workflows").param("nextPageToken", garbage))
+        http(get("/api/v1/workflows").param("nextPageToken", garbage))
                 .andExpect(status().isBadRequest());
         String outOfRange = Long.MAX_VALUE + ".0|" + UUID.randomUUID();
         String outOfRangeToken = Base64.getUrlEncoder().withoutPadding()
                 .encodeToString(outOfRange.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-        mockMvc.perform(get("/api/v1/workflows").param("nextPageToken", outOfRangeToken))
+        http(get("/api/v1/workflows").param("nextPageToken", outOfRangeToken))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error").value("Bad Request"));
         Instant outsidePostgres = OffsetDateTime.of(300_000, 1, 1, 0, 0, 0, 0, ZoneOffset.UTC).toInstant();
         String outsideToken = Base64.getUrlEncoder().withoutPadding().encodeToString(
                 (outsidePostgres.getEpochSecond() + "." + outsidePostgres.getNano() + "|" + UUID.randomUUID())
                         .getBytes(java.nio.charset.StandardCharsets.UTF_8));
-        mockMvc.perform(get("/api/v1/workflows").param("nextPageToken", outsideToken))
+        http(get("/api/v1/workflows").param("nextPageToken", outsideToken))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error").value("Bad Request"));
-        mockMvc.perform(get("/api/v1/workflows").param("startTimeFrom", outsidePostgres.toString()))
+        http(get("/api/v1/workflows").param("startTimeFrom", outsidePostgres.toString()))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error").value("Bad Request"));
 
-        mockMvc.perform(get("/api/v1/workflows/" + UUID.randomUUID()))
+        http(get("/api/v1/workflows/" + UUID.randomUUID()))
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.error").value("Not Found"));
 
         String key = "vis-get-" + UUID.randomUUID();
         UUID id = admit(key, "{\"customerId\":\"cust-visibility\"}");
-        mockMvc.perform(get("/api/v1/workflows/" + id))
+        http(get("/api/v1/workflows/" + id))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.version").value(0))
                 .andExpect(jsonPath("$.status").value("PENDING"))
@@ -334,7 +339,7 @@ class VisibilityApiTest {
         ActivityBlockHook.install("RESERVE_INVENTORY");
         UUID canceled = admit("vis-cancel-" + UUID.randomUUID(), "{\"customerId\":\"c\",\"amountCents\":1}");
         assertThat(ActivityBlockHook.awaitBlocked("RESERVE_INVENTORY", WAIT)).isTrue();
-        mockMvc.perform(post("/api/v1/workflows/" + canceled + "/cancel")).andExpect(status().isAccepted());
+        http(post("/api/v1/workflows/" + canceled + "/cancel")).andExpect(status().isAccepted());
         ActivityBlockHook.release("RESERVE_INVENTORY");
         pollGet(canceled, "CANCELED");
         JsonNode canceledPage = pollList("?type=ORDER&status=CANCELED", body ->
@@ -346,7 +351,7 @@ class VisibilityApiTest {
         ActivityBlockHook.install("RESERVE_INVENTORY");
         UUID terminated = admit("vis-term-" + UUID.randomUUID(), "{\"customerId\":\"c\",\"amountCents\":1}");
         assertThat(ActivityBlockHook.awaitBlocked("RESERVE_INVENTORY", WAIT)).isTrue();
-        mockMvc.perform(post("/api/v1/workflows/" + terminated + "/terminate")).andExpect(status().isAccepted());
+        http(post("/api/v1/workflows/" + terminated + "/terminate")).andExpect(status().isAccepted());
         pollGet(terminated, "TERMINATED");
         JsonNode terminatedPage = pollList("?type=ORDER&status=TERMINATED", body ->
                 statusOf(body, terminated).equals("TERMINATED"));
@@ -393,7 +398,7 @@ class VisibilityApiTest {
         assertThat(signalHit.path("parentWorkflowId").isNull()).isTrue();
         assertThat(signalHit.path("taskQueue").asString()).isEqualTo("timer-signal-workflows");
         assertThat(signalPage.toString()).doesNotContain(signalKey);
-        JsonNode signalGet = read(mockMvc.perform(get("/api/v1/workflows/" + signalId))
+        JsonNode signalGet = read(http(get("/api/v1/workflows/" + signalId))
                 .andExpect(status().isOk())
                 .andReturn());
         assertThat(signalGet.path("status").asString()).isEqualTo("RUNNING");
@@ -401,8 +406,18 @@ class VisibilityApiTest {
         assertThat(signalGet.path("steps")).isEmpty();
     }
 
+    /**
+     * Sends the test bearer token. The visibility list uses the same check as {@code GET /{id}}.
+     *
+     * @param request built request, without an Authorization header
+     * @return the MVC result
+     */
+    private ResultActions http(MockHttpServletRequestBuilder request) throws Exception {
+        return mockMvc.perform(request.header("Authorization", TestCredentials.AUTHORIZATION));
+    }
+
     private UUID admit(String key, String inputJson) throws Exception {
-        MvcResult created = mockMvc.perform(post("/api/v1/workflows")
+        MvcResult created = http(post("/api/v1/workflows")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"type\":\"ORDER\",\"idempotencyKey\":\"" + key + "\",\"input\":" + inputJson + "}"))
                 .andExpect(status().isCreated())
@@ -413,7 +428,7 @@ class VisibilityApiTest {
     }
 
     private UUID admitType(String key, String type, String inputJson) throws Exception {
-        MvcResult created = mockMvc.perform(post("/api/v1/workflows")
+        MvcResult created = http(post("/api/v1/workflows")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"type\":\"" + type + "\",\"idempotencyKey\":\"" + key
                                 + "\",\"input\":" + inputJson + "}"))
@@ -428,7 +443,7 @@ class VisibilityApiTest {
         long deadline = System.nanoTime() + WAIT.toNanos();
         JsonNode latest = null;
         while (System.nanoTime() < deadline) {
-            latest = read(mockMvc.perform(get("/api/v1/workflows/" + id)).andExpect(status().isOk()).andReturn());
+            latest = read(http(get("/api/v1/workflows/" + id)).andExpect(status().isOk()).andReturn());
             if (terminal.equals(latest.path("status").asString())) {
                 return latest;
             }
@@ -441,7 +456,7 @@ class VisibilityApiTest {
         long deadline = System.nanoTime() + WAIT.toNanos();
         JsonNode latest = null;
         while (System.nanoTime() < deadline) {
-            latest = read(mockMvc.perform(get("/api/v1/workflows" + query)).andExpect(status().isOk()).andReturn());
+            latest = read(http(get("/api/v1/workflows" + query)).andExpect(status().isOk()).andReturn());
             if (ready.test(latest)) {
                 return latest;
             }

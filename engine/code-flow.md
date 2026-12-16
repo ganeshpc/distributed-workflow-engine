@@ -4,22 +4,24 @@ The `engine` module is the Spring Boot process that admits an ORDER workflow, re
 
 Keep this file in the same change as the code it draws. When a class in the table below changes its thread, transaction, status write, publish, or the next class it calls, update the matching diagram and the table row. That includes the worker classes drawn on the result paths (`WorkflowTaskListener`, `QueryTaskListener`, `OrderWorkflowDecider`, `OrderWorkflowImpl`, `StickyHistoryCache`, `WorkflowRuntime`, `TaskListener`, `ActivityIdempotencyStore`, `WorkerActivityInvoker`) and the timer and signal classes (`TimerPoller`, `SignalWorkflowService`, `QueryWorkflowService`). `AGENTS.md` requires the update. A diagram that no longer matches the code is a bug.
 
-A client posts to `POST /api/v1/workflows`. The request thread commits the instance as `PENDING` with the events `WORKFLOW_ADMITTED` and `WORKFLOW_TASK_SCHEDULED`, and a task token for that workflow task, and returns. A `workflow-*` thread publishes that **workflow task** on `workflow.tasks.<queue>` (`order-workflows` for ORDER, or the worker's sticky queue when the execution is sticky). The worker appends a sticky partial history to `StickyHistoryCache` and replays the full list through `OrderWorkflowImpl` on a `workflow-sdk-` thread. A version marker is one of those commands and one of those events. A sticky slice keeps it, and replay of the cached prefix plus the new events still sees it. The worker answers with commands and the token on `workflow.task.results`. The engine matches those commands with history, appends the new ones, and publishes any scheduled activity on `activity.tasks.<queue>` (`order-activities` for ORDER). Each activity result on `activity.results` names the activity token, appends an event, and schedules the next workflow task. The loop ends when an accepted command closes the workflow. A completion with an unknown token appends nothing.
+A client posts to `POST /api/v1/workflows` with `Authorization: Bearer`. `ApiKeyAuthFilter` rejects a missing or unknown token with `401` before the body is read. The same check covers signals, queries, cancel, terminate, and the visibility list. The request thread then commits the instance as `PENDING` with the events `WORKFLOW_ADMITTED` and `WORKFLOW_TASK_SCHEDULED`, and a task token for that workflow task, and returns. A `workflow-*` thread publishes that **workflow task** on `workflow.tasks.<queue>` (`order-workflows` for ORDER, or the worker's sticky queue when the execution is sticky). The worker appends a sticky partial history to `StickyHistoryCache` and replays the full list through `OrderWorkflowImpl` on a `workflow-sdk-` thread. A version marker is one of those commands and one of those events. A sticky slice keeps it, and replay of the cached prefix plus the new events still sees it. The worker answers with commands and the token on `workflow.task.results`. The engine matches those commands with history, appends the new ones, and publishes any scheduled activity on `activity.tasks.<queue>` (`order-activities` for ORDER). Each activity result on `activity.results` names the activity token, appends an event, and schedules the next workflow task. The loop ends when an accepted command closes the workflow. A completion with an unknown token appends nothing.
 
 History in `workflow_event` is the source of truth. `workflow_instance` and `workflow_step` are a projection that `WorkflowProjection` updates from each event in the same transaction. Each of those transactions fences the execution's stored shard, then enqueues one `visibility_task` for that shard. `VisibilityIndexer` on the server that holds the shard upserts `workflow_visibility` later, on its own thread, and that list can lag. Each transaction commits before anything it scheduled is published. The happy path ends at instance `COMPLETED` with `version` 11. The visibility insert does not change that. `GET /api/v1/workflows/{id}` reads the projection. `GET /api/v1/workflows` reads the index. The `201` body is the admit snapshot and stays `PENDING` / `version` 0. A timer, a signal, and a query are separate from that ORDER path. A timer row lives in `workflow_timer` until the owner appends `TIMER_FIRED`. A signal is appended on `POST /api/v1/workflows/{id}/signals/{name}` only by the owner. A query replays history on `workflow.queries.<queue>` from any server and appends nothing. The first accepted workflow task moves `PENDING` to `RUNNING` in that completion, including when the task schedules no activity.
 
 Phase 21: a history server appends only for shards it holds. An HTTP start stores `floorMod(UUID.hashCode(), shard count)` on the instance. A child or a continue-as-new run copies the parent's stored shard. `ShardOwnership.fence` locks `shard_lease` inside the append transaction. The `shard-lease-` thread renews those leases from the engine `Clock`. A second server acknowledges Kafka results for shards it does not hold and does not append, mint a token, or fire a timer. It also leaves that execution's visibility tasks for the owner.
 
-Phase 23: cancel and terminate are HTTP appends on that same fence. A non-owner gets 503 and writes nothing. Terminate of a parent fences the shared shard once and does not write the child. A heartbeat and a `WAITING` activity retry are matching state, not history, and only the owner records or promotes them. The heartbeat consumer group contains the owner id.
+Phase 23: cancel and terminate are HTTP appends on that same fence, and they require the Phase 22 bearer token. A missing token is 401 and writes nothing. A non-owner gets 503 and writes nothing. Terminate of a parent fences the shared shard once and does not write the child. A heartbeat and a `WAITING` activity retry are matching state, not history, and only the owner records or promotes them. The heartbeat consumer group contains the owner id. The SDK still runs on the Phase 15 sticky path: a sticky task carries only the new events, and the worker replays the cached prefix plus those events before it returns the cancel command.
 
 
 ## Admit the request
 
-`BodySizeFilter` runs first on the Tomcat thread. `WorkflowController` turns the JSON body into a `StartWorkflowCommand`. `StartWorkflowService` validates it. When this process holds no shard, an existing key returns 200 and a new key is 503. Otherwise it inserts the rows and the first two events, and only the insert winner calls `WorkflowDispatcher`.
+`ApiKeyAuthFilter` runs first on the Tomcat thread and requires a bearer token on `/api/v1/**`. `BodySizeFilter` then caps the body. `WorkflowController` turns the JSON body into a `StartWorkflowCommand`. `StartWorkflowService` validates it. When this process holds no shard, an existing key returns 200 and a new key is 503. Otherwise it inserts the rows and the first two events, and only the insert winner calls `WorkflowDispatcher`.
 
 ```mermaid
 flowchart TD
   post["Client<br/>POST /api/v1/workflows"]
+  auth["ApiKeyAuthFilter.doFilterInternal<br/>web/ApiKeyAuthFilter.java<br/>/api/v1 and /api/v1/**<br/>Bearer token from workflow.auth.api-keys<br/>Missing or unknown returns 401<br/>Credential is not logged"]
+  unauth["401 Unauthorized<br/>Generic body"]
   filter["BodySizeFilter.doFilterInternal<br/>web/BodySizeFilter.java<br/>POST, PUT, and PATCH under /api/<br/>Content-Length or counted bytes over 65536 returns 413"]
   ctrl["WorkflowController.start<br/>web/WorkflowController.java<br/>toCommand requires an object input<br/>Jackson 3 writes input to a JSON string<br/>Builds StartWorkflowCommand"]
   validate["StartWorkflowService.validate<br/>application/StartWorkflowService.java<br/>WorkflowDefinitionRegistry.findByType<br/>Default profile: ORDER via OrderWorkflowDefinition<br/>test profile also admits the probe types and TIMER_SIGNAL<br/>idempotencyKey length 1..128<br/>inputJson required"]
@@ -34,7 +36,9 @@ flowchart TD
   created["WorkflowController.start<br/>web/WorkflowController.java<br/>HTTP 201 and Location /api/v1/workflows/id<br/>WorkflowResponses.from of the admit snapshot<br/>Still PENDING, version 0"]
   run["WorkflowExecutor.run<br/>runtime/WorkflowExecutor.java"]
 
-  post --> filter --> ctrl --> validate
+  post --> auth
+  auth -->|"no or bad bearer"| unauth
+  auth -->|"token matches"| filter --> ctrl --> validate
   validate -->|"invalid type, key, or input"| bad
   validate --> hold
   hold -->|"no shard, existing key"| existing
@@ -186,19 +190,24 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-  get["WorkflowController.get<br/>web/WorkflowController.java<br/>GET /api/v1/workflows/id"]
+  get["Client<br/>GET /api/v1/workflows/id"]
+  auth["ApiKeyAuthFilter.doFilterInternal<br/>web/ApiKeyAuthFilter.java<br/>Same bearer check as POST<br/>Missing or unknown returns 401"]
+  unauth["401 Unauthorized<br/>Generic body"]
+  ctrl["WorkflowController.get<br/>web/WorkflowController.java"]
   load["GetWorkflowService.get<br/>application/GetWorkflowService.java<br/>WorkflowInstanceRepository.findById<br/>Steps ordered by position<br/>Returns the committed projection, including a leftover"]
   body["WorkflowResponses.from<br/>web/WorkflowResponses.java<br/>HTTP 200 WorkflowResponse"]
   missing["RestExceptionHandler.notFound<br/>web/RestExceptionHandler.java<br/>WorkflowNotFoundException becomes 404"]
 
-  get --> load
+  get --> auth
+  auth -->|"no or bad bearer"| unauth
+  auth -->|"token matches"| ctrl --> load
   load -->|row exists| body
   load -->|no row| missing
 ```
 
 ## Index visibility, and list
 
-The indexer is not on the path above. `VisibilityTaskWriter` only remembers a snapshot during the append transaction and inserts `visibility_task` in `beforeCommit`. `VisibilityIndexer` drains that queue afterward. `GET /api/v1/workflows` reads `workflow_visibility` and does not touch the projection.
+The indexer is not on the path above. `VisibilityTaskWriter` only remembers a snapshot during the append transaction and inserts `visibility_task` in `beforeCommit`. `VisibilityIndexer` drains that queue afterward. `GET /api/v1/workflows` reads `workflow_visibility` and does not touch the projection. `ApiKeyAuthFilter` runs first on that GET, the same prefix check as every other `/api/v1` route. A missing or unknown token is 401 and the index is not read.
 
 ```mermaid
 flowchart TD
@@ -226,10 +235,11 @@ Engine paths are under `engine/src/main/java/com/workflowengine/`. Worker and `e
 
 | Class | Source | Thread | What it does on this path |
 |---|---|---|---|
-| `BodySizeFilter` | `web/BodySizeFilter.java` | HTTP | Rejects an `/api/` body over 64 KB with 413. |
+| `ApiKeyAuthFilter` | `web/ApiKeyAuthFilter.java` | HTTP | Requires a bearer API key on `/api/v1/**`, including the visibility list, signals, queries, cancel, and terminate. Writes 401. Does not log the credential. Runs before the body-size filter. |
+| `BodySizeFilter` | `web/BodySizeFilter.java` | HTTP | Rejects an authenticated `/api/` body over 64 KB with 413. |
 | `WorkflowController` | `web/WorkflowController.java` | HTTP | Admits on POST, loads a projection snapshot on GET by id, lists the visibility index on GET of the collection, appends a signal, cancel, or terminate for the shard owner, and waits for a query. |
 | `WorkflowResponses` | `web/WorkflowResponses.java` | HTTP | Turns a snapshot or a visibility page into the JSON body. The list body has no input, output, or idempotency key. |
-| `RestExceptionHandler` | `web/RestExceptionHandler.java` | HTTP | Generic 400, 404, 409, 413, 503, 504, and 500 bodies. A new key, or a signal, cancel, or terminate on a shard this process does not hold, is 503. |
+| `RestExceptionHandler` | `web/RestExceptionHandler.java` | HTTP | Generic 400, 404, 409, 413, 503, 504, and 500 bodies. 401 is written by the auth filter. A new key, or a signal, cancel, or terminate on a shard this process does not hold, is 503. |
 | `StartWorkflowService` | `application/StartWorkflowService.java` | HTTP | Validates, picks an id on a shard this process holds, fences that lease, commits the admit transaction with `WORKFLOW_ADMITTED`, the first workflow task, and its token, submits only the insert winner. |
 | `AdmissionResult` | `application/AdmissionResult.java` | HTTP | `created` true is the 201 path. `created` false is the 200 path. |
 | `GetWorkflowService` | `application/GetWorkflowService.java` | HTTP | Returns the committed projection for GET. |

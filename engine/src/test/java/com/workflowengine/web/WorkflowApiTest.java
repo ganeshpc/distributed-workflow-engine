@@ -3,6 +3,7 @@ package com.workflowengine.web;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import com.workflowengine.support.KafkaWorkers;
+import com.workflowengine.support.TestCredentials;
 import com.workflowengine.worker.activity.ActivityBlockHook;
 import com.workflowengine.worker.activity.CreateOrderActivity;
 import com.workflowengine.worker.activity.StubInvocationCounters;
@@ -42,9 +43,10 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
- * HTTP Phase 1 acceptance: admit {@code 201} body, poll GET to terminal,
- * idempotent {@code 200}, {@code failAt}, 400/404/413, health-only actuator,
- * Scalar UI and OpenAPI spec.
+ * HTTP acceptance: admit {@code 201} body, poll GET to terminal,
+ * idempotent {@code 200}, {@code failAt}, 400/401/404/413, health-only actuator,
+ * Scalar UI and OpenAPI spec. Requests that should pass auth send
+ * {@link com.workflowengine.support.TestCredentials#AUTHORIZATION}.
  *
  * <p>Uses Testcontainers Postgres. Stubs are reset per test. The blocked-first
  * stub case proves the request thread does not wait for the saga.
@@ -118,7 +120,7 @@ class WorkflowApiTest {
     @Test
     void postReturnsAdmitSnapshotThenGetReachesCompleted() throws Exception {
         String key = "http-happy-" + UUID.randomUUID();
-        MvcResult created = mockMvc.perform(post("/api/v1/workflows")
+        MvcResult created = mockMvc.perform(post("/api/v1/workflows").header("Authorization", TestCredentials.AUTHORIZATION)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(orderBody(key, "{\"customerId\":\"cust-9\",\"amountCents\":4999}")))
                 .andExpect(status().isCreated())
@@ -147,7 +149,7 @@ class WorkflowApiTest {
         ActivityBlockHook.install(CreateOrderActivity.NAME);
         String key = "http-block-" + UUID.randomUUID();
 
-        MvcResult created = mockMvc.perform(post("/api/v1/workflows")
+        MvcResult created = mockMvc.perform(post("/api/v1/workflows").header("Authorization", TestCredentials.AUTHORIZATION)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(orderBody(key, "{\"customerId\":\"cust-9\"}")))
                 .andExpect(status().isCreated())
@@ -160,7 +162,7 @@ class WorkflowApiTest {
         assertThat(ActivityBlockHook.awaitBlocked(CreateOrderActivity.NAME, Duration.ofSeconds(5))).isTrue();
         assertThat(CreateOrderActivity.invocationCount()).isEqualTo(1);
 
-        mockMvc.perform(get("/api/v1/workflows/" + id))
+        mockMvc.perform(get("/api/v1/workflows/" + id).header("Authorization", TestCredentials.AUTHORIZATION))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("RUNNING"))
                 .andExpect(jsonPath("$.currentStep").value("CREATE_ORDER"))
@@ -174,7 +176,7 @@ class WorkflowApiTest {
 
     @Test
     void validationAndNotFoundAndPayloadTooLarge() throws Exception {
-        mockMvc.perform(post("/api/v1/workflows")
+        mockMvc.perform(post("/api/v1/workflows").header("Authorization", TestCredentials.AUTHORIZATION)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"type":"UNKNOWN","idempotencyKey":"k","input":{}}
@@ -182,39 +184,39 @@ class WorkflowApiTest {
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error").value("Bad Request"));
 
-        mockMvc.perform(post("/api/v1/workflows")
+        mockMvc.perform(post("/api/v1/workflows").header("Authorization", TestCredentials.AUTHORIZATION)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"type":"ORDER","input":{"customerId":"cust-9"}}
                                 """))
                 .andExpect(status().isBadRequest());
 
-        mockMvc.perform(post("/api/v1/workflows")
+        mockMvc.perform(post("/api/v1/workflows").header("Authorization", TestCredentials.AUTHORIZATION)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"type":"ORDER","idempotencyKey":"","input":{}}
                                 """))
                 .andExpect(status().isBadRequest());
 
-        mockMvc.perform(post("/api/v1/workflows")
+        mockMvc.perform(post("/api/v1/workflows").header("Authorization", TestCredentials.AUTHORIZATION)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"type":"ORDER","idempotencyKey":"%s","input":{}}
                                 """.formatted("k".repeat(129))))
                 .andExpect(status().isBadRequest());
 
-        mockMvc.perform(post("/api/v1/workflows")
+        mockMvc.perform(post("/api/v1/workflows").header("Authorization", TestCredentials.AUTHORIZATION)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{"))
                 .andExpect(status().isBadRequest());
 
-        mockMvc.perform(get("/api/v1/workflows/" + UUID.randomUUID()))
+        mockMvc.perform(get("/api/v1/workflows/" + UUID.randomUUID()).header("Authorization", TestCredentials.AUTHORIZATION))
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.error").value("Not Found"));
 
         String oversized = "{\"type\":\"ORDER\",\"idempotencyKey\":\"big\",\"input\":{\"pad\":\""
                 + "x".repeat(70_000) + "\"}}";
-        mockMvc.perform(post("/api/v1/workflows")
+        mockMvc.perform(post("/api/v1/workflows").header("Authorization", TestCredentials.AUTHORIZATION)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(oversized))
                 .andExpect(status().isContentTooLarge())
@@ -226,7 +228,7 @@ class WorkflowApiTest {
         String key = "http-idem-" + UUID.randomUUID();
         String body = orderBody(key, "{\"customerId\":\"cust-9\"}");
 
-        MvcResult created = mockMvc.perform(post("/api/v1/workflows")
+        MvcResult created = mockMvc.perform(post("/api/v1/workflows").header("Authorization", TestCredentials.AUTHORIZATION)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(body))
                 .andExpect(status().isCreated())
@@ -238,7 +240,7 @@ class WorkflowApiTest {
         int createCount = CreateOrderActivity.invocationCount();
         assertThat(createCount).isEqualTo(1);
 
-        mockMvc.perform(post("/api/v1/workflows")
+        mockMvc.perform(post("/api/v1/workflows").header("Authorization", TestCredentials.AUTHORIZATION)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(body))
                 .andExpect(status().isOk())
@@ -252,7 +254,7 @@ class WorkflowApiTest {
     @Test
     void failAtProcessPaymentViaHttp() throws Exception {
         String key = "http-fail-pay-" + UUID.randomUUID();
-        MvcResult created = mockMvc.perform(post("/api/v1/workflows")
+        MvcResult created = mockMvc.perform(post("/api/v1/workflows").header("Authorization", TestCredentials.AUTHORIZATION)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(orderBody(key, "{\"customerId\":\"cust-9\",\"failAt\":\"PROCESS_PAYMENT\"}")))
                 .andExpect(status().isCreated())
@@ -280,7 +282,7 @@ class WorkflowApiTest {
     @Test
     void failAtCreateOrderViaHttp() throws Exception {
         String key = "http-fail-create-" + UUID.randomUUID();
-        MvcResult created = mockMvc.perform(post("/api/v1/workflows")
+        MvcResult created = mockMvc.perform(post("/api/v1/workflows").header("Authorization", TestCredentials.AUTHORIZATION)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(orderBody(key, "{\"failAt\":\"CREATE_ORDER\"}")))
                 .andExpect(status().isCreated())
@@ -305,7 +307,7 @@ class WorkflowApiTest {
     @Test
     void unknownFailAtCompletesViaHttp() throws Exception {
         String key = "http-fail-unknown-" + UUID.randomUUID();
-        MvcResult created = mockMvc.perform(post("/api/v1/workflows")
+        MvcResult created = mockMvc.perform(post("/api/v1/workflows").header("Authorization", TestCredentials.AUTHORIZATION)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(orderBody(key, "{\"failAt\":\"NOT_A_REAL_STEP\"}")))
                 .andExpect(status().isCreated())
@@ -339,14 +341,106 @@ class WorkflowApiTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.info.title").value("Distributed Workflow Engine"))
                 .andExpect(jsonPath("$.paths['/api/v1/workflows']").exists())
-                .andExpect(jsonPath("$.paths['/api/v1/workflows/{id}']").exists());
+                .andExpect(jsonPath("$.paths['/api/v1/workflows/{id}']").exists())
+                .andExpect(jsonPath("$.paths['/api/v1/workflows/{id}/signals/{name}']").exists())
+                .andExpect(jsonPath("$.paths['/api/v1/workflows/{id}/queries/{name}']").exists())
+                .andExpect(jsonPath("$.paths['/api/v1/workflows/{id}/cancel']").exists())
+                .andExpect(jsonPath("$.paths['/api/v1/workflows/{id}/terminate']").exists())
+                .andExpect(jsonPath("$.components.securitySchemes.bearerAuth.scheme").value("bearer"))
+                .andExpect(jsonPath("$.security[0].bearerAuth").isArray());
+    }
+
+    @Test
+    void apiRoutesRejectMissingAndInvalidCredentials() throws Exception {
+        String bad = "not-a-configured-key";
+        String[] paths = {
+                "/api/v1/workflows",
+                "/api/v1/workflows/" + UUID.randomUUID(),
+                "/api/v1/workflows/" + UUID.randomUUID() + "/signals/ping",
+                "/api/v1/workflows/" + UUID.randomUUID() + "/queries/phase",
+                "/api/v1/workflows/" + UUID.randomUUID() + "/cancel",
+                "/api/v1/workflows/" + UUID.randomUUID() + "/terminate"
+        };
+        for (String path : paths) {
+            MvcResult missing = mockMvc.perform(get(path)).andReturn();
+            assertUnauthorized(missing, bad);
+            MvcResult invalid = mockMvc.perform(get(path).header("Authorization", "Bearer " + bad)).andReturn();
+            assertUnauthorized(invalid, bad);
+            MvcResult malformed = mockMvc.perform(post(path).header("Authorization", "Basic abc")).andReturn();
+            assertUnauthorized(malformed, bad);
+        }
+
+        mockMvc.perform(get("/api/v1/workflows").param("access_token", TestCredentials.API_KEY))
+                .andExpect(status().isUnauthorized());
+        mockMvc.perform(get("/api/v1/workflows"))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.error").value("Unauthorized"));
+        mockMvc.perform(get("/api/v1/workflows").header("Authorization", TestCredentials.AUTHORIZATION))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.workflows").isArray());
+
+        String oversized = "{\"type\":\"ORDER\",\"idempotencyKey\":\"big\",\"input\":{\"pad\":\""
+                + "x".repeat(70_000) + "\"}}";
+        MvcResult anonymousLarge = mockMvc.perform(post("/api/v1/workflows")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(oversized))
+                .andReturn();
+        assertUnauthorized(anonymousLarge, "x".repeat(70_000));
+
+        mockMvc.perform(get("/api/v1/workflows/" + UUID.randomUUID())
+                        .header("Authorization", TestCredentials.AUTHORIZATION))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.error").value("Not Found"));
+
+        UUID unknown = UUID.randomUUID();
+        mockMvc.perform(post("/api/v1/workflows/" + unknown + "/signals/ping")
+                        .header("Authorization", TestCredentials.AUTHORIZATION)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.error").value("Not Found"));
+        mockMvc.perform(post("/api/v1/workflows/" + unknown + "/queries/phase")
+                        .header("Authorization", TestCredentials.AUTHORIZATION)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.error").value("Not Found"));
+        mockMvc.perform(post("/api/v1/workflows/" + unknown + "/cancel")
+                        .header("Authorization", TestCredentials.AUTHORIZATION))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.error").value("Not Found"));
+        mockMvc.perform(post("/api/v1/workflows/" + unknown + "/terminate")
+                        .header("Authorization", TestCredentials.AUTHORIZATION))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.error").value("Not Found"));
+
+        mockMvc.perform(post("/api/v1/workflows")
+                        .header("Authorization", TestCredentials.AUTHORIZATION)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"type":"UNKNOWN","idempotencyKey":"k","input":{}}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("Bad Request"));
+
+        mockMvc.perform(get("/actuator/health"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("UP"));
+    }
+
+    private static void assertUnauthorized(MvcResult result, String secret) throws Exception {
+        assertThat(result.getResponse().getStatus()).isEqualTo(401);
+        assertThat(result.getResponse().getContentAsString()).isEqualTo("{\"error\":\"Unauthorized\"}");
+        assertThat(result.getResponse().getContentAsString()).doesNotContain(secret);
+        assertThat(result.getResponse().getHeader("WWW-Authenticate")).isEqualTo("Bearer");
+        assertThat(result.getResponse().getHeader("WWW-Authenticate")).doesNotContain(secret);
     }
 
     private JsonNode pollUntilTerminal(UUID id) throws Exception {
         long deadline = System.nanoTime() + TERMINAL_TIMEOUT.toNanos();
         JsonNode latest = null;
         while (System.nanoTime() < deadline) {
-            MvcResult result = mockMvc.perform(get("/api/v1/workflows/" + id))
+            MvcResult result = mockMvc.perform(get("/api/v1/workflows/" + id).header("Authorization", TestCredentials.AUTHORIZATION))
                     .andExpect(status().isOk())
                     .andReturn();
             latest = read(result);

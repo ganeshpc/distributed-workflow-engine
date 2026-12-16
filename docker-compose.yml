@@ -1,16 +1,24 @@
+# Local demo only. Passwords and the API key below are not production secrets.
+# Generate TLS material first: ./scripts/generate-dev-certs.sh
+# The engine listens on the Compose network. Hosts use https://localhost:8443.
 services:
   postgres:
     image: postgres:16
     environment:
       POSTGRES_DB: workflow
-      POSTGRES_USER: workflow
-      POSTGRES_PASSWORD: workflow
+      # Bootstrap superuser for init. The engine does not connect as this user.
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      ENGINE_MIGRATOR_PASSWORD: workflow_migrator
+      ENGINE_RUNTIME_PASSWORD: workflow_runtime
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - ./docker/postgres/init-engine-roles.sh:/docker-entrypoint-initdb.d/01-roles.sh:ro
+      - ./engine/src/main/resources/db/engine-privileges.sql:/docker-entrypoint-initdb.d/02-engine-privileges.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U workflow -d workflow"]
+      test: ["CMD-SHELL", "pg_isready -U postgres -d workflow"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -19,7 +27,7 @@ services:
     image: apache/kafka:3.8.1
     hostname: kafka
     ports:
-      - "9092:9092"
+      - "127.0.0.1:9092:9092"
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
@@ -46,13 +54,15 @@ services:
     build:
       context: .
       target: engine
-    ports:
-      - "127.0.0.1:8080:8080"
     environment:
       SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/workflow
-      SPRING_DATASOURCE_USERNAME: workflow
-      SPRING_DATASOURCE_PASSWORD: workflow
+      SPRING_DATASOURCE_USERNAME: workflow_runtime
+      SPRING_DATASOURCE_PASSWORD: workflow_runtime
+      SPRING_FLYWAY_URL: jdbc:postgresql://postgres:5432/workflow
+      SPRING_FLYWAY_USER: workflow_migrator
+      SPRING_FLYWAY_PASSWORD: workflow_migrator
       SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:19092
+      WORKFLOW_AUTH_API_KEYS: local-demo-key
     depends_on:
       postgres:
         condition: service_healthy
@@ -65,18 +75,34 @@ services:
       retries: 12
       start_period: 30s
 
+  edge:
+    image: caddy:2
+    ports:
+      - "127.0.0.1:8443:8443"
+    volumes:
+      - ./docker/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./docker/certs:/certs:ro
+    depends_on:
+      engine:
+        condition: service_healthy
+
   worker-postgres:
     image: postgres:16
     environment:
       POSTGRES_DB: worker
-      POSTGRES_USER: worker
-      POSTGRES_PASSWORD: worker
+      # Bootstrap superuser for init. The worker does not connect as this user.
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      WORKER_MIGRATOR_PASSWORD: worker_migrator
+      WORKER_RUNTIME_PASSWORD: worker_runtime
     ports:
       - "127.0.0.1:5433:5432"
     volumes:
       - worker_postgres_data:/var/lib/postgresql/data
+      - ./docker/postgres/init-worker-roles.sh:/docker-entrypoint-initdb.d/01-roles.sh:ro
+      - ./worker/src/main/resources/db/worker-privileges.sql:/docker-entrypoint-initdb.d/02-worker-privileges.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U worker -d worker"]
+      test: ["CMD-SHELL", "pg_isready -U postgres -d worker"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -88,8 +114,11 @@ services:
     environment:
       SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:19092
       SPRING_DATASOURCE_URL: jdbc:postgresql://worker-postgres:5432/worker
-      SPRING_DATASOURCE_USERNAME: worker
-      SPRING_DATASOURCE_PASSWORD: worker
+      SPRING_DATASOURCE_USERNAME: worker_runtime
+      SPRING_DATASOURCE_PASSWORD: worker_runtime
+      SPRING_FLYWAY_URL: jdbc:postgresql://worker-postgres:5432/worker
+      SPRING_FLYWAY_USER: worker_migrator
+      SPRING_FLYWAY_PASSWORD: worker_migrator
     depends_on:
       kafka:
         condition: service_healthy

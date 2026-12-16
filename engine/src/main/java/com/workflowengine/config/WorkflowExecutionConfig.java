@@ -3,6 +3,7 @@ package com.workflowengine.config;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Primary;
 import org.springframework.core.task.TaskExecutor;
 import org.springframework.scheduling.TaskScheduler;
 import org.springframework.scheduling.annotation.EnableScheduling;
@@ -19,7 +20,9 @@ import java.time.Clock;
  * in-flight publishes: outstanding tasks stay recorded in history for the
  * recovery scanner.
  * Enables scheduling for {@link com.workflowengine.runtime.RecoveryScanner}
- * and {@link com.workflowengine.runtime.TimeoutPoller}.
+ * and {@link com.workflowengine.runtime.TimeoutPoller}. The visibility indexer
+ * uses a separate {@code visibility-} scheduler so a list pass does not share
+ * their thread.
  */
 @Configuration
 @EnableScheduling
@@ -64,11 +67,30 @@ public class WorkflowExecutionConfig {
      * @return single-thread scheduler named {@code schedule-}
      */
     @Bean
+    @Primary
     public TaskScheduler taskScheduler() {
         ThreadPoolTaskScheduler scheduler = new ThreadPoolTaskScheduler();
         scheduler.setPoolSize(1);
         scheduler.setThreadNamePrefix("schedule-");
         scheduler.setDaemon(true);
+        scheduler.initialize();
+        return scheduler;
+    }
+
+    /**
+     * Daemon scheduler for {@link com.workflowengine.visibility.VisibilityIndexer}.
+     * One thread, separate from recovery and timeout, so a list pass is not on
+     * the request thread and does not delay those scans.
+     *
+     * @return single-thread scheduler named {@code visibility-}
+     */
+    @Bean(name = "visibilityTaskScheduler")
+    public TaskScheduler visibilityTaskScheduler() {
+        ThreadPoolTaskScheduler scheduler = new ThreadPoolTaskScheduler();
+        scheduler.setPoolSize(1);
+        scheduler.setThreadNamePrefix("visibility-");
+        scheduler.setDaemon(true);
+        scheduler.setWaitForTasksToCompleteOnShutdown(false);
         scheduler.initialize();
         return scheduler;
     }

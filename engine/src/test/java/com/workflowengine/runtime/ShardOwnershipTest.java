@@ -13,6 +13,10 @@ import com.workflowengine.persistence.WorkflowInstanceRepository;
 import com.workflowengine.shard.ShardNotOwnedException;
 import com.workflowengine.shard.ShardOwnership;
 import com.workflowengine.support.AdjustableClock;
+import com.workflowengine.visibility.VisibilityIndexer;
+import com.workflowengine.visibility.VisibilityTaskEntity;
+import com.workflowengine.visibility.VisibilityTaskRepository;
+import com.workflowengine.visibility.WorkflowVisibilityRepository;
 import com.workflowengine.web.ErrorResponse;
 import com.workflowengine.web.RestExceptionHandler;
 import com.workflowengine.support.KafkaWorkers;
@@ -282,6 +286,11 @@ class ShardOwnershipTest {
             assertThat(events).allMatch(event -> ownership.ownerId().equals(event.getOwnerId()));
             assertThat(events).noneMatch(event -> "usurper".equals(event.getOwnerId()));
             assertThat(ownership.holds(shard)).isFalse();
+            long maxEvent = events.stream().mapToLong(WorkflowEventEntity::getEventId).max().orElse(0);
+            assertThat(engine.getBean(VisibilityTaskRepository.class).findByWorkflowId(workflowId))
+                    .allSatisfy(task -> assertThat(task.getEventId()).isLessThanOrEqualTo(maxEvent));
+            engine.getBean(WorkflowVisibilityRepository.class).findById(workflowId).ifPresent(row ->
+                    assertThat(row.getLastEventId()).isLessThanOrEqualTo(maxEvent));
 
             free(shard);
             ownership.resumeRenewal();
@@ -414,6 +423,92 @@ class ShardOwnershipTest {
             }
             engineB.close();
         }
+    }
+
+    /**
+     * Two engines index only the visibility tasks for shards they hold.
+     *
+     * <p>The schedule is off. Each {@link VisibilityIndexer#drain} is explicit,
+     * so a task left queued was not taken by the other server.
+     */
+    @Test
+    void eachServerIndexesOnlyVisibilityTasksForShardsItHolds() {
+        ActivityBlockHook.install(CreateOrderActivity.NAME);
+        ConfigurableApplicationContext engineA = null;
+        ConfigurableApplicationContext engineB = null;
+        try {
+            engineA = start("vis-a", "0-7", 1000, 600_000, CLOCK, false);
+            engineB = start("vis-b", "8-15", 1000, 600_000, CLOCK, false);
+            UUID onA = admitted(engineA, "vis-shard-a-");
+            UUID onB = admitted(engineB, "vis-shard-b-");
+            int shardA = engineA.getBean(ShardOwnership.class).shardOf(onA);
+            int shardB = engineB.getBean(ShardOwnership.class).shardOf(onB);
+            assertThat(shardA).isBetween(0, 7);
+            assertThat(shardB).isBetween(8, 15);
+
+            VisibilityTaskRepository tasks = engineA.getBean(VisibilityTaskRepository.class);
+            WorkflowHistory historyA = engineA.getBean(WorkflowHistory.class);
+            assertShardTasks(tasks, historyA, onA, shardA);
+            assertShardTasks(tasks, engineB.getBean(WorkflowHistory.class), onB, shardB);
+
+            engineA.getBean(VisibilityIndexer.class).drain();
+            WorkflowVisibilityRepository visibility = engineA.getBean(WorkflowVisibilityRepository.class);
+            assertThat(visibility.existsById(onA)).isTrue();
+            assertThat(visibility.existsById(onB)).isFalse();
+            assertThat(tasks.findByWorkflowId(onB)).isNotEmpty()
+                    .allMatch(task -> task.getShardId() == shardB);
+
+            engineB.getBean(VisibilityIndexer.class).drain();
+            assertThat(visibility.existsById(onB)).isTrue();
+            assertThat(visibility.findById(onA).orElseThrow().getLastEventId()).isPositive();
+            assertThat(visibility.findById(onB).orElseThrow().getLastEventId()).isPositive();
+        } finally {
+            ActivityBlockHook.clear();
+            if (engineB != null) {
+                engineB.close();
+            }
+            if (engineA != null) {
+                engineA.close();
+            }
+        }
+    }
+
+    /**
+     * Admits on {@code engine} and returns the new id. The admit snapshot stays at version 0.
+     *
+     * @param engine server that holds the new execution's shard
+     * @param keyPrefix idempotency key prefix
+     * @return execution id
+     */
+    private static UUID admitted(ConfigurableApplicationContext engine, String keyPrefix) {
+        AdmissionResult admission = engine.getBean(StartWorkflowService.class).start(
+                new StartWorkflowCommand("ORDER", keyPrefix + UUID.randomUUID(), "{\"customerId\":\"cust-9\"}"));
+        assertThat(admission.created()).isTrue();
+        assertThat(admission.snapshot().version()).isZero();
+        return admission.snapshot().id();
+    }
+
+    /**
+     * The latest history event has a queued visibility task on {@code shard}.
+     * That task was written in the append transaction, which fenced first.
+     *
+     * @param tasks shared visibility queue
+     * @param history history of the server that appended
+     * @param workflowId execution id
+     * @param shard shard stored on the execution
+     */
+    private static void assertShardTasks(
+            VisibilityTaskRepository tasks,
+            WorkflowHistory history,
+            UUID workflowId,
+            int shard
+    ) {
+        long maxEvent = history.read(workflowId).stream()
+                .mapToLong(WorkflowEventEntity::getEventId).max().orElse(0);
+        assertThat(maxEvent).isPositive();
+        List<VisibilityTaskEntity> queued = tasks.findByWorkflowId(workflowId);
+        assertThat(queued).isNotEmpty().allMatch(task -> task.getShardId() == shard);
+        assertThat(queued).anyMatch(task -> task.getEventId() == maxEvent);
     }
 
     /**
@@ -602,6 +697,23 @@ class ShardOwnershipTest {
      */
     private static ConfigurableApplicationContext start(
             String ownerId, String prefer, long renewMs, long scanMs, Clock clock) {
+        return start(ownerId, prefer, renewMs, scanMs, clock, true);
+    }
+
+    /**
+     * Starts one engine on {@code clock}. {@code visibilityEnabled} false leaves
+     * the queue for an explicit {@link VisibilityIndexer#drain}.
+     *
+     * @param ownerId lease owner id and Kafka client id
+     * @param prefer shard list, or blank for every shard
+     * @param renewMs lease renew delay
+     * @param scanMs recovery and timeout scan delay
+     * @param clock engine clock bean
+     * @param visibilityEnabled when false, the indexer schedule does not drain
+     * @return running context; the caller closes it
+     */
+    private static ConfigurableApplicationContext start(
+            String ownerId, String prefer, long renewMs, long scanMs, Clock clock, boolean visibilityEnabled) {
         SpringApplicationBuilder builder = new SpringApplicationBuilder(WorkflowEngineApplication.class)
                 .web(WebApplicationType.NONE)
                 .initializers(applicationContext -> {
@@ -625,6 +737,7 @@ class ShardOwnershipTest {
                 "--workflow.recovery.interval-ms=" + scanMs,
                 "--workflow.timeout.interval-ms=" + scanMs,
                 "--workflow.workflow-task.timeout-ms=600000",
+                "--workflow.visibility.enabled=" + visibilityEnabled,
                 KafkaWorkers.bootstrapArg(kafka)
         );
     }

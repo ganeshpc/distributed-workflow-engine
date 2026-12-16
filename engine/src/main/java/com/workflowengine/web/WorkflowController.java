@@ -36,7 +36,8 @@ import java.util.UUID;
  * The request thread does not publish tasks or wait for a worker. GET is how
  * clients wait for {@code COMPLETED}, {@code FAILED}, or {@code COMPENSATED}.
  *
- * <p>Request-thread singleton. Validation failures become 400; missing ids
+ * <p>Request-thread singleton. {@link ApiKeyAuthFilter} has already rejected a
+ * missing credential with 401. Validation failures become 400; missing ids
  * 404. Executor leftovers remain 200 on GET.
  */
 @RestController
@@ -79,6 +80,7 @@ public class WorkflowController {
                     content = @Content(schema = @Schema(implementation = WorkflowResponse.class))
             ),
             @ApiResponse(responseCode = "400", description = "Unknown type, missing key, or invalid input"),
+            @ApiResponse(responseCode = "401", description = "Missing or unknown bearer token"),
             @ApiResponse(responseCode = "413", description = "Body larger than 64 KB"),
             @ApiResponse(responseCode = "503", description = "Database unreachable, or this process holds no shard for a new key")
     })
@@ -110,6 +112,7 @@ public class WorkflowController {
                     description = "Current snapshot",
                     content = @Content(schema = @Schema(implementation = WorkflowResponse.class))
             ),
+            @ApiResponse(responseCode = "401", description = "Missing or unknown bearer token"),
             @ApiResponse(responseCode = "404", description = "Unknown id")
     })
     public WorkflowResponse get(

@@ -4,7 +4,7 @@ The `engine` module is the Spring Boot process that admits an ORDER workflow, re
 
 Keep this file in the same change as the code it draws. When a class in the table below changes its thread, transaction, status write, publish, or the next class it calls, update the matching diagram and the table row. That includes the worker classes drawn on the result paths (`WorkflowTaskListener`, `OrderWorkflowDecider`, `TaskListener`, `ActivityIdempotencyStore`, `WorkerActivityInvoker`). `AGENTS.md` requires the update. A diagram that no longer matches the code is a bug.
 
-A client posts to `POST /api/v1/workflows`. The request thread commits the instance as `PENDING` with the events `WORKFLOW_ADMITTED` and `WORKFLOW_TASK_SCHEDULED`, and returns. A `workflow-*` thread publishes that **workflow task** on `workflow.tasks`. The worker replays the history through `OrderWorkflowDecider` and answers with commands on `workflow.task.results`. The engine matches those commands with history, appends the new ones, and publishes any scheduled activity on `activity.tasks`. Each activity result on `activity.results` appends an event and schedules the next workflow task. The loop ends when an accepted command closes the workflow.
+A client posts to `POST /api/v1/workflows` with `Authorization: Bearer`. `ApiKeyAuthFilter` rejects a missing or unknown token with `401` before the body is read. The request thread then commits the instance as `PENDING` with the events `WORKFLOW_ADMITTED` and `WORKFLOW_TASK_SCHEDULED`, and returns. A `workflow-*` thread publishes that **workflow task** on `workflow.tasks`. The worker replays the history through `OrderWorkflowDecider` and answers with commands on `workflow.task.results`. The engine matches those commands with history, appends the new ones, and publishes any scheduled activity on `activity.tasks`. Each activity result on `activity.results` appends an event and schedules the next workflow task. The loop ends when an accepted command closes the workflow.
 
 History in `workflow_event` is the source of truth. `workflow_instance` and `workflow_step` are a projection that `WorkflowProjection` updates from each event in the same transaction. Each transaction commits before anything it scheduled is published. The happy path ends at instance `COMPLETED` with `version` 11. `GET /api/v1/workflows/{id}` reads the projection. The `201` body is the admit snapshot and stays `PENDING` / `version` 0.
 
@@ -12,11 +12,13 @@ Phase 21: a history server appends only for shards it holds. `ShardOwnership` ma
 
 ## Admit the request
 
-`BodySizeFilter` runs first on the Tomcat thread. `WorkflowController` turns the JSON body into a `StartWorkflowCommand`. `StartWorkflowService` validates it. When this process holds no shard, an existing key returns 200 and a new key is 503. Otherwise it inserts the rows and the first two events, and only the insert winner calls `WorkflowDispatcher`.
+`ApiKeyAuthFilter` runs first on the Tomcat thread and requires a bearer token on `/api/v1/**`. `BodySizeFilter` then caps the body. `WorkflowController` turns the JSON body into a `StartWorkflowCommand`. `StartWorkflowService` validates it. When this process holds no shard, an existing key returns 200 and a new key is 503. Otherwise it inserts the rows and the first two events, and only the insert winner calls `WorkflowDispatcher`.
 
 ```mermaid
 flowchart TD
   post["Client<br/>POST /api/v1/workflows"]
+  auth["ApiKeyAuthFilter.doFilterInternal<br/>web/ApiKeyAuthFilter.java<br/>/api/v1 and /api/v1/**<br/>Bearer token from workflow.auth.api-keys<br/>Missing or unknown returns 401<br/>Credential is not logged"]
+  unauth["401 Unauthorized<br/>Generic body"]
   filter["BodySizeFilter.doFilterInternal<br/>web/BodySizeFilter.java<br/>POST, PUT, and PATCH under /api/<br/>Content-Length or counted bytes over 65536 returns 413"]
   ctrl["WorkflowController.start<br/>web/WorkflowController.java<br/>toCommand requires an object input<br/>Jackson 3 writes input to a JSON string<br/>Builds StartWorkflowCommand"]
   validate["StartWorkflowService.validate<br/>application/StartWorkflowService.java<br/>WorkflowDefinitionRegistry.findByType<br/>domain/WorkflowDefinitionRegistry.java<br/>ORDER only, via OrderWorkflowDefinition<br/>definition/OrderWorkflowDefinition.java<br/>idempotencyKey length 1..128<br/>inputJson required"]
@@ -30,7 +32,9 @@ flowchart TD
   created["WorkflowController.start<br/>web/WorkflowController.java<br/>HTTP 201 and Location /api/v1/workflows/id<br/>WorkflowResponses.from of the admit snapshot<br/>Still PENDING, version 0"]
   run["WorkflowExecutor.run<br/>runtime/WorkflowExecutor.java"]
 
-  post --> filter --> ctrl --> validate
+  post --> auth
+  auth -->|"no or bad bearer"| unauth
+  auth -->|"token matches"| filter --> ctrl --> validate
   validate -->|"invalid type, key, or input"| bad
   validate --> hold
   hold -->|"no shard, existing key"| existing
@@ -137,12 +141,17 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-  get["WorkflowController.get<br/>web/WorkflowController.java<br/>GET /api/v1/workflows/id"]
+  get["Client<br/>GET /api/v1/workflows/id"]
+  auth["ApiKeyAuthFilter.doFilterInternal<br/>web/ApiKeyAuthFilter.java<br/>Same bearer check as POST<br/>Missing or unknown returns 401"]
+  unauth["401 Unauthorized<br/>Generic body"]
+  ctrl["WorkflowController.get<br/>web/WorkflowController.java"]
   load["GetWorkflowService.get<br/>application/GetWorkflowService.java<br/>WorkflowInstanceRepository.findById<br/>Steps ordered by position<br/>Returns the committed projection, including a leftover"]
   body["WorkflowResponses.from<br/>web/WorkflowResponses.java<br/>HTTP 200 WorkflowResponse"]
   missing["RestExceptionHandler.notFound<br/>web/RestExceptionHandler.java<br/>WorkflowNotFoundException becomes 404"]
 
-  get --> load
+  get --> auth
+  auth -->|"no or bad bearer"| unauth
+  auth -->|"token matches"| ctrl --> load
   load -->|row exists| body
   load -->|no row| missing
 ```
@@ -153,10 +162,11 @@ Engine paths are under `engine/src/main/java/com/workflowengine/`. Worker and `e
 
 | Class | Source | Thread | What it does on this path |
 |---|---|---|---|
-| `BodySizeFilter` | `web/BodySizeFilter.java` | HTTP | Rejects an `/api/` body over 64 KB with 413. |
+| `ApiKeyAuthFilter` | `web/ApiKeyAuthFilter.java` | HTTP | Requires a bearer API key on `/api/v1/**`. Writes 401. Does not log the credential. Runs before the body-size filter. |
+| `BodySizeFilter` | `web/BodySizeFilter.java` | HTTP | Rejects an authenticated `/api/` body over 64 KB with 413. |
 | `WorkflowController` | `web/WorkflowController.java` | HTTP | Admits on POST and loads a snapshot on GET. |
 | `WorkflowResponses` | `web/WorkflowResponses.java` | HTTP | Turns a snapshot into the JSON body. |
-| `RestExceptionHandler` | `web/RestExceptionHandler.java` | HTTP | Generic 400, 404, 413, 503, and 500 bodies. |
+| `RestExceptionHandler` | `web/RestExceptionHandler.java` | HTTP | Generic 400, 404, 413, 503, and 500 bodies. 401 is written by the auth filter. |
 | `StartWorkflowService` | `application/StartWorkflowService.java` | HTTP | Validates, picks an id on a shard this process holds, fences that lease, commits the admit transaction with `WORKFLOW_ADMITTED` and the first workflow task, submits only the insert winner. |
 | `AdmissionResult` | `application/AdmissionResult.java` | HTTP | `created` true is the 201 path. `created` false is the 200 path. |
 | `GetWorkflowService` | `application/GetWorkflowService.java` | HTTP | Returns the committed projection for GET. |

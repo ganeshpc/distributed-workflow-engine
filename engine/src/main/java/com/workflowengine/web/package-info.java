@@ -7,7 +7,9 @@
  * {@code GET /api/v1/workflows/{id}} for a terminal snapshot. There is no
  * list, cancel, signal, or {@code ?wait=} in Phase 1.
  *
- * <p>Error bodies are generic. SQL, stack traces, and connection strings
- * never leave this package.
+ * <p>Phase 22: {@link com.workflowengine.web.ApiKeyAuthFilter} requires a bearer
+ * API key on every {@code /api/v1} path before the controller runs.
+ * {@code /actuator/health} is outside that prefix. Error bodies are generic.
+ * SQL, stack traces, connection strings, and credentials never leave this package.
  */
 package com.workflowengine.web;

@@ -43,3 +43,6 @@ Thumbs.db
 # Local env
 .env
 .env.*
+
+# Local TLS material. Generate with scripts/generate-dev-certs.sh.
+docker/certs/

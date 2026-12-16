@@ -17,7 +17,10 @@ import java.util.List;
  * function on a workflow-sdk thread, not on the Kafka listener thread, and
  * returns every command the function issued. {@link OrderChange} selects the
  * class on this thread before replay; production selects
- * {@link OrderWorkflowImpl}. A worker failure from the function is rethrown so
+ * {@link OrderWorkflowImpl}. The listener has already turned a sticky partial
+ * history into the cached prefix plus the new events, including any version
+ * marker in either part; this type replays that full list and does not read
+ * {@link StickyHistoryCache}. A worker failure from the function is rethrown so
  * {@link WorkflowTaskListener} reports it and the engine retries the task
  * without closing the execution.
  *

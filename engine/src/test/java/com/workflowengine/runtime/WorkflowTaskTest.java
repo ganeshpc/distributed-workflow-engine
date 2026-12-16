@@ -8,6 +8,9 @@ import com.workflowengine.api.workflow.HistoryEventType;
 import com.workflowengine.api.workflow.WorkflowCommand;
 import com.workflowengine.api.workflow.WorkflowTaskCompletion;
 import com.workflowengine.application.StartWorkflowService;
+import com.workflowengine.matching.TaskAttemptEntity;
+import com.workflowengine.matching.TaskAttemptRepository;
+import com.workflowengine.matching.TaskKind;
 import com.workflowengine.history.WorkflowEventEntity;
 import com.workflowengine.history.WorkflowHistory;
 import com.workflowengine.persistence.WorkflowInstanceEntity;
@@ -17,6 +20,7 @@ import com.workflowengine.support.KafkaWorkers;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -43,11 +47,14 @@ import static org.assertj.core.api.Assertions.assertThat;
  * nothing for any of its commands. Postgres and Kafka are Testcontainers.
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE, properties = {
-        "workflow.dispatch.workflow-tasks-topic=nobody.workflow.tasks",
-        "workflow.dispatch.tasks-topic=nobody.activity.tasks",
+        "workflow.dispatch.workflow-task-topic-prefix=nobody.workflow.tasks.",
+        "workflow.dispatch.activity-task-topic-prefix=nobody.activity.tasks.",
+        "spring.kafka.consumer.group-id=workflow-task-test-activity-results",
+        "workflow.dispatch.workflow-task-results-group=workflow-task-test-workflow-results",
         "workflow.recovery.enabled=false",
         "workflow.timeout.enabled=false"
 })
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @Testcontainers
 class WorkflowTaskTest {
 
@@ -82,12 +89,42 @@ class WorkflowTaskTest {
     @Autowired
     private WorkflowInstanceRepository instances;
 
+    @Autowired
+    private TaskAttemptRepository attempts;
+
+    /** A forged token, and a token already used, append no event. */
+    @Test
+    void forgedAndStaleTokenAppendNoEvent() {
+        UUID id = admit();
+        int before = history.read(id).size();
+        int version = load(id).getVersion();
+
+        executor.onWorkflowTaskCompleted(new WorkflowTaskCompletion(
+                id, 2, 1, List.of(schedule("CREATE_ORDER")), null, UUID.randomUUID().toString(), null, false));
+
+        assertThat(history.read(id)).hasSize(before);
+        assertThat(load(id).getVersion()).isEqualTo(version);
+
+        WorkflowTaskCompletion real = completion(id, 2, 1, schedule("CREATE_ORDER"));
+        executor.onWorkflowTaskCompleted(real);
+        int afterAccept = history.read(id).size();
+        int versionAfterAccept = load(id).getVersion();
+        assertThat(afterAccept).isGreaterThan(before);
+
+        executor.onWorkflowTaskCompleted(real);
+        executor.onActivityResult(new ActivityCompletion(
+                id, "CREATE_ORDER", 1, true, "{}", null, UUID.randomUUID().toString()));
+
+        assertThat(history.read(id)).hasSize(afterAccept);
+        assertThat(load(id).getVersion()).isEqualTo(versionAfterAccept);
+    }
+
     /** A command that disagrees with recorded history fails the task and appends no command. */
     @Test
     void nonDeterministicCommandFailsTheWorkflowTaskWithoutAppending() {
         UUID id = admit();
         executor.onWorkflowTaskCompleted(completion(id, 2, 1, schedule("CREATE_ORDER")));
-        executor.onActivityResult(new ActivityCompletion(id, "CREATE_ORDER", 1, true, "{\"ok\":true}", null));
+        executor.onActivityResult(activity(id, "CREATE_ORDER", 1, true, "{\"ok\":true}", null));
         assertThat(load(id).getWorkflowTaskScheduledEventId()).isEqualTo(6L);
         assertThat(load(id).getVersion()).isEqualTo(2);
 
@@ -134,15 +171,17 @@ class WorkflowTaskTest {
     @Test
     void staleCompletionsAndDuplicateResultsAreDiscarded() {
         UUID id = admit();
-        executor.onWorkflowTaskCompleted(completion(id, 2, 1, schedule("CREATE_ORDER")));
-        executor.onActivityResult(new ActivityCompletion(id, "CREATE_ORDER", 1, true, "{}", null));
+        WorkflowTaskCompletion first = completion(id, 2, 1, schedule("CREATE_ORDER"));
+        executor.onWorkflowTaskCompleted(first);
+        ActivityCompletion create = activity(id, "CREATE_ORDER", 1, true, "{}", null);
+        executor.onActivityResult(create);
         long eventsBefore = history.read(id).size();
         int versionBefore = load(id).getVersion();
 
-        executor.onWorkflowTaskCompleted(completion(id, 2, 1, schedule("CREATE_ORDER")));
+        executor.onWorkflowTaskCompleted(first);
         executor.onWorkflowTaskCompleted(completion(id, 6, 2, schedule("CREATE_ORDER")));
-        executor.onActivityResult(new ActivityCompletion(id, "CREATE_ORDER", 1, true, "{}", null));
-        executor.onActivityResult(new ActivityCompletion(id, "RESERVE_INVENTORY", 1, true, "{}", null));
+        executor.onActivityResult(create);
+        executor.onActivityResult(activity(id, "RESERVE_INVENTORY", 1, true, "{}", null));
 
         assertThat(history.read(id)).hasSize((int) eventsBefore);
         assertThat(load(id).getVersion()).isEqualTo(versionBefore);
@@ -153,7 +192,8 @@ class WorkflowTaskTest {
     void workerFailureAndBadCommandFailTheTaskThenACloseIsFinal() {
         UUID id = admit();
 
-        executor.onWorkflowTaskCompleted(new WorkflowTaskCompletion(id, 2, 1, List.of(), "DECIDER_EXCEPTION:boom"));
+        executor.onWorkflowTaskCompleted(new WorkflowTaskCompletion(
+                id, 2, 1, List.of(), "DECIDER_EXCEPTION:boom", token(id, TaskKind.WORKFLOW, 2, 1), null, false));
         executor.onWorkflowTaskCompleted(completion(id, 4, 2,
                 WorkflowCommand.completeWorkflow("{}"), schedule("CREATE_ORDER")));
         executor.onWorkflowTaskCompleted(completion(id, 6, 3, WorkflowCommand.completeWorkflow("{\"done\":true}")));
@@ -209,7 +249,7 @@ class WorkflowTaskTest {
         assertThat(marker.getAttempt()).isEqualTo(1);
         assertThat(marker.getStepStatus()).isNull();
 
-        executor.onActivityResult(new ActivityCompletion(id, "CREATE_ORDER", 1, true, "{\"ok\":true}", null));
+        executor.onActivityResult(activity(id, "CREATE_ORDER", 1, true, "{\"ok\":true}", null));
         assertThat(load(id).getVersion()).isEqualTo(2);
         assertThat(load(id).getStatus()).isEqualTo(WorkflowStatus.RUNNING);
 
@@ -244,7 +284,8 @@ class WorkflowTaskTest {
         UUID id = admit();
 
         executor.onWorkflowTaskCompleted(new WorkflowTaskCompletion(id, 2, 1, List.of(),
-                "UNSUPPORTED_VERSION: changeId=order-notify-before-ship version=1 supported=[2,2]"));
+                "UNSUPPORTED_VERSION: changeId=order-notify-before-ship version=1 supported=[2,2]",
+                token(id, TaskKind.WORKFLOW, 2, 1), null, false));
 
         WorkflowInstanceEntity open = load(id);
         assertThat(open.getStatus()).isEqualTo(WorkflowStatus.PENDING);
@@ -266,9 +307,9 @@ class WorkflowTaskTest {
         UUID id = admit();
         executor.onWorkflowTaskCompleted(completion(id, 2, 1,
                 schedule("CREATE_ORDER"), schedule("RESERVE_INVENTORY")));
-        executor.onActivityResult(new ActivityCompletion(id, "CREATE_ORDER", 1, true, "{}", null));
+        executor.onActivityResult(activity(id, "CREATE_ORDER", 1, true, "{}", null));
         assertThat(load(id).getWorkflowTaskScheduledEventId()).isEqualTo(7L);
-        executor.onActivityResult(new ActivityCompletion(id, "RESERVE_INVENTORY", 1, false, null, "BROKEN"));
+        executor.onActivityResult(activity(id, "RESERVE_INVENTORY", 1, false, null, "BROKEN"));
         assertThat(load(id).getWorkflowTaskScheduledEventId()).isEqualTo(7L);
 
         executor.onWorkflowTaskCompleted(completion(id, 7, 1,
@@ -300,9 +341,29 @@ class WorkflowTaskTest {
         return instance.getSteps().stream().filter(step -> step.getName().equals(name)).findFirst().orElseThrow();
     }
 
-    private static WorkflowTaskCompletion completion(UUID id, long scheduledEventId, int attempt,
-                                                     WorkflowCommand... commands) {
-        return new WorkflowTaskCompletion(id, scheduledEventId, attempt, List.of(commands), null);
+    private WorkflowTaskCompletion completion(UUID id, long scheduledEventId, int attempt,
+                                              WorkflowCommand... commands) {
+        return new WorkflowTaskCompletion(
+                id, scheduledEventId, attempt, List.of(commands), null,
+                token(id, TaskKind.WORKFLOW, scheduledEventId, attempt), null, false);
+    }
+
+    private ActivityCompletion activity(
+            UUID id, String step, int attempt, boolean success, String output, String error
+    ) {
+        String token = attempts.findByWorkflowInstanceIdAndKind(id, TaskKind.ACTIVITY).stream()
+                .filter(row -> step.equals(row.getActivityName()) && row.getAttempt() == attempt)
+                .map(TaskAttemptEntity::getToken)
+                .findFirst()
+                .orElseGet(() -> UUID.randomUUID().toString());
+        return new ActivityCompletion(id, step, attempt, success, output, error, token);
+    }
+
+    private String token(UUID id, TaskKind kind, long scheduledEventId, int attempt) {
+        return attempts.findByWorkflowInstanceIdAndKindAndScheduledEventIdAndAttempt(
+                        id, kind, scheduledEventId, attempt)
+                .map(TaskAttemptEntity::getToken)
+                .orElseGet(() -> UUID.randomUUID().toString());
     }
 
     private static WorkflowCommand schedule(String activity) {

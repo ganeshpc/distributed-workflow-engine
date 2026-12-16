@@ -27,8 +27,13 @@
  * at the same positions.
  *
  * <p>All types here are immutable JDK records and enums. Spring Kafka serializes
- * them as JSON on the {@code workflow.tasks} and {@code workflow.task.results}
- * topics. Phase 18 added {@link com.workflowengine.api.workflow.WorkflowCommandType#RECORD_MARKER}.
+ * them as JSON on {@code workflow.tasks.<queue>} and on
+ * {@code workflow.task.results}. Since Phase 15 the task carries an opaque
+ * token and may carry only the new events when it is delivered to a sticky
+ * queue. The worker prepends its cached prefix before replay, so a
+ * {@link com.workflowengine.api.workflow.HistoryEventType#MARKER_RECORDED}
+ * event in either part is visible. Phase 18 added
+ * {@link com.workflowengine.api.workflow.WorkflowCommandType#RECORD_MARKER}.
  * Later command kinds (timers and signals in Phase 17, continue-as-new and
  * child workflows in Phase 19) are added as a new
  * {@link com.workflowengine.api.workflow.WorkflowCommandType} constant, a new

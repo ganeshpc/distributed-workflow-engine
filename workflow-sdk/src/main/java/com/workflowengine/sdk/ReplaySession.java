@@ -21,7 +21,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  * not park: {@link #versionOf} appends {@code RECORD_MARKER} and returns, or
  * returns {@link Workflow#DEFAULT_VERSION} with no command when the next
  * recorded command is not that marker. The session is dropped when the task
- * returns. Phase 15 can retain one; this phase does not.
+ * returns. The worker's sticky cache stores history events only, including
+ * markers; this session is not retained across tasks.
  *
  * <p>One session belongs to one task. The caller and the workflow thread are
  * the only threads that touch it, and they share {@link #lock}. It is not a

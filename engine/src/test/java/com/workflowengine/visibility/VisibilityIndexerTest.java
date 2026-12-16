@@ -10,6 +10,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -40,8 +41,12 @@ import static org.assertj.core.api.Assertions.assertThat;
  * a late commit that must not be skipped, and a bounded drain.
  *
  * <p>The scheduled indexer is off. Tests call {@link VisibilityIndexer} themselves.
+ * {@code @DirtiesContext} closes this context at the end of the class, while the
+ * Kafka container is still up. A cached context would otherwise close from the
+ * JVM shutdown hook after the broker is gone.
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE)
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @Testcontainers
 class VisibilityIndexerTest {
 

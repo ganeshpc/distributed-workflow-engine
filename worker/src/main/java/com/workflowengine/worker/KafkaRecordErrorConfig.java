@@ -9,7 +9,7 @@ import org.springframework.kafka.listener.DefaultErrorHandler;
 /**
  * Skips a Kafka record that is not a task this worker understands.
  *
- * <p>{@link TaskListener} receives {@code ActivityContext}, and the workflow-task
+ * <p>{@link TaskListener} receives {@code ActivityTask}, and the workflow-task
  * listener receives {@code WorkflowTask}, only after Jackson has deserialized
  * the value. A value that is not that record is not retried. A failure while
  * publishing a result uses the container's default backoff, then this handler

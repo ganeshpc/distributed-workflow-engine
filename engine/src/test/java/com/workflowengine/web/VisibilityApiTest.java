@@ -327,6 +327,36 @@ class VisibilityApiTest {
     }
 
     /**
+     * Canceled and terminated executions show up in the list with a close time.
+     */
+    @Test
+    void listShowsCanceledAndTerminatedWithCloseTime() throws Exception {
+        ActivityBlockHook.install("RESERVE_INVENTORY");
+        UUID canceled = admit("vis-cancel-" + UUID.randomUUID(), "{\"customerId\":\"c\",\"amountCents\":1}");
+        assertThat(ActivityBlockHook.awaitBlocked("RESERVE_INVENTORY", WAIT)).isTrue();
+        mockMvc.perform(post("/api/v1/workflows/" + canceled + "/cancel")).andExpect(status().isAccepted());
+        ActivityBlockHook.release("RESERVE_INVENTORY");
+        pollGet(canceled, "CANCELED");
+        JsonNode canceledPage = pollList("?type=ORDER&status=CANCELED", body ->
+                statusOf(body, canceled).equals("CANCELED"));
+        JsonNode canceledHit = item(canceledPage, canceled);
+        assertThat(canceledHit.path("closeTime").isNull()).isFalse();
+        assertThat(canceledHit.path("status").asString()).isEqualTo("CANCELED");
+
+        ActivityBlockHook.install("RESERVE_INVENTORY");
+        UUID terminated = admit("vis-term-" + UUID.randomUUID(), "{\"customerId\":\"c\",\"amountCents\":1}");
+        assertThat(ActivityBlockHook.awaitBlocked("RESERVE_INVENTORY", WAIT)).isTrue();
+        mockMvc.perform(post("/api/v1/workflows/" + terminated + "/terminate")).andExpect(status().isAccepted());
+        pollGet(terminated, "TERMINATED");
+        JsonNode terminatedPage = pollList("?type=ORDER&status=TERMINATED", body ->
+                statusOf(body, terminated).equals("TERMINATED"));
+        JsonNode terminatedHit = item(terminatedPage, terminated);
+        assertThat(terminatedHit.path("closeTime").isNull()).isFalse();
+        assertThat(terminatedHit.path("status").asString()).isEqualTo("TERMINATED");
+        ActivityBlockHook.release("RESERVE_INVENTORY");
+    }
+
+    /**
      * The index lists a continued run, a child (with its parent id), and a
      * signal-only workflow that never schedules an activity.
      */

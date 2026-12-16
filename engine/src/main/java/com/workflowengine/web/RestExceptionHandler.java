@@ -113,9 +113,9 @@ public class RestExceptionHandler {
     /**
      * Maps an append this process cannot own to HTTP 503.
      *
-     * <p>Admission of a new key and a signal to an execution on a shard this
-     * process does not hold both land here. An idempotent replay of an existing
-     * key does not. The body is generic.
+     * <p>Admission of a new key, and a signal, cancel, or terminate for an
+     * execution on a shard this process does not hold, land here. An idempotent
+     * replay of an existing key does not. The body is generic.
      *
      * @param ex this process does not hold the shard
      * @return 503 {@code Service Unavailable}

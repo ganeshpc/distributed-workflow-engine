@@ -4,6 +4,7 @@ import com.workflowengine.api.workflow.WorkflowCommand;
 import com.workflowengine.api.workflow.WorkflowTask;
 import com.workflowengine.sdk.ChildWorkflowFailure;
 import com.workflowengine.sdk.QueryMethod;
+import com.workflowengine.sdk.SignalMethod;
 import com.workflowengine.sdk.Workflow;
 import com.workflowengine.sdk.WorkflowFailure;
 import com.workflowengine.sdk.WorkflowInterface;
@@ -40,6 +41,9 @@ public class ProbeWorkflows {
     /** Continue-as-new type. Keep equal to the engine's {@code CONTINUE_RUN}. */
     public static final String CONTINUE = "CONTINUE_RUN";
 
+    /** Continues once, then waits. Keep equal to the engine's {@code HOLD_CONTINUE}. */
+    public static final String HOLD_CONTINUE = "HOLD_CONTINUE";
+
     /**
      * Decider for {@link #PARENT}.
      *
@@ -68,6 +72,16 @@ public class ProbeWorkflows {
     @Bean
     public WorkflowDecider continueRunDecider() {
         return new ProbeDecider(CONTINUE, ContinueRunImpl.class);
+    }
+
+    /**
+     * Decider for {@link #HOLD_CONTINUE}.
+     *
+     * @return the decider
+     */
+    @Bean
+    public WorkflowDecider holdContinueDecider() {
+        return new ProbeDecider(HOLD_CONTINUE, HoldContinueImpl.class);
     }
 
     /**
@@ -151,13 +165,29 @@ public class ProbeWorkflows {
      */
     public static final class ChildEchoImpl implements ChildEcho {
 
+        /** Set by {@link #go} so a held child can finish after the parent has closed. */
+        private boolean go;
+
         /** {@inheritDoc} */
         @Override
         public String run(String input) {
+            if (input != null && input.replace(" ", "").contains("\"hold\":true")) {
+                Workflow.await(() -> go);
+            }
             if (input != null && input.replace(" ", "").contains("\"fail\":true")) {
                 throw new WorkflowFailure("child-failed");
             }
             return input;
+        }
+
+        /**
+         * Releases a child that was started with {@code hold}.
+         *
+         * @param payload ignored JSON body
+         */
+        @SignalMethod
+        public void go(String payload) {
+            go = true;
         }
     }
 
@@ -236,6 +266,45 @@ public class ProbeWorkflows {
                 end++;
             }
             return input.substring(0, start) + n + input.substring(end);
+        }
+    }
+
+    /**
+     * Continues once, then waits until {@code go}. Used to show that cancel and
+     * terminate of the closed run are rejected while the current run is open.
+     *
+     * <p>Constructed per task. Must stay deterministic. The fresh input is the
+     * only state copied onto the new run.
+     */
+    public static final class HoldContinueImpl {
+
+        /** Set by {@link #go}. */
+        private boolean go;
+
+        /**
+         * Continues as new, or waits on the fresh run.
+         *
+         * @param input workflow input JSON
+         * @return the fresh input after the wait
+         */
+        @WorkflowMethod
+        public String run(String input) {
+            if (input != null && input.replace(" ", "").contains("\"fresh\":true")) {
+                Workflow.await(() -> go);
+                return input;
+            }
+            Workflow.continueAsNew("{\"fresh\":true}");
+            return input;
+        }
+
+        /**
+         * Releases the fresh run.
+         *
+         * @param payload ignored JSON body
+         */
+        @SignalMethod
+        public void go(String payload) {
+            go = true;
         }
     }
 

@@ -18,16 +18,19 @@ import java.util.UUID;
  *
  * <p>Command events are {@code ACTIVITY_SCHEDULED}, {@code TIMER_STARTED},
  * {@code MARKER_RECORDED}, {@code WORKFLOW_COMPLETED}, {@code WORKFLOW_FAILED},
- * {@code CHILD_WORKFLOW_STARTED}, and {@code WORKFLOW_CONTINUED_AS_NEW}, in the
- * order the engine recorded them. That is the same set {@code CommandMatcher}
- * compares. A marker's change id is {@link HistoryEvent#activityName()} and its
- * version is {@link HistoryEvent#attempt()}. A marker, a timer, and a child
- * start are all command positions. Activity results are indexed by activity
- * name, which Phase 14 uses as the activity's identity. A later result for the
- * same name replaces the earlier one. Signals stay in history order. A timer
- * is fired when history contains {@code TIMER_FIRED} for its
- * {@code TIMER_STARTED} event. Child results are indexed by the child lineage
- * id on {@code CHILD_WORKFLOW_COMPLETED} and {@code CHILD_WORKFLOW_FAILED}.
+ * {@code WORKFLOW_CANCELED}, {@code CHILD_WORKFLOW_STARTED}, and
+ * {@code WORKFLOW_CONTINUED_AS_NEW}, in the order the engine recorded them.
+ * That is the same set {@code CommandMatcher} compares.
+ * {@code WORKFLOW_CANCEL_REQUESTED} is remembered so a later yield can observe
+ * cancellation. It is not a command. A marker's change id is
+ * {@link HistoryEvent#activityName()} and its version is
+ * {@link HistoryEvent#attempt()}. A marker, a timer, and a child start are all
+ * command positions. Activity results are indexed by activity name, which
+ * Phase 14 uses as the activity's identity. A later result for the same name
+ * replaces the earlier one. Signals stay in history order. A timer is fired
+ * when history contains {@code TIMER_FIRED} for its {@code TIMER_STARTED}
+ * event. Child results are indexed by the child lineage id on
+ * {@code CHILD_WORKFLOW_COMPLETED} and {@code CHILD_WORKFLOW_FAILED}.
  *
  * <p>Built once per task on the caller thread and then only read. Safe to
  * share with the workflow thread. It does not read a clock or the projection.
@@ -39,19 +42,22 @@ final class HistoryView {
     private final List<Signal> signals;
     private final Set<Long> firedTimers;
     private final Map<String, ChildOutcome> children;
+    private final Long cancelEventId;
 
     private HistoryView(
             List<HistoryEvent> commands,
             Map<String, ActivityOutcome> outcomes,
             List<Signal> signals,
             Set<Long> firedTimers,
-            Map<String, ChildOutcome> children
+            Map<String, ChildOutcome> children,
+            Long cancelEventId
     ) {
         this.commands = commands;
         this.outcomes = outcomes;
         this.signals = signals;
         this.firedTimers = firedTimers;
         this.children = children;
+        this.cancelEventId = cancelEventId;
     }
 
     /**
@@ -66,6 +72,7 @@ final class HistoryView {
         List<Signal> signals = new ArrayList<>();
         Set<Long> firedTimers = new HashSet<>();
         Map<String, ChildOutcome> children = new HashMap<>();
+        Long cancelEventId = null;
         for (HistoryEvent event : history) {
             if (commandType(event.eventType()) != null) {
                 commands.add(event);
@@ -85,12 +92,17 @@ final class HistoryView {
                         new ChildOutcome(true, event.payloadJson(), null));
                 case CHILD_WORKFLOW_FAILED -> putChild(children, event.relatedWorkflowId(),
                         new ChildOutcome(false, null, event.error()));
+                case WORKFLOW_CANCEL_REQUESTED -> {
+                    if (cancelEventId == null) {
+                        cancelEventId = event.eventId();
+                    }
+                }
                 default -> {
                 }
             }
         }
         return new HistoryView(List.copyOf(commands), Map.copyOf(outcomes), List.copyOf(signals),
-                Set.copyOf(firedTimers), Map.copyOf(children));
+                Set.copyOf(firedTimers), Map.copyOf(children), cancelEventId);
     }
 
     private static void putChild(Map<String, ChildOutcome> children, UUID childId, ChildOutcome outcome) {
@@ -196,6 +208,7 @@ final class HistoryView {
             case MARKER_RECORDED -> WorkflowCommandType.RECORD_MARKER;
             case WORKFLOW_COMPLETED -> WorkflowCommandType.COMPLETE_WORKFLOW;
             case WORKFLOW_FAILED -> WorkflowCommandType.FAIL_WORKFLOW;
+            case WORKFLOW_CANCELED -> WorkflowCommandType.CANCEL_WORKFLOW;
             case CHILD_WORKFLOW_STARTED -> WorkflowCommandType.START_CHILD_WORKFLOW;
             case WORKFLOW_CONTINUED_AS_NEW -> WorkflowCommandType.CONTINUE_AS_NEW;
             default -> null;
@@ -210,6 +223,32 @@ final class HistoryView {
      */
     boolean timerFired(long startedEventId) {
         return firedTimers.contains(startedEventId);
+    }
+
+    /**
+     * Whether cancellation is visible before the command at {@code commandIndex}.
+     *
+     * <p>Visible when history contains {@code WORKFLOW_CANCEL_REQUESTED} and
+     * that event is before the recorded command at {@code commandIndex}, or
+     * before the frontier when no command is recorded there. A command that
+     * was recorded before the cancel request stays invisible to cancellation,
+     * so replay reproduces it. The first request wins; a second event is not
+     * stored because the engine does not append one. A child start recorded
+     * before the request is replayed; the wait for a missing child result
+     * then observes the request and abandons the child.
+     *
+     * @param commandIndex zero-based command position the workflow is about to issue
+     * @return true when workflow code should observe cancellation before that command
+     */
+    boolean cancelVisible(int commandIndex) {
+        if (cancelEventId == null) {
+            return false;
+        }
+        HistoryEvent next = commandAt(commandIndex);
+        if (next == null) {
+            return true;
+        }
+        return cancelEventId < next.eventId();
     }
 
     /**

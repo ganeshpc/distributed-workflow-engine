@@ -2,6 +2,7 @@ package com.workflowengine.worker.workflow;
 
 import com.workflowengine.sdk.ActivityFailure;
 import com.workflowengine.sdk.ActivityOptions;
+import com.workflowengine.sdk.CanceledFailure;
 import com.workflowengine.sdk.Workflow;
 import com.workflowengine.sdk.WorkflowFailure;
 
@@ -20,6 +21,10 @@ import java.util.List;
  * original error. A compensation failure fails the workflow with that
  * compensation's error instead. The failed forward activity is not
  * compensated. With nothing completed, the function fails immediately.
+ * A {@link CanceledFailure} from a later activity uses the same compensation
+ * list inside {@link Workflow#runDetached} and then closes the execution as
+ * {@code CANCELED}. Activities already recorded before the cancel request
+ * still return their results; cancellation is observed at the next call.
  *
  * <p>The SDK constructs a new instance on a workflow-sdk thread for every
  * workflow task and replays this method from the first line. The method must
@@ -58,6 +63,9 @@ public final class OrderWorkflowImpl implements OrderWorkflow {
         } catch (ActivityFailure failure) {
             compensate(completed);
             throw new WorkflowFailure(failure.getError());
+        } catch (CanceledFailure canceled) {
+            Workflow.runDetached(() -> compensate(completed));
+            throw canceled;
         }
     }
 

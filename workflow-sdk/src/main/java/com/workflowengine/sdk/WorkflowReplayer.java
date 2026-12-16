@@ -109,6 +109,7 @@ public final class WorkflowReplayer {
                 case MARKER_RECORDED -> commands.add(marker(event));
                 case WORKFLOW_COMPLETED -> commands.add(WorkflowCommand.completeWorkflow(event.payloadJson()));
                 case WORKFLOW_FAILED -> commands.add(WorkflowCommand.failWorkflow(event.error()));
+                case WORKFLOW_CANCELED -> commands.add(WorkflowCommand.cancel());
                 case CHILD_WORKFLOW_STARTED -> commands.add(WorkflowCommand.startChild(
                         event.workflowType(), event.payloadJson(),
                         event.relatedWorkflowId() == null ? null : event.relatedWorkflowId().toString()));
@@ -158,6 +159,7 @@ public final class WorkflowReplayer {
                     + "," + command.recordMarker().version() + ")";
             case COMPLETE_WORKFLOW -> "COMPLETE_WORKFLOW(" + command.completeWorkflow().resultJson() + ")";
             case FAIL_WORKFLOW -> "FAIL_WORKFLOW(" + command.failWorkflow().error() + ")";
+            case CANCEL_WORKFLOW -> "CANCEL_WORKFLOW";
             case START_CHILD_WORKFLOW -> "START_CHILD_WORKFLOW(" + command.startChild().workflowType() + ")";
             case CONTINUE_AS_NEW -> "CONTINUE_AS_NEW(" + command.continueAsNew().inputJson() + ")";
         };

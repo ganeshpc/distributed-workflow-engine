@@ -1,5 +1,6 @@
 package com.workflowengine.runtime;
 
+import com.workflowengine.api.activity.ActivityHeartbeatResponse;
 import com.workflowengine.api.activity.ActivityTask;
 import com.workflowengine.api.workflow.QueryTask;
 import com.workflowengine.api.workflow.WorkflowTask;
@@ -47,4 +48,17 @@ public interface TaskPublisher {
      * @throws RuntimeException when the broker does not acknowledge the record
      */
     void publishQuery(QueryTask task);
+
+    /**
+     * Sends a heartbeat reply on {@code activity.heartbeat.results}.
+     *
+     * <p>The record is keyed by the activity task token. The token is not logged.
+     * A lost reply makes the activity's wait time out; the heartbeat itself
+     * is already stored. Nothing is appended.
+     *
+     * @param taskToken activity task token; not logged
+     * @param response reply correlated by its reply token; not null
+     * @throws RuntimeException when the broker does not acknowledge the record
+     */
+    void publishHeartbeatResponse(String taskToken, ActivityHeartbeatResponse response);
 }

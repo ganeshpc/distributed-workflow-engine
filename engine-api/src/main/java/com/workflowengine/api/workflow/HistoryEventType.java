@@ -10,16 +10,19 @@ package com.workflowengine.api.workflow;
  *
  * <p>Three groups exist. Command events ({@link #ACTIVITY_SCHEDULED},
  * {@link #TIMER_STARTED}, {@link #MARKER_RECORDED}, {@link #WORKFLOW_COMPLETED},
- * {@link #WORKFLOW_FAILED}, {@link #CHILD_WORKFLOW_STARTED}, and
- * {@link #WORKFLOW_CONTINUED_AS_NEW}) are written only when the engine accepts
- * a {@link WorkflowCommand}; non-determinism checks compare commands against
- * exactly these. A marker, a timer start, and a child start do not close the
- * execution. Workflow-task events record the decision loop itself. External
- * events ({@link #ACTIVITY_COMPLETED}, {@link #ACTIVITY_FAILED},
+ * {@link #WORKFLOW_FAILED}, {@link #WORKFLOW_CANCELED},
+ * {@link #CHILD_WORKFLOW_STARTED}, and {@link #WORKFLOW_CONTINUED_AS_NEW}) are
+ * written only when the engine accepts a {@link WorkflowCommand};
+ * non-determinism checks compare commands against exactly these. A marker, a
+ * timer start, and a child start do not close the execution. Workflow-task
+ * events record the decision loop itself. External events
+ * ({@link #ACTIVITY_COMPLETED}, {@link #ACTIVITY_FAILED},
  * {@link #ACTIVITY_TIMED_OUT}, {@link #TIMER_FIRED}, {@link #WORKFLOW_SIGNALED},
- * {@link #CHILD_WORKFLOW_COMPLETED}, and {@link #CHILD_WORKFLOW_FAILED}) record
- * something the workflow did not decide and therefore cause a new workflow task
- * when none is outstanding.
+ * {@link #WORKFLOW_CANCEL_REQUESTED}, {@link #CHILD_WORKFLOW_COMPLETED}, and
+ * {@link #CHILD_WORKFLOW_FAILED}) record something the workflow did not decide
+ * and therefore cause a new workflow task when none is outstanding.
+ * {@link #WORKFLOW_TERMINATED} closes the execution in the same transaction
+ * and does not schedule a workflow task. Heartbeats are not events.
  *
  * <p>Immutable and safe to share across threads.
  */
@@ -156,5 +159,30 @@ public enum HistoryEventType {
      * status is {@code CONTINUED_AS_NEW}. Pending timers on this run are
      * dropped and are not copied onto the new run.
      */
-    WORKFLOW_CONTINUED_AS_NEW
+    WORKFLOW_CONTINUED_AS_NEW,
+
+    /**
+     * External event: a client asked the workflow to cancel. The workflow
+     * observes it at the next yield and may run cleanup. A second request
+     * while this event is already in an open execution appends nothing.
+     * Schedules a workflow task when none is outstanding. A running child is
+     * not canceled; parent close policy is abandon.
+     */
+    WORKFLOW_CANCEL_REQUESTED,
+
+    /**
+     * Command event: the workflow finished as canceled after it had observed
+     * {@link #WORKFLOW_CANCEL_REQUESTED}. The execution is closed. The
+     * projection status is {@code CANCELED}.
+     */
+    WORKFLOW_CANCELED,
+
+    /**
+     * External event: a client terminated the execution. The projection status
+     * is {@code TERMINATED}. Workflow code does not run. No later event is
+     * appended for this execution. Pending timers and activity retries for
+     * this execution are deleted in the same transaction. A running child is
+     * not terminated.
+     */
+    WORKFLOW_TERMINATED
 }

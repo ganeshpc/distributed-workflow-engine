@@ -3,11 +3,13 @@ package com.workflowengine.web;
 import com.workflowengine.api.StartWorkflowCommand;
 import com.workflowengine.api.WorkflowStatus;
 import com.workflowengine.application.AdmissionResult;
+import com.workflowengine.application.CancelWorkflowService;
 import com.workflowengine.application.GetWorkflowService;
 import com.workflowengine.application.InvalidStartWorkflowException;
 import com.workflowengine.application.QueryWorkflowService;
 import com.workflowengine.application.SignalWorkflowService;
 import com.workflowengine.application.StartWorkflowService;
+import com.workflowengine.application.TerminateWorkflowService;
 import com.workflowengine.visibility.VisibilityQuery;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
@@ -44,9 +46,10 @@ import java.util.UUID;
  * {@code 201} and {@code Location}, or {@code 200} for an idempotent retry.
  * The request thread does not publish tasks or wait for a worker. GET by id
  * is how clients wait for {@code COMPLETED}, {@code FAILED}, {@code COMPENSATED},
- * or {@code CONTINUED_AS_NEW}. GET returns the run whose id was requested and
- * does not follow {@code continuedWorkflowId}.
+ * {@code CONTINUED_AS_NEW}, {@code CANCELED}, or {@code TERMINATED}. GET returns
+ * the run whose id was requested and does not follow {@code continuedWorkflowId}.
  * {@code GET /api/v1/workflows} reads the visibility index and can lag that point read.
+ * Cancel and terminate append only when this process holds the execution's shard.
  *
  * <p>Request-thread singleton. Validation failures become 400; missing ids
  * 404. Executor leftovers remain 200 on GET by id.
@@ -62,6 +65,8 @@ public class WorkflowController {
     private final VisibilityQuery visibilityQuery;
     private final SignalWorkflowService signalWorkflowService;
     private final QueryWorkflowService queryWorkflowService;
+    private final CancelWorkflowService cancelWorkflowService;
+    private final TerminateWorkflowService terminateWorkflowService;
     private final ObjectMapper objectMapper;
 
     /**
@@ -224,6 +229,72 @@ public class WorkflowController {
             @RequestBody JsonNode body
     ) {
         signalWorkflowService.signal(id, name, write(body));
+    }
+
+    /**
+     * Asks the workflow to cancel.
+     *
+     * <p>The first request appends {@code WORKFLOW_CANCEL_REQUESTED} and is
+     * 202. A second request while that cancel is still pending appends nothing
+     * and is 200. The stored shard is fenced before the closed check. A closed
+     * execution is 409 when this process holds that shard. A process that does
+     * not hold it is 503, appends nothing, and does not acquire the shard. An
+     * unknown id is 404. Runs on the request thread and does not wait for the
+     * workflow to finish cleanup.
+     *
+     * @param id workflow id
+     * @return 202 when the request was appended, 200 when a cancel is already pending
+     * @throws com.workflowengine.application.WorkflowNotFoundException unknown id, 404
+     * @throws com.workflowengine.application.WorkflowClosedException closed execution the owner sees, 409
+     * @throws com.workflowengine.shard.ShardNotOwnedException this process does not hold the shard, 503
+     */
+    @PostMapping("/{id}/cancel")
+    @Operation(summary = "Cancel a workflow", description = "Appends WORKFLOW_CANCEL_REQUESTED and "
+            + "schedules a workflow task when none is outstanding. The workflow may run cleanup "
+            + "and then closes as CANCELED. A second cancel while one is pending is 200 and appends nothing. "
+            + "409 when the owner sees a closed execution. 503 when this process does not hold the shard.")
+    @ApiResponses({
+            @ApiResponse(responseCode = "202", description = "Cancel request appended"),
+            @ApiResponse(responseCode = "200", description = "A cancel is already pending; nothing appended"),
+            @ApiResponse(responseCode = "404", description = "Unknown id"),
+            @ApiResponse(responseCode = "409", description = "Owner sees a closed execution"),
+            @ApiResponse(responseCode = "503", description = "This process does not hold the shard")
+    })
+    public ResponseEntity<Void> cancel(@PathVariable("id") UUID id) {
+        if (cancelWorkflowService.cancel(id)) {
+            return ResponseEntity.accepted().build();
+        }
+        return ResponseEntity.ok().build();
+    }
+
+    /**
+     * Closes the execution immediately.
+     *
+     * <p>Appends {@code WORKFLOW_TERMINATED}. Workflow code does not run.
+     * Results that arrive after the commit append nothing. A closed execution
+     * is 409 when this process holds that shard. A process that does not hold it
+     * is 503, appends nothing, and does not acquire the shard. An unknown id is
+     * 404. A running child shares the shard and is left running; this request
+     * fences the parent's shard once.
+     *
+     * @param id workflow id
+     * @throws com.workflowengine.application.WorkflowNotFoundException unknown id, 404
+     * @throws com.workflowengine.application.WorkflowClosedException closed execution the owner sees, 409
+     * @throws com.workflowengine.shard.ShardNotOwnedException this process does not hold the shard, 503
+     */
+    @PostMapping("/{id}/terminate")
+    @ResponseStatus(HttpStatus.ACCEPTED)
+    @Operation(summary = "Terminate a workflow", description = "Appends WORKFLOW_TERMINATED and "
+            + "closes the execution at once. Workflow code does not run. 409 when the owner sees a closed "
+            + "execution. 503 when this process does not hold the shard.")
+    @ApiResponses({
+            @ApiResponse(responseCode = "202", description = "Execution terminated"),
+            @ApiResponse(responseCode = "404", description = "Unknown id"),
+            @ApiResponse(responseCode = "409", description = "Owner sees a closed execution"),
+            @ApiResponse(responseCode = "503", description = "This process does not hold the shard")
+    })
+    public void terminate(@PathVariable("id") UUID id) {
+        terminateWorkflowService.terminate(id);
     }
 
     /**

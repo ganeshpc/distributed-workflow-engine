@@ -38,6 +38,11 @@
  * {@link com.workflowengine.api.workflow.QueryTask}, which is not a history
  * event. Phase 18 added
  * {@link com.workflowengine.api.workflow.WorkflowCommandType#RECORD_MARKER}.
- * Phase 19 added child start and continue-as-new the same way.
+ * Phase 19 added child start and continue-as-new the same way. Phase 23 adds
+ * {@code CANCEL_WORKFLOW} and an optional
+ * {@link com.workflowengine.api.workflow.RetryPolicy} on
+ * {@code SCHEDULE_ACTIVITY}. A signal, a cancel request, and a terminate are
+ * external history events, not commands. A heartbeat is not a history event.
+ * Retry and heartbeat state still use the Phase 15 activity task token.
  */
 package com.workflowengine.api.workflow;

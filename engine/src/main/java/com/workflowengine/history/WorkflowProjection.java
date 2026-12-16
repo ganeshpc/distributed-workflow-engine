@@ -62,6 +62,11 @@ import java.util.UUID;
  *   A child start does not by itself move {@code PENDING} to {@code RUNNING};
  *   that fold already happened on {@code WORKFLOW_TASK_COMPLETED} in the same
  *   transaction.</li>
+ *   <li>Phase 23: {@code WORKFLOW_CANCEL_REQUESTED} sets {@code cancel_requested}.
+ *   {@code WORKFLOW_CANCELED} sets {@code CANCELED}. {@code WORKFLOW_TERMINATED}
+ *   sets {@code TERMINATED}, clears the workflow task, and marks {@code RUNNING}
+ *   steps {@code FAILED} with error {@code TERMINATED}. A running child is not
+ *   changed.</li>
  * </ul>
  *
  * <p>Concurrency: callers hold the instance row lock
@@ -167,6 +172,20 @@ public class WorkflowProjection {
             case ACTIVITY_COMPLETED -> completeActivity(instance, event, databaseNow);
             case ACTIVITY_FAILED, ACTIVITY_TIMED_OUT -> failActivity(instance, event, databaseNow);
             case TIMER_STARTED, TIMER_FIRED, WORKFLOW_SIGNALED, MARKER_RECORDED -> null;
+            case WORKFLOW_CANCEL_REQUESTED -> {
+                instance.setCancelRequested(true);
+                yield null;
+            }
+            case WORKFLOW_CANCELED -> {
+                instance.setStatus(WorkflowStatus.CANCELED);
+                instance.setOutputJson(null);
+                clearWorkflowTask(instance);
+                yield null;
+            }
+            case WORKFLOW_TERMINATED -> {
+                terminate(instance, databaseNow);
+                yield null;
+            }
             case WORKFLOW_COMPLETED -> {
                 instance.setStatus(WorkflowStatus.COMPLETED);
                 instance.setOutputJson(event.payloadJson());
@@ -226,6 +245,29 @@ public class WorkflowProjection {
         instance.setWorkflowTaskAttempt(taskAttempt);
         instance.setWorkflowTaskDispatchAt(dispatchAt);
         instance.setWorkflowTaskDeadlineAt(dispatchAt.plus(workflowTaskTimeout));
+    }
+
+    /**
+     * Closes the execution as {@code TERMINATED} and stops running activities
+     * in the projection. Tokens and timers are dropped by the executor in the
+     * same transaction. No workflow task is left outstanding.
+     *
+     * @param instance locked projection row
+     * @param databaseNow transaction time for {@code completed_at}; may be null
+     */
+    private static void terminate(WorkflowInstanceEntity instance, Instant databaseNow) {
+        instance.setStatus(WorkflowStatus.TERMINATED);
+        instance.setOutputJson(null);
+        clearWorkflowTask(instance);
+        for (WorkflowStepEntity step : instance.getSteps()) {
+            if (step.getStatus() == StepStatus.RUNNING) {
+                step.setStatus(StepStatus.FAILED);
+                step.setError("TERMINATED");
+                step.setDeadlineAt(null);
+                step.setHeartbeatDeadlineAt(null);
+                step.setCompletedAt(databaseNow);
+            }
+        }
     }
 
     /**
@@ -300,10 +342,14 @@ public class WorkflowProjection {
             Instant databaseNow
     ) {
         WorkflowStepEntity step = requireStep(instance, event.activityName());
+        if (event.attempt() != null) {
+            step.setAttempt(event.attempt());
+        }
         step.setStatus(StepStatus.COMPLETED);
         step.setOutputJson(event.payloadJson());
         step.setError(null);
         step.setCompletedAt(databaseNow);
+        step.setHeartbeatDeadlineAt(null);
         WorkflowDefinition definition = definitions.findByType(instance.getType()).orElse(null);
         if (definition != null) {
             definition.forwardOf(event.activityName())
@@ -327,8 +373,12 @@ public class WorkflowProjection {
             Instant databaseNow
     ) {
         WorkflowStepEntity step = requireStep(instance, event.activityName());
+        if (event.attempt() != null) {
+            step.setAttempt(event.attempt());
+        }
         step.setStatus(StepStatus.FAILED);
         step.setError(event.error());
+        step.setHeartbeatDeadlineAt(null);
         if (event.payloadJson() != null) {
             step.setOutputJson(event.payloadJson());
         }

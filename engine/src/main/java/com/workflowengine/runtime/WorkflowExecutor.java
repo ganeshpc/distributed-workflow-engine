@@ -17,6 +17,10 @@ import com.workflowengine.domain.WorkflowDefinitionRegistry;
 import com.workflowengine.history.NewHistoryEvent;
 import com.workflowengine.history.WorkflowEventEntity;
 import com.workflowengine.history.WorkflowHistory;
+import com.workflowengine.matching.ActivityRetries;
+import com.workflowengine.matching.ActivityRetryEntity;
+import com.workflowengine.matching.ActivityRetryPhase;
+import com.workflowengine.matching.HeartbeatDecision;
 import com.workflowengine.matching.TaskAttemptEntity;
 import com.workflowengine.matching.TaskAttempts;
 import com.workflowengine.matching.TaskKind;
@@ -125,6 +129,28 @@ import java.util.concurrent.ConcurrentHashMap;
  * attempt to the normal queue with the full history and appends nothing.
  * Tokens are not logged. Signal payloads are not logged.
  *
+ * <p>Phase 23: {@link #cancel} appends {@code WORKFLOW_CANCEL_REQUESTED} once.
+ * {@link #terminate} appends {@code WORKFLOW_TERMINATED} and is the last append
+ * for that execution. The terminate transaction deletes pending
+ * {@code workflow_timer} rows and {@code activity_retry} rows for that run.
+ * {@code CONTINUED_AS_NEW} is closed, so cancel and terminate of that run id
+ * are rejected; the current run of the chain is addressed by its own id.
+ * Parent close policy stays abandon: a running child is not canceled or
+ * terminated, and a later child result is not appended to the closed parent.
+ * {@link #heartbeat} stores progress on the retry row and does not append.
+ * A retryable activity failure also does not append;
+ * {@link #promoteDueActivityRetries} publishes the next attempt when the
+ * engine clock says the backoff has elapsed. Heartbeats and retries use the
+ * Phase 15 activity task token on both the sticky and the normal workflow-task
+ * path. Phase 21: cancel and terminate fence the stored shard before the
+ * closed check. A non-owner throws {@link ShardNotOwnedException} and appends
+ * nothing, the same rule as {@link #signal}, and does not acquire the shard.
+ * Heartbeat recording, a heartbeat timeout, and promotion of a waiting
+ * {@code activity_retry} row run only inside a transaction that has fenced
+ * that shard. A non-owner does not reply to the heartbeat and does not publish
+ * the next attempt. Terminate fences once. A running child shares the parent's
+ * shard and is not locked or written in that transaction.
+ *
  * <p>Threads: {@link #run} on {@code workflow-*}; the {@code on*} methods on
  * Kafka listener threads; {@link #signal} on the HTTP request thread;
  * {@link #fireTimer} and {@link #timeoutIfDue} on the scheduler. This class
@@ -142,6 +168,12 @@ public class WorkflowExecutor {
      * an activity attempt passes {@code deadline_at}. {@code attempt} is not incremented.
      */
     public static final String TIMED_OUT_ERROR = "TIMED_OUT";
+
+    /**
+     * Error recorded when an activity attempt misses its heartbeat deadline.
+     * Phase 23. A retryable miss does not append this until the final attempt.
+     */
+    public static final String HEARTBEAT_TIMEOUT_ERROR = "HEARTBEAT_TIMEOUT";
 
     /** Workflow-task failure cause when the worker reported that it could not decide. */
     public static final String WORKER_FAILURE = "WORKER_FAILURE";
@@ -166,6 +198,7 @@ public class WorkflowExecutor {
     private final TaskAttempts taskAttempts;
     private final WorkflowDefinitionRegistry definitions;
     private final WorkflowTimerRepository timers;
+    private final ActivityRetries activityRetries;
     private final Clock clock;
 
     /**
@@ -203,7 +236,8 @@ public class WorkflowExecutor {
      * @param taskAttempts tokens and sticky routes, used inside this class's transactions
      * @param definitions activity task queue for a type, and the queue a new run starts on
      * @param timers durable timer rows written in the same transaction as {@code TIMER_STARTED}
-     * @param clock engine clock for activity, workflow-task, sticky, and timer fire times
+     * @param activityRetries heartbeat and retry rows; not history
+     * @param clock engine clock for activity, workflow-task, sticky, timer, heartbeat, and retry times
      * @param republishAfterMs minimum spacing, in milliseconds, between two
      * republishes of the same activity attempt by this process; 0 or less means
      * every recovery pass may republish
@@ -219,6 +253,7 @@ public class WorkflowExecutor {
             TaskAttempts taskAttempts,
             WorkflowDefinitionRegistry definitions,
             WorkflowTimerRepository timers,
+            ActivityRetries activityRetries,
             Clock clock,
             @Value("${workflow.dispatch.republish-after-ms:30000}") long republishAfterMs
     ) {
@@ -232,6 +267,7 @@ public class WorkflowExecutor {
         this.taskAttempts = taskAttempts;
         this.definitions = definitions;
         this.timers = timers;
+        this.activityRetries = activityRetries;
         this.clock = clock;
         this.republishAfter = Duration.ofMillis(Math.max(republishAfterMs, 0));
     }
@@ -256,6 +292,7 @@ public class WorkflowExecutor {
         }
         try {
             dispatchWorkflowTask(workflowId, true);
+            publishActivities(promoteDue(workflowId));
             republishDueActivities(workflowId);
         } catch (ShardNotOwnedException ex) {
             log.info("dispatch skipped workflowId={} reason=fenced detail={}", workflowId, ex.getMessage());
@@ -446,6 +483,7 @@ public class WorkflowExecutor {
                     history.append(instance, NewHistoryEvent.activityScheduled(
                             name, command.scheduleActivity().startToCloseTimeoutMillis()), databaseNow);
                     WorkflowStepEntity step = stepNamed(instance, name);
+                    activityRetries.open(instance, step, command.scheduleActivity(), clock.instant());
                     activities.add(activityTaskFor(instance, step));
                     log.info("activity scheduled workflowId={} type={} step={} attempt={} status={} version={}",
                             instance.getId(), instance.getType(), name, step.getAttempt(),
@@ -458,6 +496,7 @@ public class WorkflowExecutor {
                 case RECORD_MARKER -> history.append(instance, NewHistoryEvent.markerRecorded(
                         command.recordMarker().changeId(), command.recordMarker().version()), databaseNow);
                 case START_TIMER -> appendTimer(instance, command, databaseNow);
+                case CANCEL_WORKFLOW -> history.append(instance, NewHistoryEvent.workflowCanceled(), databaseNow);
                 case START_CHILD_WORKFLOW -> publish.add(linked.startChild(
                         instance, command.startChild(), completion.scheduledEventId(), i, databaseNow));
                 case CONTINUE_AS_NEW -> publish.add(linked.continueAsNew(
@@ -550,12 +589,34 @@ public class WorkflowExecutor {
                     step == null ? null : step.getStatus(), instance.getVersion());
             return Dispatch.NONE;
         }
+        ActivityRetryEntity retry = activityRetries.find(instance, step.getScheduledEventId());
+        if (retry != null && (retry.getPhase() != ActivityRetryPhase.IN_FLIGHT || retry.getAttempt() != completion.attempt())) {
+            taskAttempts.consume(completion.taskToken());
+            log.info("activity result discarded workflowId={} type={} step={} attempt={} status={} version={} "
+                            + "reason=retry_phase",
+                    instance.getId(), instance.getType(), completion.stepName(), completion.attempt(),
+                    instance.getStatus(), instance.getVersion());
+            return Dispatch.NONE;
+        }
+        Instant now = clock.instant();
+        if (!completion.success() && activityRetries.scheduleRetry(
+                retry, step, completion.error(), errorType(completion), now)) {
+            taskAttempts.consume(completion.taskToken());
+            List<ActivityTask> promoted = promoteDueLocked(instance, now);
+            log.info("activity retry scheduled workflowId={} type={} step={} attempt={} status={} version={}",
+                    instance.getId(), instance.getType(), step.getName(), completion.attempt(),
+                    instance.getStatus(), instance.getVersion());
+            return new Dispatch(promoted, List.of(), false);
+        }
         Instant databaseNow = history.databaseNow();
+        Integer finalAttempt = retry == null ? null : retry.getAttempt();
         NewHistoryEvent event = completion.success()
-                ? NewHistoryEvent.activityCompleted(step.getName(), step.getScheduledEventId(), completion.outputJson())
+                ? NewHistoryEvent.activityCompleted(
+                        step.getName(), step.getScheduledEventId(), completion.outputJson(), finalAttempt)
                 : NewHistoryEvent.activityFailed(
-                        step.getName(), step.getScheduledEventId(), completion.outputJson(), completion.error());
+                        step.getName(), step.getScheduledEventId(), completion.outputJson(), completion.error(), finalAttempt);
         history.append(instance, event, databaseNow);
+        activityRetries.finish(retry);
         taskAttempts.consume(completion.taskToken());
         boolean scheduled = scheduleWorkflowTaskIfIdle(instance, databaseNow);
         log.info("activity {} workflowId={} type={} step={} attempt={} status={} version={}",
@@ -577,22 +638,43 @@ public class WorkflowExecutor {
         }
         Instant now = clock.instant();
         List<WorkflowStepEntity> dueActivities = instance.getSteps().stream()
-                .filter(step -> step.getStatus() == StepStatus.RUNNING && deadlineDue(step.getDeadlineAt(), now))
+                .filter(step -> step.getStatus() == StepStatus.RUNNING
+                        && (deadlineDue(step.getDeadlineAt(), now) || deadlineDue(step.getHeartbeatDeadlineAt(), now)))
                 .toList();
         boolean workflowTaskDue = instance.getWorkflowTaskScheduledEventId() != null
                 && deadlineDue(instance.getWorkflowTaskDeadlineAt(), now);
         if (dueActivities.isEmpty() && !workflowTaskDue) {
             return Dispatch.NONE;
         }
-        Instant databaseNow = history.databaseNow();
+        Instant databaseNow = dueActivities.isEmpty() && workflowTaskDue ? history.databaseNow() : null;
+        boolean appended = false;
+        List<ActivityTask> promoted = new ArrayList<>();
         for (WorkflowStepEntity step : dueActivities) {
+            if (databaseNow == null) {
+                databaseNow = history.databaseNow();
+            }
+            boolean heartbeatDue = deadlineDue(step.getHeartbeatDeadlineAt(), now);
+            String error = heartbeatDue ? HEARTBEAT_TIMEOUT_ERROR : TIMED_OUT_ERROR;
+            ActivityRetryEntity retry = activityRetries.find(instance, step.getScheduledEventId());
+            if (activityRetries.scheduleRetry(retry, step, error, error, now)) {
+                taskAttempts.consumeActivity(instance.getId(), step.getScheduledEventId(), step.getAttempt());
+                log.info("activity retry scheduled workflowId={} type={} step={} attempt={} error={} status={} "
+                                + "version={}",
+                        instance.getId(), instance.getType(), step.getName(), step.getAttempt(), error,
+                        instance.getStatus(), instance.getVersion());
+                continue;
+            }
+            Integer attempt = retry == null ? null : retry.getAttempt();
             history.append(instance, NewHistoryEvent.activityTimedOut(
-                    step.getName(), step.getScheduledEventId(), TIMED_OUT_ERROR), databaseNow);
+                    step.getName(), step.getScheduledEventId(), error, attempt), databaseNow);
+            activityRetries.finish(retry);
             taskAttempts.consumeActivity(instance.getId(), step.getScheduledEventId(), step.getAttempt());
-            log.info("activity timed out workflowId={} type={} step={} attempt={} status={} version={}",
-                    instance.getId(), instance.getType(), step.getName(), step.getAttempt(),
+            appended = true;
+            log.info("activity timed out workflowId={} type={} step={} attempt={} error={} status={} version={}",
+                    instance.getId(), instance.getType(), step.getName(), step.getAttempt(), error,
                     instance.getStatus(), committedVersion(instance));
         }
+        promoted.addAll(promoteDueLocked(instance, now));
         if (workflowTaskDue) {
             long scheduledEventId = instance.getWorkflowTaskScheduledEventId();
             int attempt = instance.getWorkflowTaskAttempt();
@@ -602,9 +684,14 @@ public class WorkflowExecutor {
             log.warn("workflow task timed out workflowId={} type={} eventId={} attempt={} status={} version={}",
                     instance.getId(), instance.getType(), scheduledEventId, attempt,
                     instance.getStatus(), committedVersion(instance));
-            return tasks(instance.getId());
+            return new Dispatch(promoted, List.of(instance.getId()), false);
         }
-        return scheduleWorkflowTaskIfIdle(instance, databaseNow) ? tasks(instance.getId()) : Dispatch.NONE;
+        if (!appended && promoted.isEmpty()) {
+            return Dispatch.NONE;
+        }
+        List<UUID> followUps = appended && scheduleWorkflowTaskIfIdle(instance, databaseNow)
+                ? List.of(instance.getId()) : List.of();
+        return new Dispatch(promoted, followUps, false);
     }
 
     /**
@@ -765,6 +852,7 @@ public class WorkflowExecutor {
             Instant now = clock.instant();
             return instance.getSteps().stream()
                     .filter(step -> activityRepublishDue(step, now))
+                    .filter(step -> !activityRetries.waiting(activityRetries.find(instance, step.getScheduledEventId())))
                     .map(step -> activityTaskFor(instance, step))
                     .toList();
         });
@@ -820,8 +908,99 @@ public class WorkflowExecutor {
                         || event.eventType() == HistoryEventType.ACTIVITY_TIMED_OUT
                         || event.eventType() == HistoryEventType.TIMER_FIRED
                         || event.eventType() == HistoryEventType.WORKFLOW_SIGNALED
+                        || event.eventType() == HistoryEventType.WORKFLOW_CANCEL_REQUESTED
                         || event.eventType() == HistoryEventType.CHILD_WORKFLOW_COMPLETED
                         || event.eventType() == HistoryEventType.CHILD_WORKFLOW_FAILED);
+    }
+
+    /**
+     * Appends {@code WORKFLOW_CANCEL_REQUESTED} when the execution is open and
+     * no cancel is already pending.
+     *
+     * <p>Called on the HTTP request thread. The first request returns true and
+     * is HTTP 202. A second request while the execution is still open returns
+     * false, appends nothing, and is HTTP 200. A closed execution throws
+     * {@link WorkflowClosedException}. An unknown id throws
+     * {@link WorkflowNotFoundException}. A workflow task is scheduled when
+     * none is outstanding; otherwise that task's completion schedules the
+     * follow-up, the same rule as a signal. Phase 21: the stored shard is fenced
+     * before the closed check. A non-owner throws {@link ShardNotOwnedException},
+     * appends nothing, and does not acquire the shard.
+     *
+     * @param workflowId execution id
+     * @return true when this call appended the request
+     * @throws ShardNotOwnedException when this process does not hold the stored shard
+     */
+    public boolean cancel(UUID workflowId) {
+        CancelOutcome outcome = tx.execute(status -> applyCancel(workflowId));
+        if (outcome == null) {
+            return false;
+        }
+        afterCommit(workflowId, outcome.dispatch());
+        return outcome.appended();
+    }
+
+    /**
+     * Appends {@code WORKFLOW_TERMINATED} and closes the execution.
+     *
+     * <p>Called on the HTTP request thread. Workflow code does not run. The
+     * same transaction drops outstanding tokens, retry rows, and timers, so a
+     * later activity result, workflow-task completion, timer, or signal appends
+     * nothing. A closed execution throws {@link WorkflowClosedException}. An
+     * unknown id throws {@link WorkflowNotFoundException}. Phase 21: one fence
+     * of the stored shard covers this append. A running child inherits that
+     * shard and is not written here, so the transaction does not lock a second
+     * lease. A non-owner throws {@link ShardNotOwnedException}.
+     *
+     * @param workflowId execution id
+     * @throws ShardNotOwnedException when this process does not hold the stored shard
+     */
+    public void terminate(UUID workflowId) {
+        Dispatch dispatch = tx.execute(status -> applyTerminate(workflowId));
+        afterCommit(workflowId, dispatch);
+    }
+
+    /**
+     * Records one activity heartbeat and reports whether cancellation was requested.
+     *
+     * <p>Called on the Kafka listener thread. Does not append history and does
+     * not change {@code @Version}. An unknown token is rejected. A closed
+     * execution asks the activity to stop. Phase 21: the stored shard is fenced
+     * before the retry row is updated. A non-owner throws
+     * {@link ShardNotOwnedException} so the listener does not publish a reply.
+     *
+     * @param taskToken activity task token; not logged
+     * @param detailsJson progress JSON; may be null; not logged
+     * @return the reply the worker waits for; never null
+     * @throws ShardNotOwnedException when this process does not hold the stored shard
+     */
+    public HeartbeatDecision heartbeat(String taskToken, String detailsJson) {
+        HeartbeatDecision decision = tx.execute(status -> applyHeartbeat(taskToken, detailsJson));
+        return decision == null ? HeartbeatDecision.REJECTED : decision;
+    }
+
+    /**
+     * Publishes activity attempts whose retry wait has elapsed.
+     *
+     * <p>Called on the scheduler thread and from {@link #run}. Appends nothing.
+     * A restart of the owner publishes a row that is still
+     * {@link ActivityRetryPhase#WAITING} once {@code next_attempt_at} is due,
+     * and the phase change keeps a second pass from publishing it again.
+     * Phase 21: a process that does not hold the stored shard leaves the row.
+     *
+     * @param workflowId execution id
+     */
+    public void promoteDueActivityRetries(UUID workflowId) {
+        if (!prepareStored(workflowId)) {
+            return;
+        }
+        try {
+            publishActivities(promoteDue(workflowId));
+        } catch (ShardNotOwnedException ex) {
+            log.info("activity retry fenced workflowId={} detail={}", workflowId, ex.getMessage());
+        } catch (RuntimeException ex) {
+            log.error("executor infrastructure failure workflowId={} reason=activity_retry", workflowId, ex);
+        }
     }
 
     /**
@@ -962,16 +1141,201 @@ public class WorkflowExecutor {
     }
 
     /**
-     * Locks {@code workflowId} and, when it has a parent, that parent too, smaller
-     * id first. A child close and a parent decision then cannot deadlock.
+     * Cancel transaction. A pending cancel appends nothing.
      *
-     * <p>The parent link does not change after insert, so reading it and then
-     * locking in id order is safe. A missing or closed execution locks nothing
-     * further and returns null, which appends nothing.
-     *
-     * @param workflowId execution whose decision is being applied
-     * @return the locked rows, or null when missing or closed
+     * @param workflowId execution id
+     * @return whether an event was appended, and what to publish
      */
+    private CancelOutcome applyCancel(UUID workflowId) {
+        Integer shard = storedShard(workflowId).orElse(null);
+        if (shard == null) {
+            throw new WorkflowNotFoundException(workflowId);
+        }
+        ownership.fence(shard);
+        WorkflowInstanceEntity instance = entityManager.find(
+                WorkflowInstanceEntity.class, workflowId, LockModeType.PESSIMISTIC_WRITE);
+        if (instance == null) {
+            throw new WorkflowNotFoundException(workflowId);
+        }
+        if (!open(instance)) {
+            throw new WorkflowClosedException(workflowId);
+        }
+        if (instance.isCancelRequested()) {
+            log.info("cancel duplicate workflowId={} type={} status={} version={}",
+                    instance.getId(), instance.getType(), instance.getStatus(), instance.getVersion());
+            return new CancelOutcome(Dispatch.NONE, false);
+        }
+        Instant databaseNow = history.databaseNow();
+        history.append(instance, NewHistoryEvent.cancelRequested(), databaseNow);
+        boolean scheduled = scheduleWorkflowTaskIfIdle(instance, databaseNow);
+        log.info("cancel accepted workflowId={} type={} status={} version={}",
+                instance.getId(), instance.getType(), instance.getStatus(), committedVersion(instance));
+        return new CancelOutcome(scheduled ? tasks(instance.getId()) : Dispatch.NONE, true);
+    }
+
+    /**
+     * Terminate transaction. The appended event is the last one for this execution.
+     *
+     * @param workflowId execution id
+     * @return dispatch that drops in-memory publish state; nothing new is published
+     */
+    private Dispatch applyTerminate(UUID workflowId) {
+        Integer shard = storedShard(workflowId).orElse(null);
+        if (shard == null) {
+            throw new WorkflowNotFoundException(workflowId);
+        }
+        ownership.fence(shard);
+        WorkflowInstanceEntity instance = entityManager.find(
+                WorkflowInstanceEntity.class, workflowId, LockModeType.PESSIMISTIC_WRITE);
+        if (instance == null) {
+            throw new WorkflowNotFoundException(workflowId);
+        }
+        if (!open(instance)) {
+            throw new WorkflowClosedException(workflowId);
+        }
+        Instant databaseNow = history.databaseNow();
+        history.append(instance, NewHistoryEvent.workflowTerminated(), databaseNow);
+        taskAttempts.consumeAll(instance.getId());
+        activityRetries.deleteAll(instance);
+        timers.deleteByWorkflowInstanceId(instance.getId());
+        log.info("workflow terminated workflowId={} type={} status={} version={}",
+                instance.getId(), instance.getType(), instance.getStatus(), committedVersion(instance));
+        return new Dispatch(List.of(), List.of(), true);
+    }
+
+    /**
+     * Heartbeat transaction. Does not append and does not bump {@code @Version}.
+     *
+     * @param taskToken activity token
+     * @param detailsJson progress JSON; may be null
+     * @return the reply
+     */
+    private HeartbeatDecision applyHeartbeat(String taskToken, String detailsJson) {
+        if (detailsJson != null && detailsJson.length() > 65_536) {
+            return HeartbeatDecision.REJECTED;
+        }
+        TaskAttemptEntity attempt = taskAttempts.find(taskToken).orElse(null);
+        if (attempt == null || attempt.getKind() != TaskKind.ACTIVITY) {
+            return HeartbeatDecision.REJECTED;
+        }
+        if (!fenceStored(attempt.getWorkflowInstanceId())) {
+            return HeartbeatDecision.REJECTED;
+        }
+        WorkflowInstanceEntity instance = entityManager.find(
+                WorkflowInstanceEntity.class, attempt.getWorkflowInstanceId(), LockModeType.PESSIMISTIC_WRITE);
+        if (instance == null) {
+            return HeartbeatDecision.REJECTED;
+        }
+        if (!open(instance)) {
+            return HeartbeatDecision.CLOSED;
+        }
+        ActivityRetryEntity retry = activityRetries.find(instance, attempt.getScheduledEventId());
+        WorkflowStepEntity step = stepNamed(instance, attempt.getActivityName());
+        if (retry == null || step == null || retry.getPhase() != ActivityRetryPhase.IN_FLIGHT
+                || retry.getAttempt() != attempt.getAttempt() || step.getStatus() != StepStatus.RUNNING) {
+            return HeartbeatDecision.REJECTED;
+        }
+        activityRetries.recordHeartbeat(retry, step, detailsJson, clock.instant());
+        log.info("heartbeat recorded workflowId={} type={} step={} attempt={} status={} version={}",
+                instance.getId(), instance.getType(), step.getName(), attempt.getAttempt(),
+                instance.getStatus(), instance.getVersion());
+        return new HeartbeatDecision(true, instance.isCancelRequested());
+    }
+
+    /**
+     * Promotes due retry rows for one execution. The stored shard is fenced
+     * before a waiting row changes phase.
+     *
+     * @param workflowId execution id
+     * @return tasks to publish; empty when nothing is due
+     * @throws ShardNotOwnedException when this process does not hold the stored shard
+     */
+    private List<ActivityTask> promoteDue(UUID workflowId) {
+        List<ActivityTask> tasks = tx.execute(status -> {
+            WorkflowInstanceEntity instance = lockOpen(workflowId);
+            if (instance == null) {
+                return List.<ActivityTask>of();
+            }
+            return promoteDueLocked(instance, clock.instant());
+        });
+        return tasks == null ? List.of() : tasks;
+    }
+
+    /**
+     * Promotes every waiting retry whose {@code next_attempt_at} is due.
+     *
+     * <p>Caller holds the instance lock and a transaction.
+     *
+     * @param instance locked open execution
+     * @param now engine clock
+     * @return tasks for the new attempts; never null
+     */
+    private List<ActivityTask> promoteDueLocked(WorkflowInstanceEntity instance, Instant now) {
+        List<ActivityTask> tasks = new ArrayList<>();
+        for (WorkflowStepEntity step : instance.getSteps()) {
+            if (step.getStatus() != StepStatus.RUNNING || step.getScheduledEventId() == null) {
+                continue;
+            }
+            ActivityRetryEntity retry = activityRetries.find(instance, step.getScheduledEventId());
+            if (retry == null || retry.getPhase() != ActivityRetryPhase.WAITING) {
+                continue;
+            }
+            if (retry.getNextAttemptAt() != null && retry.getNextAttemptAt().isAfter(now)) {
+                continue;
+            }
+            activityRetries.promote(retry, step, now, republishAfter);
+            tasks.add(activityTaskFor(instance, step));
+            log.info("activity retry promoted workflowId={} type={} step={} attempt={} status={} version={}",
+                    instance.getId(), instance.getType(), step.getName(), step.getAttempt(),
+                    instance.getStatus(), instance.getVersion());
+        }
+        return tasks;
+    }
+
+    /**
+     * Publishes activity tasks that a committed transaction prepared.
+     *
+     * @param tasks tasks; null is ignored
+     */
+    private void publishActivities(List<ActivityTask> tasks) {
+        if (tasks == null) {
+            return;
+        }
+        for (ActivityTask task : tasks) {
+            try {
+                publisher.publishActivityTask(task);
+                log.info("activity task published workflowId={} type={} step={} attempt={} queue={} status=RUNNING",
+                        task.context().workflowId(), task.context().workflowType(), task.context().stepName(),
+                        task.context().attempt(), task.taskQueue());
+            } catch (RuntimeException ex) {
+                log.error("executor infrastructure failure workflowId={} step={} reason=activity_publish",
+                        task.context().workflowId(), task.context().stepName(), ex);
+            }
+        }
+    }
+
+    /**
+     * Error type the retry policy matches.
+     *
+     * @param completion worker result
+     * @return the type, or the error text when the worker sent no type
+     */
+    private static String errorType(com.workflowengine.api.activity.ActivityCompletion completion) {
+        if (completion.errorType() != null && !completion.errorType().isBlank()) {
+            return completion.errorType();
+        }
+        return completion.error();
+    }
+
+    /**
+     * Whether a cancel request was appended.
+     *
+     * @param dispatch what to publish after commit
+     * @param appended true when history grew
+     */
+    private record CancelOutcome(Dispatch dispatch, boolean appended) {
+    }
+
     /**
      * Shard stored on the execution. A linked run keeps its parent's shard,
      * which may not equal {@link ShardOwnership#shardOf} of its own id.
@@ -1131,6 +1495,7 @@ public class WorkflowExecutor {
     private ActivityTask activityTaskFor(WorkflowInstanceEntity instance, WorkflowStepEntity step) {
         String queue = activityQueue(instance);
         TaskAttemptEntity row = taskAttempts.activityAttempt(instance, step, queue);
+        ActivityRetryEntity retry = activityRetries.find(instance, step.getScheduledEventId());
         return new ActivityTask(row.getToken(), row.getQueueName(), new ActivityContext(
                 instance.getId(),
                 instance.getType(),
@@ -1138,7 +1503,8 @@ public class WorkflowExecutor {
                 step.getName(),
                 step.getAttempt(),
                 instance.getInputJson(),
-                null
+                null,
+                retry == null ? null : retry.getHeartbeatDetails()
         ));
     }
 

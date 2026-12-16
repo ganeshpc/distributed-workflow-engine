@@ -13,13 +13,34 @@ package com.workflowengine.api.workflow;
  * @param activityName activity to run, for example {@code CREATE_ORDER}; not blank
  * @param startToCloseTimeoutMillis per-attempt deadline the engine enforces from
  * its clock; null means the attempt never times out; must not be negative
+ * @param heartbeatTimeoutMillis how long an attempt may go without a heartbeat;
+ * null means no heartbeat deadline; must not be negative. Phase 23
+ * @param retryPolicy server-side retry for this activity; null means one attempt
+ * and no retry. Phase 23. Not compared for non-determinism
  */
-public record ScheduleActivityAttributes(String activityName, Long startToCloseTimeoutMillis) {
+public record ScheduleActivityAttributes(
+        String activityName,
+        Long startToCloseTimeoutMillis,
+        Long heartbeatTimeoutMillis,
+        RetryPolicy retryPolicy
+) {
 
     /**
-     * Validates the name and the timeout.
+     * Schedule with a start-to-close timeout and no heartbeat timeout or retry.
      *
-     * @throws IllegalArgumentException if the name is blank or the timeout is negative
+     * <p>This is the Phase 14 shape. {@code ORDER} uses it.
+     *
+     * @param activityName activity to run; not blank
+     * @param startToCloseTimeoutMillis per-attempt deadline; null means none
+     */
+    public ScheduleActivityAttributes(String activityName, Long startToCloseTimeoutMillis) {
+        this(activityName, startToCloseTimeoutMillis, null, null);
+    }
+
+    /**
+     * Validates the name and the timeouts.
+     *
+     * @throws IllegalArgumentException if the name is blank or a timeout is negative
      */
     public ScheduleActivityAttributes {
         if (activityName == null || activityName.isBlank()) {
@@ -27,6 +48,9 @@ public record ScheduleActivityAttributes(String activityName, Long startToCloseT
         }
         if (startToCloseTimeoutMillis != null && startToCloseTimeoutMillis < 0) {
             throw new IllegalArgumentException("startToCloseTimeoutMillis must not be negative");
+        }
+        if (heartbeatTimeoutMillis != null && heartbeatTimeoutMillis < 0) {
+            throw new IllegalArgumentException("heartbeatTimeoutMillis must not be negative");
         }
     }
 }

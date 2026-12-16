@@ -56,6 +56,13 @@ public class ActivityCompletionEntity {
     @Column(name = "error")
     private String error;
 
+    /**
+     * Task token to echo when this stored result is republished. Null only for
+     * a row written before Phase 15; the engine discards a completion without one.
+     */
+    @Column(name = "task_token", length = 64)
+    private String taskToken;
+
     @Setter(AccessLevel.NONE)
     @Column(name = "completed_at", nullable = false, insertable = false, updatable = false)
     private Instant completedAt;

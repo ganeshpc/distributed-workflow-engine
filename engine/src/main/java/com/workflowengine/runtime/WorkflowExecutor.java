@@ -4,13 +4,21 @@ import com.workflowengine.api.StepStatus;
 import com.workflowengine.api.WorkflowStatus;
 import com.workflowengine.api.activity.ActivityCompletion;
 import com.workflowengine.api.activity.ActivityContext;
+import com.workflowengine.api.activity.ActivityTask;
+import com.workflowengine.api.matching.TaskQueueNames;
 import com.workflowengine.api.workflow.HistoryEvent;
 import com.workflowengine.api.workflow.HistoryEventType;
 import com.workflowengine.api.workflow.WorkflowCommand;
 import com.workflowengine.api.workflow.WorkflowTask;
 import com.workflowengine.api.workflow.WorkflowTaskCompletion;
+import com.workflowengine.domain.WorkflowDefinitionRegistry;
 import com.workflowengine.history.NewHistoryEvent;
 import com.workflowengine.history.WorkflowHistory;
+import com.workflowengine.matching.TaskAttemptEntity;
+import com.workflowengine.matching.TaskAttempts;
+import com.workflowengine.matching.TaskKind;
+import com.workflowengine.matching.TaskRouting;
+import com.workflowengine.matching.WorkflowStickyEntity;
 import com.workflowengine.persistence.WorkflowInstanceEntity;
 import com.workflowengine.persistence.WorkflowInstanceRepository;
 import com.workflowengine.persistence.WorkflowStepEntity;
@@ -46,10 +54,13 @@ import java.util.concurrent.ConcurrentHashMap;
  *   <li><strong>Workflow-task completion transaction</strong>
  *   ({@link #onWorkflowTaskCompleted}): discard a stale completion; otherwise
  *   match the commands with history through {@link CommandMatcher}. On a match,
- *   append {@code WORKFLOW_TASK_COMPLETED} and one event per new command, and
+ *   append {@code WORKFLOW_TASK_COMPLETED} and one event per new command,
+ *   including a {@code MARKER_RECORDED} in that same transaction, and
  *   schedule a follow-up workflow task when results arrived that the worker did
- *   not see. On a mismatch, append {@code WORKFLOW_TASK_FAILED} and a retry
- *   {@code WORKFLOW_TASK_SCHEDULED}, and nothing for the commands.</li>
+ *   not see. A marker does not change the projection. On a mismatch, or when
+ *   the worker reports {@code UNSUPPORTED_VERSION}, append
+ *   {@code WORKFLOW_TASK_FAILED} and a retry {@code WORKFLOW_TASK_SCHEDULED},
+ *   and nothing for the commands. The execution is not closed.</li>
  *   <li><strong>Activity-result transaction</strong> ({@link #onActivityResult}):
  *   append {@code ACTIVITY_COMPLETED} or {@code ACTIVITY_FAILED} and schedule a
  *   workflow task when none is outstanding. A result for an attempt that is no
@@ -82,6 +93,14 @@ import java.util.concurrent.ConcurrentHashMap;
  * was published but never answered times out and is rescheduled with the next
  * attempt.
  *
+ * <p>Since Phase 15 a completion is applied only when its task token names the
+ * outstanding attempt. {@link TaskAttempts} stores that token. A sticky worker
+ * is recorded when the completion names a sticky queue; the next workflow task
+ * is then published to that queue with only the new events. A sticky
+ * schedule-to-start timeout, or a cache-miss completion, publishes the same
+ * attempt to the normal queue with the full history and appends nothing.
+ * Tokens are not logged.
+ *
  * <p>Threads: {@link #run} on {@code workflow-*}; the {@code on*} methods on
  * Kafka listener threads; {@link #timeoutIfDue} on the scheduler. This class
  * must not depend on the worker module. Failure handling: {@link #run} logs an
@@ -102,21 +121,34 @@ public class WorkflowExecutor {
     /** Workflow-task failure cause when the worker reported that it could not decide. */
     public static final String WORKER_FAILURE = "WORKER_FAILURE";
 
+    /**
+     * Workflow-task failure cause when the recorded marker version is outside
+     * the range the worker's code supports. The detail is the worker's failure
+     * text, which starts with this token. The execution stays open and the task
+     * is retried, so a worker that supports the version can take it. The same
+     * code fails again. Same token as {@code UnsupportedWorkflowVersion.REASON}
+     * in the SDK; this module does not depend on the SDK.
+     */
+    public static final String UNSUPPORTED_VERSION = "UNSUPPORTED_VERSION";
+
     private final WorkflowInstanceRepository instances;
     private final TaskPublisher publisher;
     private final TransactionTemplate tx;
     private final EntityManager entityManager;
     private final WorkflowHistory history;
     private final LinkedExecutions linked;
+    private final TaskAttempts taskAttempts;
+    private final WorkflowDefinitionRegistry definitions;
     private final Clock clock;
 
     /**
-     * Workflow tasks this process has published, by execution: the
-     * {@code WORKFLOW_TASK_SCHEDULED} id last sent. Lets the periodic recovery
-     * pass skip a task that is already on the topic. Empty after a restart,
-     * which is what makes the first pass republish every outstanding task.
+     * Workflow task this process last published for an execution: the scheduled
+     * event id and the queue it was sent to. The periodic recovery pass skips
+     * that event. A later publish to a different queue (sticky fallback) is not
+     * skipped. Empty after a restart, which is what makes the first pass
+     * republish every outstanding task to the queue matching state now names.
      */
-    private final Map<UUID, Long> publishedWorkflowTasks = new ConcurrentHashMap<>();
+    private final Map<UUID, PublishedWorkflowTask> publishedWorkflowTasks = new ConcurrentHashMap<>();
 
     /**
      * Last republish time of each {@code RUNNING} activity attempt this process
@@ -140,7 +172,9 @@ public class WorkflowExecutor {
      * @param entityManager row lock on the instance
      * @param history appends events and applies them to the projection
      * @param linked admits a child or a continued run inside this class's transactions
-     * @param clock engine clock for activity and workflow-task deadlines
+     * @param taskAttempts tokens and sticky routes, used inside this class's transactions
+     * @param definitions activity task queue for a type, and the queue a new run starts on
+     * @param clock engine clock for activity, workflow-task, and sticky deadlines
      * @param republishAfterMs minimum spacing, in milliseconds, between two
      * republishes of the same activity attempt by this process; 0 or less means
      * every recovery pass may republish
@@ -152,6 +186,8 @@ public class WorkflowExecutor {
             EntityManager entityManager,
             WorkflowHistory history,
             LinkedExecutions linked,
+            TaskAttempts taskAttempts,
+            WorkflowDefinitionRegistry definitions,
             Clock clock,
             @Value("${workflow.dispatch.republish-after-ms:30000}") long republishAfterMs
     ) {
@@ -161,6 +197,8 @@ public class WorkflowExecutor {
         this.entityManager = entityManager;
         this.history = history;
         this.linked = linked;
+        this.taskAttempts = taskAttempts;
+        this.definitions = definitions;
         this.clock = clock;
         this.republishAfter = Duration.ofMillis(Math.max(republishAfterMs, 0));
     }
@@ -231,18 +269,42 @@ public class WorkflowExecutor {
         } catch (RuntimeException ex) {
             log.error("executor infrastructure failure workflowId={} reason=timeout", workflowId, ex);
         }
+        republishWorkflowTaskIfNeeded(workflowId);
+    }
+
+    /**
+     * Publishes the outstanding workflow task again when its route changed
+     * (sticky schedule-to-start expired) or this process has not published the
+     * current route. Appends nothing.
+     *
+     * <p>Called on the scheduler thread. A database or broker failure is logged
+     * and the next pass retries. Does not log the token.
+     *
+     * @param workflowId execution id
+     */
+    public void republishWorkflowTaskIfNeeded(UUID workflowId) {
+        try {
+            dispatchWorkflowTask(workflowId, true);
+        } catch (RuntimeException ex) {
+            log.error("executor infrastructure failure workflowId={} reason=sticky_republish", workflowId, ex);
+        }
     }
 
     /**
      * Whether this process already published the workflow task scheduled by
      * {@code scheduledEventId}.
      *
+     * <p>True for any queue. A publish to a different queue after sticky
+     * fallback is decided inside {@link #dispatchWorkflowTask}, which compares
+     * the queue as well.
+     *
      * @param workflowId execution id
      * @param scheduledEventId {@code WORKFLOW_TASK_SCHEDULED} id
-     * @return true when that exact task was published since this process started
+     * @return true when that event was published since this process started
      */
     public boolean workflowTaskPublished(UUID workflowId, long scheduledEventId) {
-        return Objects.equals(publishedWorkflowTasks.get(workflowId), scheduledEventId);
+        PublishedWorkflowTask published = publishedWorkflowTasks.get(workflowId);
+        return published != null && published.scheduledEventId() == scheduledEventId;
     }
 
     /**
@@ -263,6 +325,16 @@ public class WorkflowExecutor {
      * @return tasks to publish after commit; never null
      */
     private Dispatch applyWorkflowTaskCompletion(WorkflowTaskCompletion completion) {
+        TaskAttemptEntity attempt = taskAttempts.find(completion.taskToken()).orElse(null);
+        if (!workflowTokenMatches(attempt, completion)) {
+            log.info("workflow task result discarded workflowId={} eventId={} attempt={} reason=token",
+                    completion.workflowId(), completion.scheduledEventId(), completion.attempt());
+            return Dispatch.NONE;
+        }
+        if (completion.cacheMiss()) {
+            boolean redirected = taskAttempts.forceNormal(attempt);
+            return redirected ? tasks(completion.workflowId()) : Dispatch.NONE;
+        }
         LockedExecution locked = lockForDecision(completion.workflowId());
         if (locked == null) {
             return Dispatch.NONE;
@@ -280,7 +352,9 @@ public class WorkflowExecutor {
         Instant databaseNow = history.databaseNow();
 
         if (completion.failure() != null) {
-            return failWorkflowTask(instance, completion, WORKER_FAILURE, completion.failure(), databaseNow);
+            String cause = completion.failure().startsWith(UNSUPPORTED_VERSION)
+                    ? UNSUPPORTED_VERSION : WORKER_FAILURE;
+            return failWorkflowTask(instance, completion, cause, completion.failure(), databaseNow);
         }
         CommandMatcher.Outcome outcome = CommandMatcher.match(recorded, completion.commands());
         if (outcome instanceof CommandMatcher.Rejected rejected) {
@@ -297,7 +371,7 @@ public class WorkflowExecutor {
         history.append(instance,
                 NewHistoryEvent.workflowTaskCompleted(completion.scheduledEventId(), completion.attempt()),
                 databaseNow);
-        List<ActivityContext> activities = new ArrayList<>();
+        List<ActivityTask> activities = new ArrayList<>();
         List<UUID> publish = new ArrayList<>();
         for (int i = 0; i < newCommands.size(); i++) {
             WorkflowCommand command = newCommands.get(i);
@@ -307,7 +381,7 @@ public class WorkflowExecutor {
                     history.append(instance, NewHistoryEvent.activityScheduled(
                             name, command.scheduleActivity().startToCloseTimeoutMillis()), databaseNow);
                     WorkflowStepEntity step = stepNamed(instance, name);
-                    activities.add(contextFor(instance, step));
+                    activities.add(activityTaskFor(instance, step));
                     log.info("activity scheduled workflowId={} type={} step={} attempt={} status={} version={}",
                             instance.getId(), instance.getType(), name, step.getAttempt(),
                             instance.getStatus(), committedVersion(instance));
@@ -316,6 +390,8 @@ public class WorkflowExecutor {
                         NewHistoryEvent.workflowCompleted(command.completeWorkflow().resultJson()), databaseNow);
                 case FAIL_WORKFLOW -> history.append(instance,
                         NewHistoryEvent.workflowFailed(command.failWorkflow().error()), databaseNow);
+                case RECORD_MARKER -> history.append(instance, NewHistoryEvent.markerRecorded(
+                        command.recordMarker().changeId(), command.recordMarker().version()), databaseNow);
                 case START_CHILD_WORKFLOW -> publish.add(linked.startChild(
                         instance, command.startChild(), completion.scheduledEventId(), i, databaseNow));
                 case CONTINUE_AS_NEW -> publish.add(linked.continueAsNew(
@@ -325,7 +401,10 @@ public class WorkflowExecutor {
         boolean followUp = open(instance) && hasUnseenResults(recorded, completion.scheduledEventId());
         if (followUp) {
             history.append(instance, NewHistoryEvent.workflowTaskScheduled(1), databaseNow);
+            taskAttempts.mintWorkflow(instance);
             publish.add(instance.getId());
+        } else {
+            taskAttempts.consume(completion.taskToken());
         }
         if (!open(instance)) {
             UUID woken = linked.notifyParent(instance, locked.parent(), databaseNow);
@@ -333,6 +412,7 @@ public class WorkflowExecutor {
                 publish.add(woken);
             }
         }
+        rememberSticky(instance, completion);
         log.info("workflow task completed workflowId={} type={} eventId={} attempt={} newCommands={} status={} "
                         + "version={}",
                 instance.getId(), instance.getType(), completion.scheduledEventId(), completion.attempt(),
@@ -362,6 +442,8 @@ public class WorkflowExecutor {
         history.append(instance, NewHistoryEvent.workflowTaskFailed(
                 completion.scheduledEventId(), completion.attempt(), cause, detail), databaseNow);
         history.append(instance, NewHistoryEvent.workflowTaskScheduled(completion.attempt() + 1), databaseNow);
+        taskAttempts.mintWorkflow(instance);
+        rememberSticky(instance, completion);
         log.warn("workflow task failed workflowId={} type={} eventId={} attempt={} cause={} detail={} status={} "
                         + "version={}",
                 instance.getId(), instance.getType(), completion.scheduledEventId(), completion.attempt(),
@@ -376,12 +458,22 @@ public class WorkflowExecutor {
      * @return the workflow task to publish after commit, if one was scheduled
      */
     private Dispatch applyActivityResult(ActivityCompletion completion) {
+        TaskAttemptEntity attempt = taskAttempts.find(completion.taskToken()).orElse(null);
+        if (attempt == null || attempt.getKind() != TaskKind.ACTIVITY
+                || !attempt.getWorkflowInstanceId().equals(completion.workflowId())
+                || attempt.getAttempt() != completion.attempt()
+                || !Objects.equals(attempt.getActivityName(), completion.stepName())) {
+            log.info("activity result discarded workflowId={} step={} attempt={} reason=token",
+                    completion.workflowId(), completion.stepName(), completion.attempt());
+            return Dispatch.NONE;
+        }
         WorkflowInstanceEntity instance = lockOpen(completion.workflowId());
         if (instance == null) {
             return Dispatch.NONE;
         }
         WorkflowStepEntity step = stepNamed(instance, completion.stepName());
         if (step == null || step.getStatus() != StepStatus.RUNNING || step.getAttempt() != completion.attempt()) {
+            taskAttempts.consume(completion.taskToken());
             log.info("activity result discarded workflowId={} type={} step={} attempt={} status={} version={} "
                             + "reason=not_running",
                     instance.getId(), instance.getType(), completion.stepName(), completion.attempt(),
@@ -394,6 +486,7 @@ public class WorkflowExecutor {
                 : NewHistoryEvent.activityFailed(
                         step.getName(), step.getScheduledEventId(), completion.outputJson(), completion.error());
         history.append(instance, event, databaseNow);
+        taskAttempts.consume(completion.taskToken());
         boolean scheduled = scheduleWorkflowTaskIfIdle(instance, databaseNow);
         log.info("activity {} workflowId={} type={} step={} attempt={} status={} version={}",
                 completion.success() ? "completed" : "failed", instance.getId(), instance.getType(),
@@ -425,6 +518,7 @@ public class WorkflowExecutor {
         for (WorkflowStepEntity step : dueActivities) {
             history.append(instance, NewHistoryEvent.activityTimedOut(
                     step.getName(), step.getScheduledEventId(), TIMED_OUT_ERROR), databaseNow);
+            taskAttempts.consumeActivity(instance.getId(), step.getScheduledEventId(), step.getAttempt());
             log.info("activity timed out workflowId={} type={} step={} attempt={} status={} version={}",
                     instance.getId(), instance.getType(), step.getName(), step.getAttempt(),
                     instance.getStatus(), committedVersion(instance));
@@ -434,6 +528,7 @@ public class WorkflowExecutor {
             int attempt = instance.getWorkflowTaskAttempt();
             history.append(instance, NewHistoryEvent.workflowTaskTimedOut(scheduledEventId, attempt), databaseNow);
             history.append(instance, NewHistoryEvent.workflowTaskScheduled(attempt + 1), databaseNow);
+            taskAttempts.mintWorkflow(instance);
             log.warn("workflow task timed out workflowId={} type={} eventId={} attempt={} status={} version={}",
                     instance.getId(), instance.getType(), scheduledEventId, attempt,
                     instance.getStatus(), committedVersion(instance));
@@ -455,6 +550,7 @@ public class WorkflowExecutor {
             return false;
         }
         history.append(instance, NewHistoryEvent.workflowTaskScheduled(1), databaseNow);
+        taskAttempts.mintWorkflow(instance);
         return true;
     }
 
@@ -473,14 +569,15 @@ public class WorkflowExecutor {
             publishedWorkflowTasks.remove(workflowId);
             activityRepublishedAt.remove(workflowId);
         }
-        for (ActivityContext task : dispatch.activities()) {
+        for (ActivityTask task : dispatch.activities()) {
             try {
                 publisher.publishActivityTask(task);
-                log.info("activity task published workflowId={} type={} step={} attempt={} status=RUNNING",
-                        task.workflowId(), task.workflowType(), task.stepName(), task.attempt());
+                log.info("activity task published workflowId={} type={} step={} attempt={} queue={} status=RUNNING",
+                        task.context().workflowId(), task.context().workflowType(), task.context().stepName(),
+                        task.context().attempt(), task.taskQueue());
             } catch (RuntimeException ex) {
                 log.error("executor infrastructure failure workflowId={} step={} reason=activity_publish",
-                        workflowId, task.stepName(), ex);
+                        workflowId, task.context().stepName(), ex);
             }
         }
         for (UUID id : dispatch.workflowTasks()) {
@@ -506,9 +603,11 @@ public class WorkflowExecutor {
             return;
         }
         publisher.publishWorkflowTask(task);
-        publishedWorkflowTasks.put(workflowId, task.scheduledEventId());
-        log.info("workflow task published workflowId={} type={} eventId={} attempt={} historyLength={}",
-                workflowId, task.workflowType(), task.scheduledEventId(), task.attempt(), task.history().size());
+        publishedWorkflowTasks.put(workflowId, new PublishedWorkflowTask(task.scheduledEventId(), task.taskQueue()));
+        log.info("workflow task published workflowId={} type={} eventId={} attempt={} queue={} partial={} "
+                        + "historyLength={}",
+                workflowId, task.workflowType(), task.scheduledEventId(), task.attempt(), task.taskQueue(),
+                task.partialHistory(), task.history().size());
     }
 
     /**
@@ -521,21 +620,39 @@ public class WorkflowExecutor {
      * @return task to publish, or null
      */
     private WorkflowTask buildWorkflowTask(UUID workflowId, boolean skipIfPublished) {
-        WorkflowInstanceEntity instance = instances.findById(workflowId).orElse(null);
+        WorkflowInstanceEntity instance = entityManager.find(
+                WorkflowInstanceEntity.class, workflowId, LockModeType.PESSIMISTIC_WRITE);
         if (instance == null || !open(instance) || instance.getWorkflowTaskScheduledEventId() == null) {
             return null;
         }
         long scheduledEventId = instance.getWorkflowTaskScheduledEventId();
-        if (skipIfPublished && workflowTaskPublished(workflowId, scheduledEventId)) {
-            return null;
-        }
         Instant dispatchAt = instance.getWorkflowTaskDispatchAt();
         if (dispatchAt != null && dispatchAt.isAfter(clock.instant())) {
+            return null;
+        }
+        TaskAttemptEntity row = taskAttempts.routeOutstanding(instance, clock.instant());
+        PublishedWorkflowTask published = publishedWorkflowTasks.get(workflowId);
+        if (skipIfPublished && published != null
+                && published.scheduledEventId() == scheduledEventId
+                && published.queueName().equals(row.getQueueName())) {
             return null;
         }
         List<HistoryEvent> events = history.readApi(workflowId).stream()
                 .filter(event -> event.eventId() <= scheduledEventId)
                 .toList();
+        boolean partial = false;
+        if (row.getRouting() == TaskRouting.STICKY) {
+            WorkflowStickyEntity sticky = taskAttempts.sticky(instance.getId()).orElse(null);
+            List<HistoryEvent> slice = sticky == null ? List.of() : events.stream()
+                    .filter(event -> event.eventId() > sticky.getSeenEventId())
+                    .toList();
+            if (sticky != null && !slice.isEmpty() && slice.getLast().eventId() == scheduledEventId) {
+                events = slice;
+                partial = true;
+            } else {
+                taskAttempts.forceNormal(row);
+            }
+        }
         return new WorkflowTask(
                 instance.getId(),
                 instance.getType(),
@@ -543,7 +660,10 @@ public class WorkflowExecutor {
                 scheduledEventId,
                 instance.getWorkflowTaskAttempt(),
                 instance.getInputJson(),
-                events
+                events,
+                row.getToken(),
+                row.getQueueName(),
+                partial
         );
     }
 
@@ -555,30 +675,34 @@ public class WorkflowExecutor {
      * @param workflowId execution id
      */
     private void republishDueActivities(UUID workflowId) {
-        List<ActivityContext> due = tx.execute(status -> {
+        List<ActivityTask> due = tx.execute(status -> {
             WorkflowInstanceEntity instance = instances.findById(workflowId).orElse(null);
             if (instance == null || !open(instance)) {
-                return List.<ActivityContext>of();
+                return List.<ActivityTask>of();
             }
             Instant now = clock.instant();
             return instance.getSteps().stream()
                     .filter(step -> activityRepublishDue(step, now))
-                    .map(step -> contextFor(instance, step))
+                    .map(step -> activityTaskFor(instance, step))
                     .toList();
         });
+        if (due == null) {
+            return;
+        }
         Instant now = clock.instant();
         Map<String, Instant> republished = activityRepublishedAt.computeIfAbsent(
                 workflowId, id -> new ConcurrentHashMap<>());
-        for (ActivityContext task : due) {
-            String key = task.stepName() + ":" + task.attempt();
+        for (ActivityTask task : due) {
+            String key = task.context().stepName() + ":" + task.context().attempt();
             Instant last = republished.get(key);
             if (last != null && last.plus(republishAfter).isAfter(now)) {
                 continue;
             }
             publisher.publishActivityTask(task);
             republished.put(key, now);
-            log.info("activity task republish workflowId={} type={} step={} attempt={} status=RUNNING",
-                    task.workflowId(), task.workflowType(), task.stepName(), task.attempt());
+            log.info("activity task republish workflowId={} type={} step={} attempt={} queue={} status=RUNNING",
+                    task.context().workflowId(), task.context().workflowType(), task.context().stepName(),
+                    task.context().attempt(), task.taskQueue());
         }
     }
 
@@ -713,14 +837,16 @@ public class WorkflowExecutor {
 
     /**
      * Builds the activity task from the instance row so every activity sees the
-     * same workflow input.
+     * same workflow input, and attaches the attempt's token and queue.
      *
      * @param instance projection row
      * @param step {@code RUNNING} row
-     * @return context with null step input
+     * @return task to publish; the token is the one just minted or the one already stored
      */
-    private static ActivityContext contextFor(WorkflowInstanceEntity instance, WorkflowStepEntity step) {
-        return new ActivityContext(
+    private ActivityTask activityTaskFor(WorkflowInstanceEntity instance, WorkflowStepEntity step) {
+        String queue = activityQueue(instance);
+        TaskAttemptEntity row = taskAttempts.activityAttempt(instance, step, queue);
+        return new ActivityTask(row.getToken(), row.getQueueName(), new ActivityContext(
                 instance.getId(),
                 instance.getType(),
                 instance.getDefinitionVersion(),
@@ -728,7 +854,60 @@ public class WorkflowExecutor {
                 step.getAttempt(),
                 instance.getInputJson(),
                 null
-        );
+        ));
+    }
+
+    /**
+     * Activity task queue for the instance's workflow type.
+     *
+     * @param instance execution
+     * @return queue name from the definition
+     */
+    private String activityQueue(WorkflowInstanceEntity instance) {
+        return definitions.findByType(instance.getType())
+                .map(definition -> definition.activityTaskQueue())
+                .filter(TaskQueueNames::isValid)
+                .orElseThrow(() -> new IllegalStateException("no activity task queue for type " + instance.getType()));
+    }
+
+    /**
+     * Whether {@code attempt} is the workflow-task token the completion echoes.
+     *
+     * @param attempt row loaded by token; null when the token is unknown
+     * @param completion worker response
+     * @return true when kind, execution, event, and attempt all match
+     */
+    private static boolean workflowTokenMatches(TaskAttemptEntity attempt, WorkflowTaskCompletion completion) {
+        return attempt != null
+                && attempt.getKind() == TaskKind.WORKFLOW
+                && attempt.getWorkflowInstanceId().equals(completion.workflowId())
+                && attempt.getScheduledEventId() == completion.scheduledEventId()
+                && attempt.getAttempt() == completion.attempt();
+    }
+
+    /**
+     * Stores stickiness when the worker named a valid sticky queue.
+     *
+     * <p>The seen event is the scheduling event of the task just completed:
+     * that is the last event the worker was given. Events appended in this
+     * transaction come after it and travel on the next sticky task.
+     *
+     * @param instance execution the completion applied to
+     * @param completion worker response
+     */
+    private void rememberSticky(WorkflowInstanceEntity instance, WorkflowTaskCompletion completion) {
+        if (completion.stickyQueue() != null) {
+            taskAttempts.assignSticky(instance.getId(), completion.stickyQueue(), completion.scheduledEventId());
+        }
+    }
+
+    /**
+     * Last workflow task this process published for one execution.
+     *
+     * @param scheduledEventId scheduling event id
+     * @param queueName queue the record was sent to
+     */
+    private record PublishedWorkflowTask(long scheduledEventId, String queueName) {
     }
 
     /**
@@ -757,7 +936,7 @@ public class WorkflowExecutor {
      * @param workflowTasks executions whose outstanding workflow task should be published
      * @param closed whether {@code workflowId} passed to {@link #afterCommit} closed
      */
-    private record Dispatch(List<ActivityContext> activities, List<UUID> workflowTasks, boolean closed) {
+    private record Dispatch(List<ActivityTask> activities, List<UUID> workflowTasks, boolean closed) {
 
         /** Nothing to publish. */
         static final Dispatch NONE = new Dispatch(List.of(), List.of(), false);

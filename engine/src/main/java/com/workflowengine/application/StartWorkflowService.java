@@ -9,6 +9,7 @@ import com.workflowengine.history.WorkflowEventEntity;
 import com.workflowengine.history.WorkflowHistory;
 import com.workflowengine.domain.WorkflowDefinition;
 import com.workflowengine.domain.WorkflowDefinitionRegistry;
+import com.workflowengine.matching.TaskAttempts;
 import com.workflowengine.persistence.WorkflowInstanceEntity;
 import com.workflowengine.persistence.WorkflowInstanceRepository;
 import com.workflowengine.persistence.WorkflowStepEntity;
@@ -36,8 +37,9 @@ import java.util.UUID;
  * {@code current_step} null, and one {@code PENDING} step per forward activity of
  * the definition, and appends the first two history events:
  * {@code WORKFLOW_ADMITTED} (with the input) and {@code WORKFLOW_TASK_SCHEDULED}
- * (attempt 1). The instance row is inserted once, already carrying that
- * outstanding workflow task, so {@code version} stays 0. The returned snapshot is
+ * (attempt 1), and a task token for that first workflow task. The instance row
+ * is inserted once, already carrying that outstanding workflow task and its
+ * task queue, so {@code version} stays 0. The returned snapshot is
  * that admit aggregate. Callers must not reload it after submit. The worker's
  * decision code, not this class, decides what runs first.
  * Concurrent posts with the same key serialize on
@@ -61,6 +63,7 @@ public class StartWorkflowService {
     private final WorkflowDefinitionRegistry definitions;
     private final WorkflowDispatcher dispatcher;
     private final WorkflowHistory history;
+    private final TaskAttempts taskAttempts;
     private final TransactionTemplate transactionTemplate;
 
     /**
@@ -71,6 +74,7 @@ public class StartWorkflowService {
      * @param definitions type registry
      * @param dispatcher submit-once runner after the admit transaction
      * @param history prepares {@code WORKFLOW_ADMITTED} and the first {@code WORKFLOW_TASK_SCHEDULED}
+     * @param taskAttempts mints the token for that first workflow task in the admit transaction
      * @param transactionManager used only for admit insert
      */
     public StartWorkflowService(
@@ -78,12 +82,14 @@ public class StartWorkflowService {
             WorkflowDefinitionRegistry definitions,
             WorkflowDispatcher dispatcher,
             WorkflowHistory history,
+            TaskAttempts taskAttempts,
             PlatformTransactionManager transactionManager
     ) {
         this.instances = instances;
         this.definitions = definitions;
         this.dispatcher = dispatcher;
         this.history = history;
+        this.taskAttempts = taskAttempts;
         this.transactionTemplate = new TransactionTemplate(transactionManager);
     }
 
@@ -166,6 +172,7 @@ public class StartWorkflowService {
         instance.setStatus(WorkflowStatus.PENDING);
         instance.setInputJson(command.inputJson());
         instance.setIdempotencyKey(command.idempotencyKey());
+        instance.setTaskQueue(definition.workflowTaskQueue());
 
         List<StepDefinition> steps = definition.steps();
         for (int i = 0; i < steps.size(); i++) {
@@ -182,6 +189,7 @@ public class StartWorkflowService {
                 history.prepare(instance, NewHistoryEvent.workflowTaskScheduled(1), null));
         WorkflowInstanceEntity saved = instances.saveAndFlush(instance);
         history.persist(events);
+        taskAttempts.mintWorkflow(saved);
         return saved;
     }
 

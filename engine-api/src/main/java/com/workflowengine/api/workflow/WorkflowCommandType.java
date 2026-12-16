@@ -7,7 +7,8 @@ package com.workflowengine.api.workflow;
  * {@link WorkflowCommand} and exactly one command event in
  * {@link HistoryEventType}. A later phase adds a command by adding a constant
  * here, an attributes record, a field on {@link WorkflowCommand}, and its
- * history event. Phase 19 adds child start and continue-as-new. Immutable.
+ * history event. Phase 18 adds a version marker. Phase 19 adds child start
+ * and continue-as-new. Immutable.
  */
 public enum WorkflowCommandType {
 
@@ -28,6 +29,14 @@ public enum WorkflowCommandType {
      * {@link HistoryEventType#WORKFLOW_FAILED}. Must be the last command.
      */
     FAIL_WORKFLOW,
+
+    /**
+     * Record a version marker. Recorded as
+     * {@link HistoryEventType#MARKER_RECORDED}. Does not close the execution
+     * and does not schedule work. Phase 18 uses it so changed workflow code
+     * can take a new branch without rewriting events already stored.
+     */
+    RECORD_MARKER,
 
     /**
      * Start a child execution and wait for it. Recorded as

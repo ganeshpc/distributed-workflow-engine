@@ -11,6 +11,8 @@ import org.testcontainers.kafka.KafkaContainer;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * Starts a Testcontainers Kafka broker and the worker process for engine tests.
@@ -40,9 +42,10 @@ public final class KafkaWorkers {
      * Starts a worker against {@code kafka}.
      *
      * @param kafka running broker
+     * @param extraArgs additional Spring arguments, for example a sticky queue
      * @return worker context; closing it stops the worker database
      */
-    public static ConfigurableApplicationContext startWorker(KafkaContainer kafka) {
+    public static ConfigurableApplicationContext startWorker(KafkaContainer kafka, String... extraArgs) {
         PostgreSQLContainer postgres = new PostgreSQLContainer("postgres:16")
                 .waitingFor(new WaitAllStrategy()
                         .withStrategy(Wait.forLogMessage(
@@ -50,18 +53,22 @@ public final class KafkaWorkers {
                         .withStrategy(Wait.forListeningPort())
                         .withStartupTimeout(Duration.ofSeconds(60)));
         postgres.start();
+        List<String> args = new ArrayList<>(List.of(
+                "--spring.kafka.bootstrap-servers=" + kafka.getBootstrapServers(),
+                "--spring.profiles.active=test",
+                "--spring.kafka.consumer.group-id=workflow-worker-tasks",
+                "--workflow.worker.consumer-group=workflow-worker-tasks",
+                "--spring.flyway.locations=classpath:db/worker",
+                "--spring.datasource.url=" + postgres.getJdbcUrl(),
+                "--spring.datasource.username=" + postgres.getUsername(),
+                "--spring.datasource.password=" + postgres.getPassword()
+        ));
+        if (extraArgs != null) {
+            args.addAll(List.of(extraArgs));
+        }
         ConfigurableApplicationContext context = new SpringApplicationBuilder(WorkerApplication.class)
                 .web(WebApplicationType.NONE)
-                .run(
-                        "--spring.kafka.bootstrap-servers=" + kafka.getBootstrapServers(),
-                        "--spring.profiles.active=test",
-                        "--spring.kafka.consumer.group-id=workflow-worker-tasks",
-                        "--workflow.worker.consumer-group=workflow-worker-tasks",
-                        "--spring.flyway.locations=classpath:db/worker",
-                        "--spring.datasource.url=" + postgres.getJdbcUrl(),
-                        "--spring.datasource.username=" + postgres.getUsername(),
-                        "--spring.datasource.password=" + postgres.getPassword()
-                );
+                .run(args.toArray(String[]::new));
         context.addApplicationListener((ContextClosedEvent event) -> {
             Thread closer = new Thread(postgres::close, "worker-postgres-close");
             closer.setDaemon(true);

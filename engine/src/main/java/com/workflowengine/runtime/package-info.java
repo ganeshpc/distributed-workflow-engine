@@ -1,6 +1,7 @@
 /**
- * The engine side of the Phase 14 decision loop: append history, accept or
- * reject worker decisions, and publish tasks.
+ * The engine side of the Phase 14 decision loop, with Phase 15 task tokens
+ * and queue routing: append history, accept or reject worker decisions, and
+ * publish tasks on the queue's Kafka topic.
  *
  * <p>A <strong>workflow task</strong> asks a worker to replay the history and
  * return commands. An <strong>activity task</strong> asks a worker to run one

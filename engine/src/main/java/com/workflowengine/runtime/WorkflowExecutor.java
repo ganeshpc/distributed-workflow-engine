@@ -99,12 +99,12 @@ import java.util.concurrent.ConcurrentHashMap;
  *
  * <p><strong>Commit-before-publish</strong>: every transaction commits before
  * any task it scheduled is published, and no transaction waits for a worker.
- * Each transaction locks the instance row with {@code SELECT ... FOR UPDATE}
- * first, so one execution's history has one writer at a time, and each
+ * Each transaction fences the execution's stored shard (Phase 21, below) and
+ * then locks the instance row with {@code SELECT ... FOR UPDATE}, so one
+ * execution's history has one writer at a time, and each
  * appends at least one event, so JPA {@code @Version} increases by exactly one
  * per transaction. A discarded message appends nothing and does not change
- * {@code version}. Phase 21: each of those transactions fences the execution's
- * stored shard first. A child or a continued run keeps its parent's shard, so
+ * {@code version}. Phase 21: the shard fence runs before that instance lock. A child or a continued run keeps its parent's shard, so
  * the fence is not {@link ShardOwnership#shardOf} of the new id. A server that
  * does not hold that shard returns without appending.
  * {@link ShardNotOwnedException} rolls the transaction back and is not retried

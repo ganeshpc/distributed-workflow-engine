@@ -1,6 +1,7 @@
 /**
- * The engine side of the Phase 14 decision loop: append history, accept or
- * reject worker decisions, and publish tasks.
+ * The engine side of the Phase 14 decision loop, with Phase 15 task tokens
+ * and queue routing: append history, accept or reject worker decisions, and
+ * publish tasks on the queue's Kafka topic.
  *
  * <p>A <strong>workflow task</strong> asks a worker to replay the history and
  * return commands. An <strong>activity task</strong> asks a worker to run one
@@ -8,7 +9,10 @@
  * every transaction that appends history; {@link
  * com.workflowengine.runtime.CommandMatcher} decides whether commands match or
  * extend history (a mismatch is non-determinism and fails the workflow task
- * without appending any command).
+ * without appending any command). A version marker is a command in that same
+ * completion and does not change the projection. A child start is another
+ * command position and does not close the parent. {@code UNSUPPORTED_VERSION}
+ * fails the task and leaves the execution open.
  *
  * <p><strong>Commit-before-publish</strong> means each unit of work is its own
  * committed transaction, and tasks are published only after it commits. No

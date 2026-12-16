@@ -15,9 +15,14 @@ import java.util.List;
  * {@link OrderWorkflowImpl}. This type only checks the definition version and
  * asks {@link WorkflowRuntime} to replay that function. The runtime runs the
  * function on a workflow-sdk thread, not on the Kafka listener thread, and
- * returns every command the function issued. A worker failure from the
- * function is rethrown so {@link WorkflowTaskListener} reports it and the
- * engine retries the task without closing the execution.
+ * returns every command the function issued. {@link OrderChange} selects the
+ * class on this thread before replay; production selects
+ * {@link OrderWorkflowImpl}. The listener has already turned a sticky partial
+ * history into the cached prefix plus the new events, including any version
+ * marker in either part; this type replays that full list and does not read
+ * {@link StickyHistoryCache}. A worker failure from the function is rethrown so
+ * {@link WorkflowTaskListener} reports it and the engine retries the task
+ * without closing the execution.
  *
  * <p>Stateless Spring singleton. Concurrent tasks are safe. The replay itself
  * rejects a clock, randomness, and I/O inside the function.
@@ -60,7 +65,7 @@ public class OrderWorkflowDecider implements WorkflowDecider {
         if (task.definitionVersion() != VERSION) {
             throw new IllegalArgumentException("unsupported ORDER definition version " + task.definitionVersion());
         }
-        WorkflowRuntime.Decision decision = WorkflowRuntime.decide(OrderWorkflowImpl.class, task);
+        WorkflowRuntime.Decision decision = WorkflowRuntime.decide(OrderChange.implementation(), task);
         if (decision.failure() != null) {
             throw new IllegalStateException(decision.failure());
         }

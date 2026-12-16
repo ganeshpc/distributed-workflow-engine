@@ -9,13 +9,14 @@ package com.workflowengine.api.workflow;
  * and sent to workers inside {@link HistoryEvent}.
  *
  * <p>Three groups exist. Command events ({@link #ACTIVITY_SCHEDULED},
- * {@link #WORKFLOW_COMPLETED}, {@link #WORKFLOW_FAILED}, and since Phase 19
+ * {@link #MARKER_RECORDED}, {@link #WORKFLOW_COMPLETED},
+ * {@link #WORKFLOW_FAILED}, and since Phase 19
  * {@link #CHILD_WORKFLOW_STARTED} and {@link #WORKFLOW_CONTINUED_AS_NEW}) are
  * written only when the engine accepts a {@link WorkflowCommand};
- * non-determinism checks compare commands against exactly these. Workflow-task
- * events record the decision loop itself. External events
- * ({@link #ACTIVITY_COMPLETED}, {@link #ACTIVITY_FAILED},
- * {@link #ACTIVITY_TIMED_OUT}, and since Phase 19
+ * non-determinism checks compare commands against exactly these. A marker
+ * is a command and does not close the execution. Workflow-task events record
+ * the decision loop itself. External events ({@link #ACTIVITY_COMPLETED},
+ * {@link #ACTIVITY_FAILED}, {@link #ACTIVITY_TIMED_OUT}, and since Phase 19
  * {@link #CHILD_WORKFLOW_COMPLETED} and {@link #CHILD_WORKFLOW_FAILED}) record
  * something the workflow did not decide and therefore cause a new workflow task.
  *
@@ -30,8 +31,10 @@ public enum HistoryEventType {
     WORKFLOW_ADMITTED,
 
     /**
-     * A workflow task was scheduled with the given attempt. The event id is the
-     * workflow task's identity until Phase 15 adds task tokens.
+     * A workflow task was scheduled with the given attempt. History still
+     * identifies the task by this event id and the attempt. Phase 15 also
+     * binds a random task token to that attempt; the token is matching state,
+     * not a field of this event.
      */
     WORKFLOW_TASK_SCHEDULED,
 
@@ -44,8 +47,9 @@ public enum HistoryEventType {
     /**
      * The referenced workflow task failed: a command disagreed with recorded
      * history ({@code NON_DETERMINISTIC}), a new command was invalid
-     * ({@code BAD_COMMAND}), or the worker reported a failure
-     * ({@code WORKER_FAILURE}). None of its commands were appended.
+     * ({@code BAD_COMMAND}), the worker's code cannot handle the recorded
+     * marker version ({@code UNSUPPORTED_VERSION}), or the worker reported a
+     * failure ({@code WORKER_FAILURE}). None of its commands were appended.
      */
     WORKFLOW_TASK_FAILED,
 
@@ -92,6 +96,14 @@ public enum HistoryEventType {
      * completed.
      */
     WORKFLOW_FAILED,
+
+    /**
+     * Command event: workflow code recorded a version marker. The change id
+     * is {@link HistoryEvent#activityName()} and the chosen version is
+     * {@link HistoryEvent#attempt()}. The projection ignores it. It does not
+     * close the execution and does not schedule a workflow task by itself.
+     */
+    MARKER_RECORDED,
 
     /**
      * Command event: the parent started a child execution. {@code relatedWorkflowId}

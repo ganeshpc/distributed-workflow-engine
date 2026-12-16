@@ -18,6 +18,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
@@ -59,11 +60,14 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * <p>Real workflows are polled until the indexer catches up. Pagination and
  * rejected filters use committed rows. Testcontainers Postgres and Kafka.
  * Every call sends {@link com.workflowengine.support.TestCredentials#AUTHORIZATION}.
- * The list is not anonymous.
+ * The list is not anonymous. {@code @DirtiesContext} closes the engine context
+ * at the end of the class, while Kafka is still up. A cached context would
+ * otherwise close from the JVM shutdown hook after the broker is gone.
  */
 @SpringBootTest
 @AutoConfigureMockMvc
 @ActiveProfiles("test")
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @Testcontainers
 class VisibilityApiTest {
 

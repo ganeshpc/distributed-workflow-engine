@@ -221,6 +221,86 @@ class WorkflowTaskTest {
         assertThat(done.getSteps()).extracting(WorkflowStepEntity::getStatus).containsOnly(StepStatus.PENDING);
     }
 
+    /**
+     * A marker is appended in the workflow-task completion, so {@code version} rises by one.
+     * A later completion that omits the marker fails the task and leaves the execution open.
+     */
+    @Test
+    void markerIsAppendedWithTheTaskAndOmittingItFailsWithoutClosing() {
+        UUID id = admit();
+        assertThat(load(id).getVersion()).isZero();
+
+        executor.onWorkflowTaskCompleted(completion(id, 2, 1,
+                WorkflowCommand.recordMarker("order-notify-before-ship", 1),
+                schedule("CREATE_ORDER")));
+
+        WorkflowInstanceEntity running = load(id);
+        assertThat(running.getVersion()).isEqualTo(1);
+        assertThat(running.getStatus()).isEqualTo(WorkflowStatus.RUNNING);
+        List<WorkflowEventEntity> events = history.read(id);
+        assertThat(events).extracting(WorkflowEventEntity::getEventType).containsExactly(
+                HistoryEventType.WORKFLOW_ADMITTED,
+                HistoryEventType.WORKFLOW_TASK_SCHEDULED,
+                HistoryEventType.WORKFLOW_TASK_COMPLETED,
+                HistoryEventType.MARKER_RECORDED,
+                HistoryEventType.ACTIVITY_SCHEDULED);
+        WorkflowEventEntity marker = events.get(3);
+        assertThat(marker.getStepName()).isEqualTo("order-notify-before-ship");
+        assertThat(marker.getAttempt()).isEqualTo(1);
+        assertThat(marker.getStepStatus()).isNull();
+
+        executor.onActivityResult(activity(id, "CREATE_ORDER", 1, true, "{\"ok\":true}", null));
+        assertThat(load(id).getVersion()).isEqualTo(2);
+        assertThat(load(id).getStatus()).isEqualTo(WorkflowStatus.RUNNING);
+
+        executor.onWorkflowTaskCompleted(completion(id, 7, 1,
+                schedule("CREATE_ORDER"), schedule("RESERVE_INVENTORY")));
+
+        WorkflowInstanceEntity open = load(id);
+        assertThat(open.getStatus()).isEqualTo(WorkflowStatus.RUNNING);
+        assertThat(open.getVersion()).isEqualTo(3);
+        assertThat(open.getWorkflowTaskScheduledEventId()).isNotNull();
+        assertThat(open.getWorkflowTaskAttempt()).isEqualTo(2);
+        List<WorkflowEventEntity> after = history.read(id);
+        assertThat(after).extracting(WorkflowEventEntity::getEventType).containsExactly(
+                HistoryEventType.WORKFLOW_ADMITTED,
+                HistoryEventType.WORKFLOW_TASK_SCHEDULED,
+                HistoryEventType.WORKFLOW_TASK_COMPLETED,
+                HistoryEventType.MARKER_RECORDED,
+                HistoryEventType.ACTIVITY_SCHEDULED,
+                HistoryEventType.ACTIVITY_COMPLETED,
+                HistoryEventType.WORKFLOW_TASK_SCHEDULED,
+                HistoryEventType.WORKFLOW_TASK_FAILED,
+                HistoryEventType.WORKFLOW_TASK_SCHEDULED);
+        assertThat(after.get(7).getError()).isEqualTo(CommandMatcher.NON_DETERMINISTIC);
+        assertThat(after).extracting(WorkflowEventEntity::getEventType)
+                .doesNotContain(HistoryEventType.WORKFLOW_COMPLETED, HistoryEventType.WORKFLOW_FAILED);
+        assertThat(step(open, "RESERVE_INVENTORY").getStatus()).isEqualTo(StepStatus.PENDING);
+    }
+
+    /** A worker that cannot support the recorded version fails the task and leaves the execution open. */
+    @Test
+    void unsupportedVersionFailsTheWorkflowTaskWithoutClosing() {
+        UUID id = admit();
+
+        executor.onWorkflowTaskCompleted(new WorkflowTaskCompletion(id, 2, 1, List.of(),
+                "UNSUPPORTED_VERSION: changeId=order-notify-before-ship version=1 supported=[2,2]",
+                token(id, TaskKind.WORKFLOW, 2, 1), null, false));
+
+        WorkflowInstanceEntity open = load(id);
+        assertThat(open.getStatus()).isEqualTo(WorkflowStatus.PENDING);
+        assertThat(open.getWorkflowTaskScheduledEventId()).isNotNull();
+        assertThat(open.getWorkflowTaskAttempt()).isEqualTo(2);
+        List<WorkflowEventEntity> events = history.read(id);
+        assertThat(events.get(2).getEventType()).isEqualTo(HistoryEventType.WORKFLOW_TASK_FAILED);
+        assertThat(events.get(2).getError()).isEqualTo(WorkflowExecutor.UNSUPPORTED_VERSION);
+        assertThat(events.get(2).getDetail()).isEqualTo(
+                "UNSUPPORTED_VERSION: changeId=order-notify-before-ship version=1 supported=[2,2]");
+        assertThat(events).extracting(WorkflowEventEntity::getEventType)
+                .doesNotContain(HistoryEventType.WORKFLOW_FAILED, HistoryEventType.WORKFLOW_COMPLETED,
+                        HistoryEventType.MARKER_RECORDED);
+    }
+
     /** A result that arrives while a workflow task is outstanding gets a follow-up task after it completes. */
     @Test
     void resultTheWorkerDidNotSeeSchedulesAFollowUpTask() {

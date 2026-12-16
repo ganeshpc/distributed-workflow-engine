@@ -43,7 +43,11 @@ final class WorkflowResponses {
                 snapshot.error(),
                 snapshot.createdAt(),
                 snapshot.updatedAt(),
-                steps
+                steps,
+                snapshot.parentWorkflowId(),
+                snapshot.lineageId(),
+                snapshot.continuedFromWorkflowId(),
+                snapshot.continuedWorkflowId()
         );
     }
 

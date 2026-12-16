@@ -37,4 +37,15 @@ public interface WorkflowTimerRepository extends JpaRepository<WorkflowTimerEnti
             UUID workflowInstanceId,
             long startedEventId
     );
+
+    /**
+     * Every unfired timer on one run.
+     *
+     * <p>Continue-as-new deletes these without appending {@code TIMER_FIRED}.
+     * The new run does not inherit them.
+     *
+     * @param workflowInstanceId execution id
+     * @return unfired timers; never null
+     */
+    List<WorkflowTimerEntity> findByWorkflowInstanceId(UUID workflowInstanceId);
 }

@@ -14,7 +14,7 @@ spring:
   kafka:
     bootstrap-servers: localhost:9092
     consumer:
-      group-id: workflow-engine-results
+      group-id: workflow-engine-${workflow.shard.owner-id}
       auto-offset-reset: earliest
       key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
       value-deserializer: org.springframework.kafka.support.serializer.ErrorHandlingDeserializer
@@ -33,6 +33,11 @@ management:
         include: health
 
 workflow:
+  shard:
+    count: 16
+    owner-id: ${random.uuid}
+    lease-ms: 30000
+    renew-interval-ms: 10000
   recovery:
     enabled: true
     interval-ms: 2000
@@ -44,13 +49,13 @@ workflow:
     results-topic: activity.results
     workflow-task-topic-prefix: workflow.tasks.
     workflow-task-results-topic: workflow.task.results
-    workflow-task-results-group: workflow-engine-workflow-task-results
+    workflow-task-results-group: workflow-engine-workflow-tasks-${workflow.shard.owner-id}
     query-topic-prefix: workflow.queries.
     query-results-topic: workflow.query.results
-    query-results-group: workflow-engine-query-results
+    query-results-group: workflow-engine-query-results-${workflow.shard.owner-id}
     heartbeat-topic: activity.heartbeats
     heartbeat-results-topic: activity.heartbeat.results
-    heartbeat-group: workflow-engine-heartbeats
+    heartbeat-group: workflow-engine-heartbeats-${workflow.shard.owner-id}
     republish-after-ms: 30000
   matching:
     sticky-schedule-to-start-ms: 5000

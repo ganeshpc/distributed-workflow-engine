@@ -105,6 +105,15 @@ public class WorkflowInstanceEntity {
     private String idempotencyKey;
 
     /**
+     * Shard this execution lives on, stored at admission and never updated.
+     * Phase 21. An HTTP start stores {@code floorMod(id.hashCode(), shardCount)}.
+     * A child or a continue-as-new run copies its parent's shard instead, so
+     * one lease fences both rows. Only the server that holds this shard may append.
+     */
+    @Column(name = "shard_id", nullable = false)
+    private int shardId;
+
+    /**
      * Optimistic lock. The only incrementer. Do not also write
      * {@code version = version + 1} in SQL.
      */

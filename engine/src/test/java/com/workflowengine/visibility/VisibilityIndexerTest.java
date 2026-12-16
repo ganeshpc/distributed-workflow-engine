@@ -260,6 +260,7 @@ class VisibilityIndexerTest {
         VisibilityTaskEntity task = new VisibilityTaskEntity();
         task.setId(UUID.randomUUID());
         task.setWorkflowId(workflowId);
+        task.setShardId(0);
         task.setEventId(eventId);
         task.setWorkflowType("ORDER");
         task.setStatus(status);
@@ -280,8 +281,8 @@ class VisibilityIndexerTest {
     ) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement("""
                 INSERT INTO visibility_task
-                    (id, workflow_id, event_id, workflow_type, status, start_time, close_time)
-                VALUES (?, ?, ?, 'ORDER', ?, ?, ?)
+                    (id, workflow_id, event_id, workflow_type, status, start_time, close_time, shard_id)
+                VALUES (?, ?, ?, 'ORDER', ?, ?, ?, 0)
                 """)) {
             statement.setObject(1, id);
             statement.setObject(2, workflowId);

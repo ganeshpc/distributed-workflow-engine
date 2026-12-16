@@ -25,12 +25,17 @@
  * com.workflowengine.runtime.TimeoutPoller} times out a due activity attempt
  * ({@code TIMED_OUT}) and a due workflow task (rescheduled with the next
  * attempt). {@link com.workflowengine.runtime.TimerPoller} is a different
- * pass: it fires durable timers from {@code workflow_timer}.
- * {@code FAILED}, {@code COMPLETED}, {@code COMPENSATED}, and
- * {@code CONTINUED_AS_NEW} stay terminal. A query waits on
- * {@link com.workflowengine.runtime.QueryDispatcher} and appends nothing.
- * Phase 19 admits a child run or the next continue-as-new run in the same
- * transaction as the parent's command. Continue-as-new drops unfired timers
- * and does not copy signals onto the new run.
+ * pass: it fires durable timers from {@code workflow_timer}, and only for a
+ * shard this process serves. {@code FAILED}, {@code COMPLETED},
+ * {@code COMPENSATED}, {@code CONTINUED_AS_NEW}, {@code CANCELED}, and
+ * {@code TERMINATED} stay terminal. A query waits on
+ * {@link com.workflowengine.runtime.QueryDispatcher} and appends nothing, on
+ * any server. Phase 19 admits a child run or the next continue-as-new run in
+ * the same transaction as the parent's command, on the parent's shard.
+ * Continue-as-new drops unfired timers and does not copy signals onto the new
+ * run. Phase 23 cancel, terminate, heartbeat recording, heartbeat timeout, and
+ * promotion of a waiting activity retry use that same shard. Phase 21: those
+ * writes, including task-token minting and sticky fallback, run only for a
+ * shard {@link com.workflowengine.shard.ShardOwnership} currently holds.
  */
 package com.workflowengine.runtime;

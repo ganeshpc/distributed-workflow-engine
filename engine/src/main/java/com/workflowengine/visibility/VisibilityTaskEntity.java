@@ -49,6 +49,13 @@ public class VisibilityTaskEntity {
     private UUID workflowId;
 
     /**
+     * Shard copied from the instance after the append transaction's fence.
+     * Each server's indexer selects only shards it holds.
+     */
+    @Column(name = "shard_id", nullable = false)
+    private int shardId;
+
+    /**
      * {@code workflow_instance.last_event_id} after the append transaction.
      * The indexer applies the row only when this is greater than the stored value.
      */

@@ -16,7 +16,8 @@ import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
  * startup fails when {@code workflow.auth.api-keys} is empty.
  *
  * <p>Entity and repository scans stay on {@code com.workflowengine.persistence},
- * {@code com.workflowengine.history}, {@code com.workflowengine.shard}
+ * {@code com.workflowengine.history}, {@code com.workflowengine.matching},
+ * {@code com.workflowengine.timer}, {@code com.workflowengine.shard}
  * (the Phase 21 lease), and {@code com.workflowengine.visibility}
  * (the Phase 20 list index). The worker jar is on the engine
  * test classpath and owns {@code activity_completion} in a different database.
@@ -32,21 +33,27 @@ import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
         "com.workflowengine.definition",
         "com.workflowengine.domain",
         "com.workflowengine.history",
+        "com.workflowengine.matching",
         "com.workflowengine.persistence",
         "com.workflowengine.runtime",
         "com.workflowengine.shard",
+        "com.workflowengine.timer",
         "com.workflowengine.visibility",
         "com.workflowengine.web"
 })
 @EntityScan({
         "com.workflowengine.persistence",
         "com.workflowengine.history",
+        "com.workflowengine.matching",
         "com.workflowengine.shard",
+        "com.workflowengine.timer",
         "com.workflowengine.visibility"
 })
 @EnableJpaRepositories({
         "com.workflowengine.persistence",
         "com.workflowengine.history",
+        "com.workflowengine.matching",
+        "com.workflowengine.timer",
         "com.workflowengine.visibility"
 })
 public class WorkflowEngineApplication {

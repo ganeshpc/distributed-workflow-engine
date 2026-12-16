@@ -26,12 +26,16 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  *
  * <p>Flyway applies the engine migrations as {@code workflow_migrator}.
  * {@code workflow_runtime} then fails {@code CREATE TABLE}. Tables from
- * {@code V12} ({@code visibility_task}, {@code workflow_visibility}) and
- * {@code V13} ({@code shard_lease}) are writable, because
+ * {@code V7} ({@code task_attempt}, {@code workflow_sticky}), {@code V9}
+ * ({@code workflow_timer}), {@code V12} ({@code visibility_task},
+ * {@code workflow_visibility}), {@code V13} ({@code shard_lease}), and
+ * {@code V15} ({@code activity_retry}) are writable, and so are the child
+ * and continue-as-new columns from {@code V11}, because
  * {@code ALTER DEFAULT PRIVILEGES FOR ROLE} the migrator was applied before
  * Flyway created them. A table created by the migrator after migrate (a
  * stand-in for a later phase) is writable for the same reason. The container
  * superuser only bootstraps the roles. Neither application role is a superuser.
+ * Flyway's current version is 15.
  */
 @Testcontainers
 class RuntimeRolePrivilegeTest {
@@ -67,13 +71,17 @@ class RuntimeRolePrivilegeTest {
                 .locations("classpath:db/migration")
                 .load();
         flyway.migrate();
-        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("14");
+        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("15");
 
         try (Connection admin = connect(postgres.getUsername(), postgres.getPassword())) {
             assertThat(owner(admin, "workflow_instance")).isEqualTo(MIGRATOR);
+            assertThat(owner(admin, "task_attempt")).isEqualTo(MIGRATOR);
+            assertThat(owner(admin, "workflow_sticky")).isEqualTo(MIGRATOR);
+            assertThat(owner(admin, "workflow_timer")).isEqualTo(MIGRATOR);
             assertThat(owner(admin, "visibility_task")).isEqualTo(MIGRATOR);
             assertThat(owner(admin, "workflow_visibility")).isEqualTo(MIGRATOR);
             assertThat(owner(admin, "shard_lease")).isEqualTo(MIGRATOR);
+            assertThat(owner(admin, "activity_retry")).isEqualTo(MIGRATOR);
             assertThat(roleFlag(admin, MIGRATOR, "rolsuper")).isFalse();
             assertThat(roleFlag(admin, RUNTIME, "rolsuper")).isFalse();
         }
@@ -125,6 +133,95 @@ class RuntimeRolePrivilegeTest {
                     """);
             assertThat(count(runtime, "visibility_task")).isZero();
             assertThat(count(runtime, "workflow_visibility")).isZero();
+
+            execute(runtime, """
+                    INSERT INTO workflow_instance (
+                        id, type, definition_version, status, input_json, idempotency_key,
+                        task_queue, lineage_id, shard_id)
+                    VALUES (
+                        '00000000-0000-0000-0000-000000000010',
+                        'ORDER', 1, 'PENDING', '{}', 'privilege-order',
+                        'order-workflows',
+                        '00000000-0000-0000-0000-000000000010',
+                        0)
+                    """);
+            execute(runtime, """
+                    UPDATE workflow_instance
+                    SET parent_workflow_id = '00000000-0000-0000-0000-000000000010',
+                        continued_from_workflow_id = '00000000-0000-0000-0000-000000000010',
+                        continued_workflow_id = '00000000-0000-0000-0000-000000000010',
+                        cancel_requested = TRUE
+                    WHERE id = '00000000-0000-0000-0000-000000000010'
+                    """);
+            execute(runtime, """
+                    INSERT INTO workflow_step (id, workflow_instance_id, name, position, status)
+                    VALUES (
+                        '00000000-0000-0000-0000-000000000011',
+                        '00000000-0000-0000-0000-000000000010',
+                        'CREATE_ORDER', 0, 'RUNNING')
+                    """);
+            execute(runtime, """
+                    UPDATE workflow_step
+                    SET heartbeat_deadline_at = now()
+                    WHERE id = '00000000-0000-0000-0000-000000000011'
+                    """);
+            execute(runtime, """
+                    INSERT INTO task_attempt (
+                        token, kind, queue_name, normal_queue, workflow_instance_id,
+                        scheduled_event_id, attempt, routing)
+                    VALUES (
+                        'privilege-token', 'WORKFLOW', 'order-workflows', 'order-workflows',
+                        '00000000-0000-0000-0000-000000000010', 1, 1, 'PENDING')
+                    """);
+            execute(runtime, """
+                    UPDATE task_attempt SET routing = 'NORMAL' WHERE token = 'privilege-token'
+                    """);
+            execute(runtime, """
+                    INSERT INTO workflow_sticky (
+                        workflow_instance_id, sticky_queue, seen_event_id, schedule_to_start_ms)
+                    VALUES (
+                        '00000000-0000-0000-0000-000000000010', 'sticky-worker-1', 1, 5000)
+                    """);
+            execute(runtime, """
+                    UPDATE workflow_sticky SET seen_event_id = 2
+                    WHERE workflow_instance_id = '00000000-0000-0000-0000-000000000010'
+                    """);
+            execute(runtime, """
+                    INSERT INTO workflow_timer (
+                        workflow_instance_id, started_event_id, timer_id, fire_at)
+                    VALUES (
+                        '00000000-0000-0000-0000-000000000010', 1, 'sleep', now())
+                    """);
+            execute(runtime, """
+                    UPDATE workflow_timer SET timer_id = 'sleep-2'
+                    WHERE workflow_instance_id = '00000000-0000-0000-0000-000000000010'
+                    """);
+            execute(runtime, """
+                    INSERT INTO activity_retry (
+                        workflow_instance_id, scheduled_event_id, activity_name, attempt, phase,
+                        initial_interval_ms, backoff_coefficient, maximum_interval_ms,
+                        maximum_attempts, non_retryable_types, started_at)
+                    VALUES (
+                        '00000000-0000-0000-0000-000000000010', 2, 'CREATE_ORDER', 1, 'WAITING',
+                        1000, 2.0, 60000, 3, '', now())
+                    """);
+            execute(runtime, """
+                    UPDATE activity_retry SET phase = 'IN_FLIGHT'
+                    WHERE workflow_instance_id = '00000000-0000-0000-0000-000000000010'
+                    """);
+            assertThat(count(runtime, "task_attempt")).isEqualTo(1);
+            assertThat(count(runtime, "workflow_sticky")).isEqualTo(1);
+            assertThat(count(runtime, "workflow_timer")).isEqualTo(1);
+            assertThat(count(runtime, "activity_retry")).isEqualTo(1);
+            execute(runtime, "DELETE FROM activity_retry");
+            execute(runtime, "DELETE FROM workflow_timer");
+            execute(runtime, "DELETE FROM workflow_sticky");
+            execute(runtime, "DELETE FROM task_attempt");
+            execute(runtime, "DELETE FROM workflow_step");
+            execute(runtime, "DELETE FROM workflow_instance");
+            assertThat(count(runtime, "task_attempt")).isZero();
+            assertThat(count(runtime, "workflow_timer")).isZero();
+            assertThat(count(runtime, "activity_retry")).isZero();
         }
 
         try (Connection migrator = connect(MIGRATOR, MIGRATOR_PASSWORD)) {

@@ -68,7 +68,11 @@ public class WorkflowStepEntity {
     @Column(name = "status", nullable = false, length = 32)
     private StepStatus status;
 
-    /** Set to 1 when {@code ACTIVITY_SCHEDULED} is applied; 0 while {@code PENDING}. */
+    /**
+     * Set to 1 when {@code ACTIVITY_SCHEDULED} is applied. Phase 23 raises it
+     * when a retry attempt is promoted, without a history event. The final
+     * outcome event copies this value. 0 while {@code PENDING}.
+     */
     @Column(name = "attempt", nullable = false)
     private int attempt;
 
@@ -105,9 +109,21 @@ public class WorkflowStepEntity {
      * Engine-clock end of the current attempt: schedule time plus the
      * command's start-to-close timeout. Null means no timeout. The timeout
      * poller records {@code ACTIVITY_TIMED_OUT} when this instant is due.
+     * Phase 23 clears it while a retry is waiting and sets it again when the
+     * next attempt is promoted. That update is matching state, not a new event.
      */
     @Column(name = "deadline_at")
     private Instant deadlineAt;
+
+    /**
+     * Engine-clock instant by which the current attempt must heartbeat.
+     * Null means this attempt has no heartbeat timeout. Phase 23 matching
+     * state: set when the activity is scheduled or promoted, and moved when
+     * a heartbeat is stored. A missed deadline fails the attempt with
+     * {@code HEARTBEAT_TIMEOUT}. Not a history event.
+     */
+    @Column(name = "heartbeat_deadline_at")
+    private Instant heartbeatDeadlineAt;
 
     /**
      * Id of the {@code ACTIVITY_SCHEDULED} event that started the current

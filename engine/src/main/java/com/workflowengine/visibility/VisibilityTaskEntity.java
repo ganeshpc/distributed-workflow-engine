@@ -29,7 +29,8 @@ import java.util.UUID;
  * consume the whole pass. Not thread-safe; one persistence context.
  *
  * <p>No idempotency key and no input or output payload. {@code taskQueue} is
- * null until Phase 15. Lombok generates the accessors and the no-arg constructor.
+ * copied from the instance. {@code parentWorkflowId} is set when the run is a
+ * child. Lombok generates the accessors and the no-arg constructor.
  */
 @Getter
 @Setter
@@ -78,9 +79,13 @@ public class VisibilityTaskEntity {
     @Column(name = "close_time")
     private Instant closeTime;
 
-    /** Task queue name, or null. Phase 15 fills this; this phase always writes null. */
+    /** Workflow task queue copied from the instance, or null when it has none. */
     @Column(name = "task_queue", length = 255)
     private String taskQueue;
+
+    /** Parent run when this execution is a child; otherwise null. */
+    @Column(name = "parent_workflow_id")
+    private UUID parentWorkflowId;
 
     /**
      * Earliest time the indexer may lock this row. {@link Instant#EPOCH} means due.

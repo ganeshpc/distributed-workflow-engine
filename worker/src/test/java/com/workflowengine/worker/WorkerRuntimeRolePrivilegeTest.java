@@ -26,9 +26,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * The worker runtime role can change its own rows and cannot run DDL.
  *
  * <p>Flyway applies {@code classpath:db/worker} as {@code worker_migrator}.
- * {@code worker_runtime} then fails {@code CREATE TABLE}. A table the migrator
- * creates afterwards is writable, which is the default-privilege rule for a
- * later worker migration. The container superuser only bootstraps the roles.
+ * The current version is 3: {@code V1} creates {@code activity_completion},
+ * {@code V2} adds {@code task_token}, and {@code V3} adds {@code error_type}.
+ * {@code worker_runtime} then fails {@code CREATE TABLE} and can insert a
+ * completion and update those columns. A table the migrator creates afterwards
+ * is writable, which is the default-privilege rule for a later worker migration.
+ * The container superuser only bootstraps the roles.
  */
 @Testcontainers
 class WorkerRuntimeRolePrivilegeTest {
@@ -66,7 +69,7 @@ class WorkerRuntimeRolePrivilegeTest {
                 .locations("classpath:db/worker")
                 .load();
         flyway.migrate();
-        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("1");
+        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("3");
 
         try (Connection admin = connect(postgres.getUsername(), postgres.getPassword())) {
             assertThat(owner(admin, "activity_completion")).isEqualTo(MIGRATOR);
@@ -77,8 +80,14 @@ class WorkerRuntimeRolePrivilegeTest {
             assertDenied(runtime, "CREATE TABLE phase22_should_fail (id int)");
             assertDenied(runtime, "DROP TABLE activity_completion");
             execute(runtime, """
-                    INSERT INTO activity_completion (workflow_id, step_name, attempt, success, output_json, error)
-                    VALUES ('%s', 'CREATE_ORDER', 1, true, NULL, NULL)
+                    INSERT INTO activity_completion (
+                        workflow_id, step_name, attempt, success, output_json, error, task_token, error_type)
+                    VALUES ('%s', 'CREATE_ORDER', 1, false, NULL, 'forced', 'token-1', 'RETRYABLE')
+                    """.formatted(workflowId));
+            execute(runtime, """
+                    UPDATE activity_completion
+                    SET task_token = 'token-2', error_type = 'NON_RETRYABLE'
+                    WHERE workflow_id = '%s'
                     """.formatted(workflowId));
             assertThat(count(runtime, "activity_completion")).isEqualTo(1);
         }

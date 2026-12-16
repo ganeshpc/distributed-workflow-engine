@@ -11,7 +11,9 @@ import com.workflowengine.persistence.WorkflowInstanceEntity;
 import com.workflowengine.persistence.WorkflowInstanceRepository;
 import com.workflowengine.support.AdjustableClock;
 import com.workflowengine.support.KafkaWorkers;
+import com.workflowengine.support.TestCredentials;
 import com.workflowengine.support.WorkflowAwait;
+import com.workflowengine.web.ApiKeyAuthFilter;
 import com.workflowengine.timer.WorkflowTimerEntity;
 import com.workflowengine.timer.WorkflowTimerRepository;
 import com.workflowengine.worker.workflow.TimerSignalWorkflow;
@@ -51,7 +53,10 @@ import static org.springframework.test.web.servlet.setup.MockMvcBuilders.webAppC
  * sent during a workflow task is observed later, and a query appends nothing.
  *
  * <p>Uses Testcontainers Postgres and Kafka. Does not sleep for the timer's
- * fire time. {@code ORDER} is not started here.
+ * fire time. {@code ORDER} is not started here. MockMvc includes
+ * {@link com.workflowengine.web.ApiKeyAuthFilter} and sends
+ * {@link com.workflowengine.support.TestCredentials}, because signal and query
+ * are {@code /api/v1} routes.
  */
 class TimerSignalQueryTest {
 
@@ -330,7 +335,10 @@ class TimerSignalQueryTest {
     }
 
     private static MockMvc mock(ConfigurableApplicationContext context) {
-        return webAppContextSetup((WebApplicationContext) context).build();
+        return webAppContextSetup((WebApplicationContext) context)
+                .addFilters(context.getBean(ApiKeyAuthFilter.class))
+                .defaultRequest(post("/").header("Authorization", TestCredentials.AUTHORIZATION))
+                .build();
     }
 
     private static void pause() {

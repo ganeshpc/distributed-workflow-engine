@@ -24,11 +24,13 @@ import java.nio.charset.StandardCharsets;
  *
  * <p>If {@code Content-Length} is present and too large, responds 413 without
  * reading. If it is absent, counts bytes and throws
- * {@link PayloadTooLargeException} at 65536 + 1. Runs at highest precedence
- * on the request thread. Not a Tomcat multipart setting.
+ * {@link PayloadTooLargeException} at 65536 + 1. Runs on the request thread
+ * immediately after {@link ApiKeyAuthFilter}, so a caller without a credential
+ * is rejected with 401 before this filter reads the body. Not a Tomcat
+ * multipart setting.
  */
 @Component
-@Order(Ordered.HIGHEST_PRECEDENCE)
+@Order(Ordered.HIGHEST_PRECEDENCE + 1)
 public class BodySizeFilter extends OncePerRequestFilter {
 
     /** Maximum accepted body size in bytes (64 KiB). */

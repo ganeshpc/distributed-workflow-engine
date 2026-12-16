@@ -51,8 +51,10 @@ import java.util.UUID;
  * {@code GET /api/v1/workflows} reads the visibility index and can lag that point read.
  * Cancel and terminate append only when this process holds the execution's shard.
  *
- * <p>Request-thread singleton. Validation failures become 400; missing ids
- * 404. Executor leftovers remain 200 on GET by id.
+ * <p>Request-thread singleton. {@link ApiKeyAuthFilter} has already rejected a
+ * missing credential with 401, including {@code GET /api/v1/workflows}.
+ * Validation failures become 400; missing ids 404. Executor leftovers remain
+ * 200 on GET by id.
  */
 @RestController
 @RequiredArgsConstructor
@@ -101,6 +103,7 @@ public class WorkflowController {
                     content = @Content(schema = @Schema(implementation = WorkflowResponse.class))
             ),
             @ApiResponse(responseCode = "400", description = "Unknown type, missing key, or invalid input"),
+            @ApiResponse(responseCode = "401", description = "Missing or unknown bearer token"),
             @ApiResponse(responseCode = "413", description = "Body larger than 64 KB"),
             @ApiResponse(responseCode = "503", description = "Database unreachable, or this process holds no shard for a new key")
     })
@@ -143,7 +146,8 @@ public class WorkflowController {
                     description = "One page of the index",
                     content = @Content(schema = @Schema(implementation = WorkflowListResponse.class))
             ),
-            @ApiResponse(responseCode = "400", description = "Bad filter or nextPageToken")
+            @ApiResponse(responseCode = "400", description = "Bad filter or nextPageToken"),
+            @ApiResponse(responseCode = "401", description = "Missing or unknown bearer token")
     })
     public WorkflowListResponse list(
             @Parameter(description = "Exact workflow type")
@@ -183,6 +187,7 @@ public class WorkflowController {
                     description = "Current snapshot",
                     content = @Content(schema = @Schema(implementation = WorkflowResponse.class))
             ),
+            @ApiResponse(responseCode = "401", description = "Missing or unknown bearer token"),
             @ApiResponse(responseCode = "404", description = "Unknown id")
     })
     public WorkflowResponse get(

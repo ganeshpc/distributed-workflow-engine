@@ -824,7 +824,7 @@ public final class OrderWorkflowDefinition implements WorkflowDefinition {
 }
 ```
 
-`position` is the index in this list (`0..4`). Unknown `type` on POST is HTTP 400. The snippet above is the Phase 1 shape. The live `OrderWorkflowDefinition` pairs each forward name with `COMPENSATE_<name>`, returns `order-workflows` and `order-activities`, and still reports `version()` 1. The default profile registers `ORDER`. `TIMER_SIGNAL`, `PARENT_CHILD`, `CHILD_ECHO`, `CONTINUE_RUN`, `SIGNAL_CONTINUE`, and `TIMER_CONTINUE` are registered only when `spring.profiles.active` includes `test`.
+`position` is the index in this list (`0..4`). Unknown `type` on POST is HTTP 400. The snippet above is the Phase 1 shape. The live `OrderWorkflowDefinition` pairs each forward name with `COMPENSATE_<name>`, returns `order-workflows` and `order-activities`, and still reports `version()` 1. The default profile registers `ORDER`. `TIMER_SIGNAL`, `PARENT_CHILD`, `CHILD_ECHO`, `CONTINUE_RUN`, `SIGNAL_CONTINUE`, `TIMER_CONTINUE`, and `HOLD_CONTINUE` are registered only when `spring.profiles.active` includes `test`.
 
 ### Critical interfaces (historical shape; the types exist)
 
@@ -1362,7 +1362,7 @@ The transaction appends `WORKFLOW_TASK_FAILED`, with the cause in `error` and th
 
 **Workflow-task timeout and retry**
 
-A task's dispatch time is the time it was scheduled. For attempt 2 and later, it is that time plus a backoff: `retry-initial-backoff-ms` (default 1000) doubled for each further attempt, capped at `retry-max-backoff-ms` (default 60000). Its deadline is the dispatch time plus `workflow.workflow-task.timeout-ms` (default 10000), read from the engine `Clock`. `TimeoutPoller` appends `WORKFLOW_TASK_TIMED_OUT` and `WORKFLOW_TASK_SCHEDULED(attempt + 1)` for a due deadline. A late completion for the old attempt is discarded. A due activity `deadline_at` appends `ACTIVITY_TIMED_OUT` with error `TIMED_OUT`. The decider treats that as a failure.
+A task's dispatch time is the time it was scheduled. For attempt 2 and later, it is that time plus a backoff: `retry-initial-backoff-ms` (default 1000) doubled for each further attempt, capped at `retry-max-backoff-ms` (default 60000). Its deadline is the dispatch time plus `workflow.workflow-task.timeout-ms` (default 10000), read from the engine `Clock`. `TimeoutPoller` appends `WORKFLOW_TASK_TIMED_OUT` and `WORKFLOW_TASK_SCHEDULED(attempt + 1)` for a due deadline. A late completion for the old attempt is discarded. In Phase 14 a due activity `deadline_at` appended `ACTIVITY_TIMED_OUT` with error `TIMED_OUT`; since Phase 23 that happens only on the last attempt the retry policy allows (see the Current contract). The decider treats it as a failure.
 
 **Schema (`V6__workflow_tasks.sql`, expand-only)**
 
@@ -1588,7 +1588,7 @@ Stickiness is one row per run id in `workflow_sticky`, and `StickyHistoryCache` 
 
 **Test types**
 
-`PARENT_CHILD`, `CHILD_ECHO`, `CONTINUE_RUN`, `SIGNAL_CONTINUE`, and `TIMER_CONTINUE` are registered only on the `test` profile, in the engine and the worker. They schedule no activities. `SIGNAL_CONTINUE` waits for a signal and then continues as new. `TIMER_CONTINUE` emits an unfired timer and continue-as-new in one decision so the engine's drop rule can be tested; `Workflow.sleep` itself parks until the timer fires, so ordinary workflow code does not emit both before the fire.
+`PARENT_CHILD`, `CHILD_ECHO`, `CONTINUE_RUN`, `SIGNAL_CONTINUE`, `TIMER_CONTINUE`, and `HOLD_CONTINUE` are registered only on the `test` profile, in the engine and the worker. `HOLD_CONTINUE` continues once, then the fresh run waits for a signal. They schedule no activities. `SIGNAL_CONTINUE` waits for a signal and then continues as new. `TIMER_CONTINUE` emits an unfired timer and continue-as-new in one decision so the engine's drop rule can be tested; `Workflow.sleep` itself parks until the timer fires, so ordinary workflow code does not emit both before the fire.
 
 **Transactions**
 

@@ -4,7 +4,9 @@
  *
  * <p>Each append transaction enqueues one {@code visibility_task} row
  * ({@link com.workflowengine.visibility.VisibilityTaskWriter}) carrying the
- * execution's type, status, start time, and close time after that transaction.
+ * execution's type, status, start time, close time, task queue, and parent id
+ * after that transaction. {@code CONTINUED_AS_NEW} is terminal. A child run and
+ * a timer-only or signal-only run are indexed the same way as {@code ORDER}.
  * {@link com.workflowengine.visibility.VisibilityIndexer} drains the queue on
  * its own {@code visibility-} thread and upserts {@code workflow_visibility}.
  * The row may lag the projection. A point read of {@code GET /api/v1/workflows/{id}}

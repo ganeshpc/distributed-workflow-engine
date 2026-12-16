@@ -38,6 +38,8 @@ public class ActivityIdempotencyStore {
     private final TransactionTemplate tx;
 
     /**
+     * Builds the store around the worker's transaction manager.
+     *
      * @param completions completion rows
      * @param transactionManager worker database transactions; not the engine's
      */
@@ -73,9 +75,10 @@ public class ActivityIdempotencyStore {
      *
      * @param task task that ran; not null
      * @param result outcome of that run; not null
+     * @param taskToken token from the activity task; echoed on the stored completion
      * @return the row that is now durable, which may be an earlier winner
      */
-    public ActivityCompletion record(ActivityContext task, ActivityResult result) {
+    public ActivityCompletion record(ActivityContext task, ActivityResult result, String taskToken) {
         ActivityCompletionKey key = new ActivityCompletionKey(
                 task.workflowId(), task.stepName(), task.attempt());
         try {
@@ -87,6 +90,7 @@ public class ActivityIdempotencyStore {
                 entity.setSuccess(result.success());
                 entity.setOutputJson(result.outputJson());
                 entity.setError(result.error());
+                entity.setTaskToken(taskToken);
                 completions.saveAndFlush(entity);
                 return toCompletion(entity);
             });
@@ -112,7 +116,8 @@ public class ActivityIdempotencyStore {
                 entity.getAttempt(),
                 entity.isSuccess(),
                 entity.getOutputJson(),
-                entity.getError()
+                entity.getError(),
+                entity.getTaskToken()
         );
     }
 }

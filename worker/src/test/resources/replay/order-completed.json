@@ -1,0 +1,31 @@
+{
+  "workflowType": "ORDER",
+  "definitionVersion": 1,
+  "workflowInputJson": "{\"customerId\":\"c\"}",
+  "history": [
+    {"eventId": 1, "eventType": "WORKFLOW_ADMITTED", "activityName": null, "scheduledEventId": null, "attempt": null, "payloadJson": "{\"customerId\":\"c\"}", "error": null, "timeoutMillis": null},
+    {"eventId": 2, "eventType": "WORKFLOW_TASK_SCHEDULED", "activityName": null, "scheduledEventId": null, "attempt": 1, "payloadJson": null, "error": null, "timeoutMillis": null},
+    {"eventId": 3, "eventType": "WORKFLOW_TASK_COMPLETED", "activityName": null, "scheduledEventId": 2, "attempt": 1, "payloadJson": null, "error": null, "timeoutMillis": null},
+    {"eventId": 4, "eventType": "ACTIVITY_SCHEDULED", "activityName": "CREATE_ORDER", "scheduledEventId": null, "attempt": 1, "payloadJson": null, "error": null, "timeoutMillis": 300000},
+    {"eventId": 5, "eventType": "ACTIVITY_COMPLETED", "activityName": "CREATE_ORDER", "scheduledEventId": 4, "attempt": 1, "payloadJson": "{\"stub\":true,\"activity\":\"CREATE_ORDER\"}", "error": null, "timeoutMillis": null},
+    {"eventId": 6, "eventType": "WORKFLOW_TASK_SCHEDULED", "activityName": null, "scheduledEventId": null, "attempt": 1, "payloadJson": null, "error": null, "timeoutMillis": null},
+    {"eventId": 7, "eventType": "WORKFLOW_TASK_COMPLETED", "activityName": null, "scheduledEventId": 6, "attempt": 1, "payloadJson": null, "error": null, "timeoutMillis": null},
+    {"eventId": 8, "eventType": "ACTIVITY_SCHEDULED", "activityName": "RESERVE_INVENTORY", "scheduledEventId": null, "attempt": 1, "payloadJson": null, "error": null, "timeoutMillis": 300000},
+    {"eventId": 9, "eventType": "ACTIVITY_COMPLETED", "activityName": "RESERVE_INVENTORY", "scheduledEventId": 8, "attempt": 1, "payloadJson": "{\"stub\":true,\"activity\":\"RESERVE_INVENTORY\"}", "error": null, "timeoutMillis": null},
+    {"eventId": 10, "eventType": "WORKFLOW_TASK_SCHEDULED", "activityName": null, "scheduledEventId": null, "attempt": 1, "payloadJson": null, "error": null, "timeoutMillis": null},
+    {"eventId": 11, "eventType": "WORKFLOW_TASK_COMPLETED", "activityName": null, "scheduledEventId": 10, "attempt": 1, "payloadJson": null, "error": null, "timeoutMillis": null},
+    {"eventId": 12, "eventType": "ACTIVITY_SCHEDULED", "activityName": "PROCESS_PAYMENT", "scheduledEventId": null, "attempt": 1, "payloadJson": null, "error": null, "timeoutMillis": 300000},
+    {"eventId": 13, "eventType": "ACTIVITY_COMPLETED", "activityName": "PROCESS_PAYMENT", "scheduledEventId": 12, "attempt": 1, "payloadJson": "{\"stub\":true,\"activity\":\"PROCESS_PAYMENT\"}", "error": null, "timeoutMillis": null},
+    {"eventId": 14, "eventType": "WORKFLOW_TASK_SCHEDULED", "activityName": null, "scheduledEventId": null, "attempt": 1, "payloadJson": null, "error": null, "timeoutMillis": null},
+    {"eventId": 15, "eventType": "WORKFLOW_TASK_COMPLETED", "activityName": null, "scheduledEventId": 14, "attempt": 1, "payloadJson": null, "error": null, "timeoutMillis": null},
+    {"eventId": 16, "eventType": "ACTIVITY_SCHEDULED", "activityName": "CREATE_SHIPMENT", "scheduledEventId": null, "attempt": 1, "payloadJson": null, "error": null, "timeoutMillis": 300000},
+    {"eventId": 17, "eventType": "ACTIVITY_COMPLETED", "activityName": "CREATE_SHIPMENT", "scheduledEventId": 16, "attempt": 1, "payloadJson": "{\"stub\":true,\"activity\":\"CREATE_SHIPMENT\"}", "error": null, "timeoutMillis": null},
+    {"eventId": 18, "eventType": "WORKFLOW_TASK_SCHEDULED", "activityName": null, "scheduledEventId": null, "attempt": 1, "payloadJson": null, "error": null, "timeoutMillis": null},
+    {"eventId": 19, "eventType": "WORKFLOW_TASK_COMPLETED", "activityName": null, "scheduledEventId": 18, "attempt": 1, "payloadJson": null, "error": null, "timeoutMillis": null},
+    {"eventId": 20, "eventType": "ACTIVITY_SCHEDULED", "activityName": "SEND_NOTIFICATION", "scheduledEventId": null, "attempt": 1, "payloadJson": null, "error": null, "timeoutMillis": 300000},
+    {"eventId": 21, "eventType": "ACTIVITY_COMPLETED", "activityName": "SEND_NOTIFICATION", "scheduledEventId": 20, "attempt": 1, "payloadJson": "{\"stub\":true,\"activity\":\"SEND_NOTIFICATION\"}", "error": null, "timeoutMillis": null},
+    {"eventId": 22, "eventType": "WORKFLOW_TASK_SCHEDULED", "activityName": null, "scheduledEventId": null, "attempt": 1, "payloadJson": null, "error": null, "timeoutMillis": null},
+    {"eventId": 23, "eventType": "WORKFLOW_TASK_COMPLETED", "activityName": null, "scheduledEventId": 22, "attempt": 1, "payloadJson": null, "error": null, "timeoutMillis": null},
+    {"eventId": 24, "eventType": "WORKFLOW_COMPLETED", "activityName": null, "scheduledEventId": null, "attempt": null, "payloadJson": "{\"stub\":true,\"activity\":\"SEND_NOTIFICATION\"}", "error": null, "timeoutMillis": null}
+  ]
+}

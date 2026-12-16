@@ -1,5 +1,6 @@
 package com.workflowengine.worker.workflow;
 
+import com.workflowengine.api.matching.TaskQueueNames;
 import com.workflowengine.sdk.QueryMethod;
 import com.workflowengine.sdk.SignalMethod;
 import com.workflowengine.sdk.WorkflowMethod;
@@ -21,10 +22,10 @@ public interface TimerSignalWorkflow {
     String TYPE = "TIMER_SIGNAL";
 
     /** Workflow task queue. Queries use the same queue's query topic. */
-    String TASK_QUEUE = "timer-signal-workflows";
+    String TASK_QUEUE = TaskQueueNames.TIMER_SIGNAL_WORKFLOWS;
 
     /** Activity queue required by the definition. This function schedules no activities. */
-    String ACTIVITY_QUEUE = "timer-signal-activities";
+    String ACTIVITY_QUEUE = TaskQueueNames.TIMER_SIGNAL_ACTIVITIES;
 
     /** How long {@code timer} mode sleeps. Tests move the engine clock by this amount. */
     Duration SLEEP = Duration.ofHours(1);

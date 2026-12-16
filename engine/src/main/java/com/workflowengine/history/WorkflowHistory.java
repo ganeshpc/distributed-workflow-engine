@@ -4,6 +4,7 @@ import com.workflowengine.api.workflow.HistoryEvent;
 import com.workflowengine.api.workflow.HistoryEventType;
 import com.workflowengine.persistence.WorkflowInstanceEntity;
 import com.workflowengine.persistence.WorkflowStepEntity;
+import com.workflowengine.visibility.VisibilityTaskWriter;
 import jakarta.persistence.EntityManager;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Propagation;
@@ -30,6 +31,11 @@ import java.util.UUID;
  * <p>{@link #read} returns the log oldest first, and {@link #toApi} turns a row
  * into the {@link HistoryEvent} a worker replays.
  *
+ * <p>The same transaction enqueues one visibility task
+ * ({@link VisibilityTaskWriter}) for the state after its last event. That
+ * insert is deferred to {@code beforeCommit} and does not add a second
+ * {@code @Version} increment. The visibility row is not the projection.
+ *
  * <p>Concurrency: callers lock the instance row before appending, so ids are
  * assigned by one thread at a time per execution; the primary key
  * {@code (workflow_instance_id, event_id)} rejects a second writer that skipped
@@ -42,6 +48,7 @@ public class WorkflowHistory {
     private final WorkflowEventRepository events;
     private final WorkflowProjection projection;
     private final EntityManager entityManager;
+    private final VisibilityTaskWriter visibilityTasks;
 
     /**
      * Builds the history writer and reader.
@@ -49,11 +56,18 @@ public class WorkflowHistory {
      * @param events history table
      * @param projection applies each appended event to the projection rows
      * @param entityManager persists event rows and reads the database clock
+     * @param visibilityTasks enqueues the list-index task for this transaction
      */
-    public WorkflowHistory(WorkflowEventRepository events, WorkflowProjection projection, EntityManager entityManager) {
+    public WorkflowHistory(
+            WorkflowEventRepository events,
+            WorkflowProjection projection,
+            EntityManager entityManager,
+            VisibilityTaskWriter visibilityTasks
+    ) {
         this.events = events;
         this.projection = projection;
         this.entityManager = entityManager;
+        this.visibilityTasks = visibilityTasks;
     }
 
     /**
@@ -71,6 +85,7 @@ public class WorkflowHistory {
     public WorkflowEventEntity append(WorkflowInstanceEntity instance, NewHistoryEvent event, Instant databaseNow) {
         WorkflowEventEntity row = prepare(instance, event, databaseNow);
         entityManager.persist(row);
+        visibilityTasks.enqueue(instance, databaseNow);
         return row;
     }
 
@@ -120,13 +135,16 @@ public class WorkflowHistory {
     }
 
     /**
-     * Persists rows built by {@link #prepare}, in order.
+     * Persists rows built by {@link #prepare}, in order, and enqueues one
+     * visibility task for {@code instance}'s state after those events.
      *
+     * @param instance projection row the events were prepared against; already persisted
      * @param rows unsaved event rows; the instance row must already be persisted
      */
     @Transactional(propagation = Propagation.MANDATORY)
-    public void persist(List<WorkflowEventEntity> rows) {
+    public void persist(WorkflowInstanceEntity instance, List<WorkflowEventEntity> rows) {
         rows.forEach(entityManager::persist);
+        visibilityTasks.enqueue(instance, null);
     }
 
     /**

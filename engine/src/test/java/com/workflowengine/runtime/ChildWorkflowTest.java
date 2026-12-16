@@ -284,6 +284,120 @@ class ChildWorkflowTest {
         assertThat(poll(parentId).path("status").asString()).isEqualTo("COMPLETED");
     }
 
+    /**
+     * Cancel of a parent parked on a running child closes the parent and leaves
+     * the child running. The child history has no cancel event. After the child
+     * finishes, the closed parent does not gain the child's result.
+     */
+    @Test
+    void cancelParentAbandonsTheRunningChild() throws Exception {
+        startEngine();
+        UUID parentId = post(ProbeWorkflowConfiguration.PARENT, "{\"hold\":true,\"echo\":1}");
+        WorkflowInstanceRepository instances = engine.getBean(WorkflowInstanceRepository.class);
+        WorkflowInstanceEntity child = awaitChildRunning(instances, parentId);
+        assertThat(postAction(parentId, "cancel")).isEqualTo(202);
+        WorkflowInstanceEntity parent = WorkflowAwait.awaitTerminal(instances, parentId, WAIT);
+        assertThat(parent.getStatus()).isEqualTo(WorkflowStatus.CANCELED);
+        WorkflowHistory history = engine.getBean(WorkflowHistory.class);
+        assertThat(history.read(child.getId())).noneMatch(event ->
+                event.getEventType() == HistoryEventType.WORKFLOW_CANCEL_REQUESTED
+                        || event.getEventType() == HistoryEventType.WORKFLOW_TERMINATED);
+        assertThat(instances.findById(child.getId()).orElseThrow().getStatus()).isEqualTo(WorkflowStatus.RUNNING);
+        int parentRows = history.read(parentId).size();
+
+        assertThat(postSignal(child.getId(), "go", "{}")).isEqualTo(202);
+        WorkflowInstanceEntity finished = WorkflowAwait.awaitTerminal(instances, child.getId(), WAIT);
+        assertThat(finished.getStatus()).isEqualTo(WorkflowStatus.COMPLETED);
+        assertThat(history.read(parentId)).hasSize(parentRows);
+        assertThat(history.read(parentId)).noneMatch(event ->
+                event.getEventType() == HistoryEventType.CHILD_WORKFLOW_COMPLETED);
+    }
+
+    /**
+     * Terminate closes the parent at once, deletes nothing on the child, and
+     * the child still completes when it is released.
+     */
+    @Test
+    void terminateParentAbandonsTheRunningChild() throws Exception {
+        startEngine();
+        UUID parentId = post(ProbeWorkflowConfiguration.PARENT, "{\"hold\":true,\"echo\":1}");
+        WorkflowInstanceRepository instances = engine.getBean(WorkflowInstanceRepository.class);
+        WorkflowInstanceEntity child = awaitChildRunning(instances, parentId);
+        assertThat(postAction(parentId, "terminate")).isEqualTo(202);
+        WorkflowInstanceEntity parent = instances.findById(parentId).orElseThrow();
+        assertThat(parent.getStatus()).isEqualTo(WorkflowStatus.TERMINATED);
+        WorkflowHistory history = engine.getBean(WorkflowHistory.class);
+        assertThat(history.read(parentId).getLast().getEventType()).isEqualTo(HistoryEventType.WORKFLOW_TERMINATED);
+        assertThat(history.read(child.getId())).noneMatch(event ->
+                event.getEventType() == HistoryEventType.WORKFLOW_CANCEL_REQUESTED
+                        || event.getEventType() == HistoryEventType.WORKFLOW_TERMINATED);
+        int parentRows = history.read(parentId).size();
+
+        assertThat(postSignal(child.getId(), "go", "{}")).isEqualTo(202);
+        assertThat(WorkflowAwait.awaitTerminal(instances, child.getId(), WAIT).getStatus())
+                .isEqualTo(WorkflowStatus.COMPLETED);
+        assertThat(history.read(parentId)).hasSize(parentRows);
+    }
+
+    /**
+     * A run that already continued as new is closed. Cancel and terminate of
+     * that id are 409. The current run is addressed by its own id.
+     */
+    @Test
+    void continuedRunRejectsCancelAndTheCurrentRunIsAddressedByItsOwnId() throws Exception {
+        startEngine();
+        UUID firstId = post(ProbeWorkflowConfiguration.HOLD_CONTINUE, "{\"n\":0}");
+        JsonNode closed = poll(firstId);
+        assertThat(closed.path("status").asString()).isEqualTo("CONTINUED_AS_NEW");
+        UUID currentId = UUID.fromString(closed.path("continuedWorkflowId").asString());
+        JsonNode current = awaitStatus(currentId, "RUNNING");
+        assertThat(current.path("status").asString()).isEqualTo("RUNNING");
+        assertThat(postAction(firstId, "cancel")).isEqualTo(409);
+        assertThat(postAction(firstId, "terminate")).isEqualTo(409);
+        WorkflowHistory history = engine.getBean(WorkflowHistory.class);
+        int closedRows = history.read(firstId).size();
+
+        assertThat(postAction(currentId, "cancel")).isEqualTo(202);
+        JsonNode canceled = poll(currentId);
+        assertThat(canceled.path("status").asString()).isEqualTo("CANCELED");
+        assertThat(get(firstId).path("status").asString()).isEqualTo("CONTINUED_AS_NEW");
+        assertThat(history.read(firstId)).hasSize(closedRows);
+        assertThat(history.read(currentId)).anyMatch(event ->
+                event.getEventType() == HistoryEventType.WORKFLOW_CANCELED);
+    }
+
+    private WorkflowInstanceEntity awaitChildRunning(WorkflowInstanceRepository instances, UUID parentId) {
+        long deadline = System.nanoTime() + WAIT.toNanos();
+        while (System.nanoTime() < deadline) {
+            List<WorkflowInstanceEntity> children = instances.findByParentWorkflowId(parentId);
+            if (children.size() == 1 && children.getFirst().getStatus() == WorkflowStatus.RUNNING) {
+                return children.getFirst();
+            }
+            sleep();
+        }
+        throw new AssertionError("child of " + parentId + " did not start");
+    }
+
+    private JsonNode awaitStatus(UUID id, String status) throws Exception {
+        long deadline = System.nanoTime() + WAIT.toNanos();
+        JsonNode latest = null;
+        while (System.nanoTime() < deadline) {
+            latest = get(id);
+            if (status.equals(latest.path("status").asString())) {
+                return latest;
+            }
+            sleep();
+        }
+        throw new AssertionError("workflow " + id + " did not reach " + status + "; last=" + latest);
+    }
+
+    private int postAction(UUID id, String action) throws Exception {
+        HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + "/api/v1/workflows/" + id + "/" + action))
+                .POST(HttpRequest.BodyPublishers.noBody())
+                .build();
+        return HTTP.send(request, HttpResponse.BodyHandlers.ofString()).statusCode();
+    }
+
     private List<WorkflowInstanceEntity> awaitChain(WorkflowInstanceRepository instances, UUID firstId) {
         long deadline = System.nanoTime() + WAIT.toNanos();
         List<WorkflowInstanceEntity> latest = List.of();
@@ -346,7 +460,8 @@ class ChildWorkflowTest {
             latest = get(id);
             String status = latest.path("status").asString();
             if ("COMPLETED".equals(status) || "FAILED".equals(status) || "COMPENSATED".equals(status)
-                    || "CONTINUED_AS_NEW".equals(status)) {
+                    || "CONTINUED_AS_NEW".equals(status) || "CANCELED".equals(status)
+                    || "TERMINATED".equals(status)) {
                 return latest;
             }
             sleep();

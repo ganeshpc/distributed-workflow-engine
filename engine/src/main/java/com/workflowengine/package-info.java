@@ -13,9 +13,10 @@
  * is not copied from the run that started it. The engine keeps the instance
  * and step rows as a projection for {@code GET} by id. A separate visibility
  * index lists executions, including those runs, and can lag that projection.
- * Appends, token minting, sticky fallback, timer fires, and the indexing of
- * those executions run only on the server that holds the execution's stored
- * shard. A query may run on any server and appends nothing. The engine does
+ * Appends, token minting, sticky fallback, timer fires, cancel, terminate,
+ * heartbeat recording, activity-retry promotion, and the indexing of those
+ * executions run only on the server that holds the execution's stored shard.
+ * A query may run on any server and appends nothing. The engine does
  * not own orders, inventory, payments,
  * shipments, or notifications, and it runs no workflow logic and no activity:
  * the worker process replays history to decide and runs the

@@ -21,8 +21,11 @@ import java.util.function.BooleanSupplier;
  * version marker and do not park. {@link #executeChild} parks the same way an
  * activity does. {@link #continueAsNew} closes this run. The new run's history
  * starts empty: pending timers are dropped by the engine and are not copied,
- * and signals already recorded on this run stay on this run. Cancellation
- * (Phase 23) is not here yet.
+ * and signals already recorded on this run stay on this run. Phase 23 throws
+ * {@link CanceledFailure} at an activity, a sleep, an await, or a child wait
+ * when history contains {@code WORKFLOW_CANCEL_REQUESTED} before the next
+ * command. {@link #runDetached} is the cleanup scope that does not throw it.
+ * A running child is abandoned: the cancel is not written on the child.
  *
  * <p>There is no clock, random source, or I/O on this type. {@link #sleep}
  * sends a duration, not a fire time. The engine clock computes the fire time
@@ -62,6 +65,10 @@ public final class Workflow {
      * before this call occupies the previous command position and does not
      * change the child id rule. A query against this run while the child is
      * still running replays up to this park and answers without appending.
+     * Cancellation is observed before a new child is started, and again when
+     * this call would park on a child whose result is not in history yet.
+     * That second case closes this run and leaves the child running: parent
+     * close policy is abandon, and the child history gains no cancel event.
      *
      * @param workflowType child workflow type; not blank
      * @param inputJson child input JSON text; not blank
@@ -73,6 +80,7 @@ public final class Workflow {
      */
     public static String executeChild(String workflowType, String inputJson, String workflowId) {
         ReplaySession session = session();
+        session.observeCancellation();
         String childId = workflowId;
         HistoryEvent recorded = session.history.commandAt(session.commandCount());
         if (workflowId == null
@@ -82,6 +90,9 @@ public final class Workflow {
             childId = recorded.relatedWorkflowId().toString();
         }
         session.addCommand(WorkflowCommand.startChild(workflowType, inputJson, childId));
+        if (session.history.childOutcome(childId) == null && session.cancelRequested()) {
+            throw new CanceledFailure();
+        }
         HistoryView.ChildOutcome outcome = session.awaitChild();
         if (!outcome.succeeded()) {
             throw new ChildWorkflowFailure(childId, outcome.error());
@@ -155,6 +166,39 @@ public final class Workflow {
             throw new IllegalArgumentException("condition is required");
         }
         session().awaitCondition(condition);
+    }
+
+    /**
+     * Whether {@code WORKFLOW_CANCEL_REQUESTED} is visible before the next command.
+     *
+     * <p>False while replaying a command that was recorded before the request,
+     * and false inside {@link #runDetached}. Workflow code that branches on
+     * this must do so at the same yield on every replay.
+     *
+     * @return true when cancellation should be observed now
+     * @throws IllegalStateException if called outside replay, or from a signal
+     * handler or a query
+     */
+    public static boolean isCancelRequested() {
+        return session().cancelRequested();
+    }
+
+    /**
+     * Runs {@code cleanup} without throwing {@link CanceledFailure}.
+     *
+     * <p>Compensation after a cancel belongs here. Activity calls inside
+     * {@code cleanup} schedule normally. The runnable must be deterministic.
+     *
+     * @param cleanup cleanup; not null
+     * @throws IllegalArgumentException if {@code cleanup} is null
+     * @throws IllegalStateException if called outside replay, or from a signal
+     * handler or a query
+     */
+    public static void runDetached(Runnable cleanup) {
+        if (cleanup == null) {
+            throw new IllegalArgumentException("cleanup is required");
+        }
+        session().runDetached(cleanup);
     }
 
     /**

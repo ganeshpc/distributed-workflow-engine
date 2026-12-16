@@ -5,11 +5,12 @@ package com.workflowengine.api;
  *
  * <p>This enum is the current-state status on {@code workflow_instance}. The
  * product destination is a Temporal-style history, and that history is not
- * this type. Do not add {@code CANCELED}
- * or {@code TIMED_OUT} until a phase implements that transition. Spelling is
- * {@code CANCELED} (one L) when that value appears. Phase 7 adds
- * {@code COMPENSATING} and {@code COMPENSATED} for a linear reverse walk.
- * Phase 19 adds {@code CONTINUED_AS_NEW} when a run closes by continue-as-new.
+ * this type. There is no {@code TIMED_OUT} status: a timeout is {@code FAILED}
+ * or {@code ACTIVITY_TIMED_OUT} with an error. Spelling is {@code CANCELED}
+ * (one L). Phase 7 adds {@code COMPENSATING} and {@code COMPENSATED} for a
+ * linear reverse walk. Phase 19 adds {@code CONTINUED_AS_NEW} when a run
+ * closes by continue-as-new. Phase 23 adds terminal {@code CANCELED} and
+ * {@code TERMINATED}.
  *
  * <p>The enum is immutable and safe to share across threads. Persistence maps
  * it as {@code STRING}.
@@ -53,5 +54,20 @@ public enum WorkflowStatus {
      * lineage carries the input the workflow passed. Not retried. {@code GET}
      * of this id returns this run; it does not follow the chain.
      */
-    CONTINUED_AS_NEW
+    CONTINUED_AS_NEW,
+
+    /**
+     * The workflow observed {@code WORKFLOW_CANCEL_REQUESTED}, ran whatever
+     * cleanup it chose, and closed with {@code CANCEL_WORKFLOW}. Terminal.
+     * Spelled with one L. Not used for a client terminate. A running child is
+     * abandoned: it is not canceled.
+     */
+    CANCELED,
+
+    /**
+     * A client terminated the execution. Terminal. Workflow code did not run.
+     * Nothing is appended after the {@code WORKFLOW_TERMINATED} event. A
+     * running child is abandoned: it is not terminated.
+     */
+    TERMINATED
 }

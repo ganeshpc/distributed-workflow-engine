@@ -43,8 +43,13 @@
  * Pending timers are not copied. A query of a parent parked on a child answers
  * from that replay and appends nothing. The SDK runs on the Phase 15 sticky
  * worker path: every task still starts the function from the first event of
- * the cached prefix plus the new events, so a marker, a timer, a signal, or a
- * child event in either part stays at its command position. Cancellation
- * (Phase 23) is not in this package yet.
+ * the cached prefix plus the new events, so a marker, a timer, a signal, a
+ * child event, or a cancel request in either part stays at its position.
+ * Phase 23 throws {@link com.workflowengine.sdk.CanceledFailure} when
+ * {@code WORKFLOW_CANCEL_REQUESTED} is visible before the next command.
+ * {@code Workflow.runDetached} schedules cleanup without that exception.
+ * Heartbeats and retry policies travel on the activity command and are applied
+ * by the engine using the activity task token. A cancel while a parent is
+ * parked on a running child closes the parent and abandons the child.
  */
 package com.workflowengine.sdk;

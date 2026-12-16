@@ -43,6 +43,9 @@ public class ProbeWorkflowConfiguration {
      */
     public static final String TIMER_CONTINUE = "TIMER_CONTINUE";
 
+    /** Continues once, then waits. The fresh run stays open until signaled. */
+    public static final String HOLD_CONTINUE = "HOLD_CONTINUE";
+
     /**
      * Registers {@link #PARENT}.
      *
@@ -91,6 +94,16 @@ public class ProbeWorkflowConfiguration {
     @Bean
     public WorkflowDefinition timerContinueProbe() {
         return new EmptyDefinition(TIMER_CONTINUE);
+    }
+
+    /**
+     * Registers {@link #HOLD_CONTINUE}.
+     *
+     * @return the definition
+     */
+    @Bean
+    public WorkflowDefinition holdContinueProbe() {
+        return new EmptyDefinition(HOLD_CONTINUE);
     }
 
     /**

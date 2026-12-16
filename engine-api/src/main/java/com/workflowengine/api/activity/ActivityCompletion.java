@@ -20,6 +20,7 @@ import java.util.UUID;
  * @param outputJson activity output JSON text, or null
  * @param error failure text, or null on success
  * @param taskToken token from the {@link ActivityTask}; null is discarded by the engine
+ * @param errorType retry-policy classification; null means the engine uses {@code error}
  */
 public record ActivityCompletion(
         UUID workflowId,
@@ -28,11 +29,38 @@ public record ActivityCompletion(
         boolean success,
         String outputJson,
         String error,
-        String taskToken
+        String taskToken,
+        String errorType
 ) {
 
     /**
-     * A result without a token.
+     * A result with a token and no error type.
+     *
+     * <p>The error type falls back to {@code error} inside the engine. Production
+     * workers that classify failures use the canonical constructor.
+     *
+     * @param workflowId instance id
+     * @param stepName step that ran
+     * @param attempt attempt on the task
+     * @param success false when the activity failed
+     * @param outputJson output JSON text, or null
+     * @param error failure text, or null on success
+     * @param taskToken token from the task; null is discarded by the engine
+     */
+    public ActivityCompletion(
+            UUID workflowId,
+            String stepName,
+            int attempt,
+            boolean success,
+            String outputJson,
+            String error,
+            String taskToken
+    ) {
+        this(workflowId, stepName, attempt, success, outputJson, error, taskToken, null);
+    }
+
+    /**
+     * A result without a token or an error type.
      *
      * <p>The engine discards it. Production workers copy the token from the task.
      *
@@ -51,6 +79,6 @@ public record ActivityCompletion(
             String outputJson,
             String error
     ) {
-        this(workflowId, stepName, attempt, success, outputJson, error, null);
+        this(workflowId, stepName, attempt, success, outputJson, error, null, null);
     }
 }

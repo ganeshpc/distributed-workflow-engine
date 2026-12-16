@@ -34,8 +34,11 @@ workflow:
     consumer-group: workflow-worker-tasks
     workflow-task-consumer-group: workflow-worker-workflow-tasks
     query-consumer-group: workflow-worker-queries
+    heartbeat-results-group: workflow-worker-heartbeats
     workflow-task-queues: order-workflows
     activity-task-queues: order-activities
+  heartbeat:
+    timeout-ms: 5000
   dispatch:
     activity-task-topic-prefix: activity.tasks.
     results-topic: activity.results
@@ -43,3 +46,5 @@ workflow:
     workflow-task-results-topic: workflow.task.results
     query-topic-prefix: workflow.queries.
     query-results-topic: workflow.query.results
+    heartbeat-topic: activity.heartbeats
+    heartbeat-results-topic: activity.heartbeat.results

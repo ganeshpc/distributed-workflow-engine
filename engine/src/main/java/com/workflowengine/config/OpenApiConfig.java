@@ -30,7 +30,8 @@ public class OpenApiConfig {
                 .description("""
                         Admit-then-run ORDER workflows. POST commits a PENDING instance \
                         and returns that admit snapshot (version 0); poll GET until \
-                        COMPLETED, FAILED, COMPENSATED, or CONTINUED_AS_NEW. Each execution is an append-only \
+                        COMPLETED, FAILED, COMPENSATED, CONTINUED_AS_NEW, CANCELED, or TERMINATED. \
+                        Each execution is an append-only \
                         history; a worker replays it to decide each step, and GET by id reads the \
                         projection of that history. GET /api/v1/workflows lists a visibility index \
                         that can lag that projection. Idempotent POST with the same key returns \

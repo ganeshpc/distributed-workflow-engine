@@ -12,7 +12,8 @@
  *
  * <p>Kafka stays the carrier. Each server uses its own consumer group and
  * drops a result for a shard it does not hold. The server that holds the shard
- * appends. {@code GET} and an idempotent {@code POST} do not append and may
+ * appends, including a cancel, a terminate, a heartbeat, and a retry promotion.
+ * {@code GET}, a query, and an idempotent {@code POST} do not append and may
  * run on any server.
  */
 package com.workflowengine.shard;

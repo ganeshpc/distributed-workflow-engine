@@ -144,6 +144,13 @@ public class WorkflowEventEntity {
     @Column(name = "workflow_type", length = 64)
     private String workflowType;
 
+    /**
+     * History server that appended this event (Phase 21). Not replayed. Null
+     * only on rows written before shard ownership existed.
+     */
+    @Column(name = "owner_id", length = 128)
+    private String ownerId;
+
     /** Database insert time. Not written by the application. */
     @Setter(AccessLevel.NONE)
     @Generated(event = EventType.INSERT)

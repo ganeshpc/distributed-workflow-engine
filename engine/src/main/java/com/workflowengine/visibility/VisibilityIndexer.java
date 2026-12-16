@@ -1,5 +1,6 @@
 package com.workflowengine.visibility;
 
+import com.workflowengine.shard.ShardOwnership;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.LockModeType;
 import lombok.extern.slf4j.Slf4j;
@@ -12,6 +13,7 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -25,9 +27,12 @@ import java.util.UUID;
  * {@code event_id} is greater than {@code last_event_id}, so a redelivery or an
  * older task cannot duplicate or regress it.
  *
- * <p>Two passes may overlap (startup and the scheduler, or two engine processes).
- * {@code SKIP LOCKED} keeps them off the same task. The conditional upsert keeps
- * the newer status if both apply the same execution.
+ * <p>A pass selects only tasks whose {@code shard_id} this process currently
+ * holds, so two engines do not lock or upsert the same execution. A task for
+ * another shard stays queued until the owner drains it. {@code SKIP LOCKED}
+ * still covers overlapping passes on one server (startup and the scheduler).
+ * The conditional upsert keeps the newer status if a task is applied again
+ * after the lease moves.
  *
  * <p>A failed apply is logged with {@code workflowId} and {@code eventId}, the
  * task stays queued, and {@code not_before} moves one second ahead so the rest
@@ -63,18 +68,21 @@ public class VisibilityIndexer {
 
     private final EntityManager entityManager;
     private final TransactionTemplate transactionTemplate;
+    private final ShardOwnership ownership;
     private final int batchSize;
     private final boolean enabled;
 
     /**
      * @param entityManager task lock, upsert, and delete
      * @param transactionManager one transaction per task
+     * @param ownership shards this process may index
      * @param batchSize configured cap; values above {@link #MAX_BATCH} are reduced
      * @param enabled when false, the schedule does not drain
      */
     public VisibilityIndexer(
             EntityManager entityManager,
             PlatformTransactionManager transactionManager,
+            ShardOwnership ownership,
             @Value("${workflow.visibility.batch-size:100}") int batchSize,
             @Value("${workflow.visibility.enabled:true}") boolean enabled
     ) {
@@ -83,6 +91,7 @@ public class VisibilityIndexer {
         }
         this.entityManager = entityManager;
         this.transactionTemplate = new TransactionTemplate(transactionManager);
+        this.ownership = ownership;
         this.batchSize = Math.min(batchSize, MAX_BATCH);
         this.enabled = enabled;
     }
@@ -139,8 +148,9 @@ public class VisibilityIndexer {
     }
 
     /**
-     * Applies one task by id if it is still queued. Used by tests that choose
-     * the order. A missing row is a no-op (already deleted).
+     * Applies one task by id if it is still queued and this process holds its
+     * shard. Used by tests that choose the order. A missing row, or a shard
+     * this process does not hold, is a no-op (the row stays queued).
      *
      * @param taskId {@code visibility_task.id}
      */
@@ -148,7 +158,7 @@ public class VisibilityIndexer {
         transactionTemplate.executeWithoutResult(status -> {
             VisibilityTaskEntity task = entityManager.find(
                     VisibilityTaskEntity.class, taskId, LockModeType.PESSIMISTIC_WRITE);
-            if (task == null) {
+            if (task == null || !ownership.holds(task.getShardId())) {
                 return;
             }
             applyLocked(task);
@@ -179,20 +189,28 @@ public class VisibilityIndexer {
     }
 
     /**
-     * Locks one due task. Uncommitted inserts are invisible, so a later commit
-     * cannot hide an earlier one behind a watermark.
+     * Locks one due task for a shard this process holds. Uncommitted inserts are
+     * invisible, so a later commit cannot hide an earlier one behind a watermark.
+     * An empty lease selects nothing, so this server does not take another
+     * owner's queue.
      *
-     * @return locked task, or null when nothing is due
+     * @return locked task, or null when nothing this process owns is due
      */
     private VisibilityTaskEntity lockNext() {
+        Set<Integer> held = ownership.heldShards();
+        if (held.isEmpty()) {
+            return null;
+        }
         @SuppressWarnings("unchecked")
         List<VisibilityTaskEntity> rows = entityManager.createNativeQuery("""
                         SELECT * FROM visibility_task
                          WHERE not_before <= now()
+                           AND shard_id IN (:shards)
                          ORDER BY not_before, id
                          LIMIT 1
                          FOR UPDATE SKIP LOCKED
                         """, VisibilityTaskEntity.class)
+                .setParameter("shards", List.copyOf(held))
                 .getResultList();
         return rows.isEmpty() ? null : rows.get(0);
     }

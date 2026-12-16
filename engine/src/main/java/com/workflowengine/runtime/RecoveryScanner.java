@@ -6,6 +6,7 @@ import com.workflowengine.history.WorkflowEventEntity;
 import com.workflowengine.history.WorkflowHistory;
 import com.workflowengine.persistence.WorkflowInstanceEntity;
 import com.workflowengine.persistence.WorkflowInstanceRepository;
+import com.workflowengine.shard.ShardOwnership;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
@@ -45,6 +46,10 @@ import java.util.Set;
  * skips it. A disagreement between the history and the mutable-state columns is
  * logged as an error and skipped.
  *
+ * <p>Phase 21: only executions on a shard this process holds or prefers are
+ * submitted. A result for another server's shard is that server's to append.
+ * After a lease moves, the next pass publishes the outstanding task.
+ *
  * <p>Runs on the scheduler thread and once at {@link ApplicationReadyEvent}.
  * Spring singleton. A failure on one execution is logged and does not stop the
  * pass.
@@ -57,6 +62,7 @@ public class RecoveryScanner {
     private final WorkflowHistory history;
     private final WorkflowDispatcher dispatcher;
     private final WorkflowExecutor executor;
+    private final ShardOwnership ownership;
     private final Clock clock;
     private final boolean enabled;
 
@@ -67,6 +73,7 @@ public class RecoveryScanner {
      * @param history read before any decision
      * @param dispatcher submit-once per inflight id
      * @param executor answers whether this process already published a workflow task
+     * @param ownership skips executions on shards this process does not serve
      * @param clock dispatch and republish due-time clock
      * @param enabled when false, scans are no-ops
      */
@@ -75,6 +82,7 @@ public class RecoveryScanner {
             WorkflowHistory history,
             WorkflowDispatcher dispatcher,
             WorkflowExecutor executor,
+            ShardOwnership ownership,
             Clock clock,
             @Value("${workflow.recovery.enabled:true}") boolean enabled
     ) {
@@ -82,6 +90,7 @@ public class RecoveryScanner {
         this.history = history;
         this.dispatcher = dispatcher;
         this.executor = executor;
+        this.ownership = ownership;
         this.clock = clock;
         this.enabled = enabled;
     }
@@ -110,6 +119,12 @@ public class RecoveryScanner {
                 List.of(WorkflowStatus.PENDING, WorkflowStatus.RUNNING, WorkflowStatus.COMPENSATING));
         for (WorkflowInstanceEntity instance : open) {
             try {
+                if (!ownership.ownsOrPrefers(instance.getShardId())) {
+                    continue;
+                }
+                if (!ownership.prepareAppend(instance.getShardId())) {
+                    continue;
+                }
                 if (due(instance, now)) {
                     log.info("recovery submit workflowId={} type={} status={} version={}",
                             instance.getId(), instance.getType(), instance.getStatus(), instance.getVersion());

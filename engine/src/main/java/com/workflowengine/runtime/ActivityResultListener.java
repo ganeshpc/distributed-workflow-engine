@@ -18,8 +18,10 @@ import org.springframework.stereotype.Component;
  * when it is, the result is appended and a workflow task is scheduled so the
  * worker decides what happens next.
  *
- * <p>One consumer group for this process. A second engine replica is not
- * supported yet.
+ * <p>Each history server uses its own consumer group, so every server receives
+ * every result. {@link WorkflowExecutor#onActivityResult} appends only when
+ * this process holds the execution's shard and acknowledges the rest. Kafka
+ * remains the carrier; the group assignment is not the ownership rule.
  */
 @Slf4j
 @Component

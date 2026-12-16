@@ -13,9 +13,11 @@ import org.springframework.stereotype.Component;
  * consumer. The dispatcher completes an in-memory future. This listener
  * appends nothing. A payload that is not a {@link QueryCompletion} is skipped
  * by the consumer error handler. A reply whose request id is no longer waiting
- * is ignored.
+ * is ignored. The group id contains the shard owner id, so every engine
+ * receives every reply and only the process that is waiting completes it.
  *
- * <p>Spring singleton. One consumer group for this process.
+ * <p>Spring singleton. One consumer group for this process. A query does not
+ * take a shard lease.
  */
 @Component
 @RequiredArgsConstructor

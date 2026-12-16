@@ -362,6 +362,12 @@ class WorkflowApiTest {
 
         mockMvc.perform(get("/api/v1/workflows").param("access_token", TestCredentials.API_KEY))
                 .andExpect(status().isUnauthorized());
+        mockMvc.perform(get("/api/v1/workflows"))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.error").value("Unauthorized"));
+        mockMvc.perform(get("/api/v1/workflows").header("Authorization", TestCredentials.AUTHORIZATION))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.workflows").isArray());
 
         String oversized = "{\"type\":\"ORDER\",\"idempotencyKey\":\"big\",\"input\":{\"pad\":\""
                 + "x".repeat(70_000) + "\"}}";

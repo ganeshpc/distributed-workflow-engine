@@ -82,8 +82,10 @@ public enum HistoryEventType {
     ACTIVITY_FAILED,
 
     /**
-     * External event: the scheduled activity's attempt passed its deadline.
-     * The error is {@code TIMED_OUT}. A late result is discarded.
+     * External event: the scheduled activity's last allowed attempt passed its
+     * start-to-close deadline (error {@code TIMED_OUT}) or its heartbeat deadline
+     * (error {@code HEARTBEAT_TIMEOUT}). Earlier attempts are retried by policy
+     * without an event. A late result is discarded.
      */
     ACTIVITY_TIMED_OUT,
 

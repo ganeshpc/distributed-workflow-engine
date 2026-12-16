@@ -48,7 +48,10 @@ import java.util.Set;
  *
  * <p>Phase 21: only executions on a shard this process holds or prefers are
  * submitted. A result for another server's shard is that server's to append.
- * After a lease moves, the next pass publishes the outstanding task.
+ * After a lease moves, the next pass publishes the outstanding task. A due
+ * {@code activity_retry} row in {@code WAITING} is submitted the same way;
+ * {@link WorkflowExecutor#run} fences the shard before it promotes that row.
+ * A non-owner leaves the row waiting.
  *
  * <p>Runs on the scheduler thread and once at {@link ApplicationReadyEvent}.
  * Spring singleton. A failure on one execution is logged and does not stop the

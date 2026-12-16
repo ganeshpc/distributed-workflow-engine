@@ -51,14 +51,17 @@ public class VisibilityIndexer {
 
     private static final String UPSERT = """
             INSERT INTO workflow_visibility (
-                workflow_id, workflow_type, status, start_time, close_time, task_queue, last_event_id)
+                workflow_id, workflow_type, status, start_time, close_time, task_queue,
+                parent_workflow_id, last_event_id)
             VALUES (
-                :workflowId, :workflowType, :status, :startTime, :closeTime, :taskQueue, :eventId)
+                :workflowId, :workflowType, :status, :startTime, :closeTime, :taskQueue,
+                :parentWorkflowId, :eventId)
             ON CONFLICT (workflow_id) DO UPDATE SET
                 workflow_type = EXCLUDED.workflow_type,
                 status = EXCLUDED.status,
                 close_time = EXCLUDED.close_time,
                 task_queue = EXCLUDED.task_queue,
+                parent_workflow_id = EXCLUDED.parent_workflow_id,
                 last_event_id = EXCLUDED.last_event_id
             WHERE workflow_visibility.last_event_id < EXCLUDED.last_event_id
             """;
@@ -176,6 +179,7 @@ public class VisibilityIndexer {
                     .setParameter("startTime", task.getStartTime())
                     .setParameter("closeTime", task.getCloseTime())
                     .setParameter("taskQueue", task.getTaskQueue())
+                    .setParameter("parentWorkflowId", task.getParentWorkflowId())
                     .setParameter("eventId", task.getEventId())
                     .executeUpdate();
             entityManager.remove(task);

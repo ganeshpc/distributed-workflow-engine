@@ -54,8 +54,10 @@ class ApiKeyAuthFilterTest {
         assertUnauthorized(filter, request("GET", "/api/v1/workflows"), null, secret);
         assertUnauthorized(filter, request("GET", "/api/v1/workflows/abc"), null, secret);
         assertUnauthorized(filter, request("POST", "/api/v1/workflows"), "Bearer " + secret, secret);
-        assertUnauthorized(filter, request("POST", "/api/v1/workflows/abc/signals"), "Basic dGVzdA==", secret);
+        assertUnauthorized(filter, request("POST", "/api/v1/workflows/abc/signals/ping"), "Basic dGVzdA==", secret);
+        assertUnauthorized(filter, request("POST", "/api/v1/workflows/abc/queries/phase"), null, secret);
         assertUnauthorized(filter, request("POST", "/api/v1/workflows/abc/cancel"), "Bearer ", secret);
+        assertUnauthorized(filter, request("POST", "/api/v1/workflows/abc/terminate"), "Bearer " + secret, secret);
         assertUnauthorized(filter, request("GET", "/api/v1"), "Bearer token extra", secret);
 
         MockHttpServletRequest query = request("GET", "/api/v1/workflows");
@@ -117,7 +119,7 @@ class ApiKeyAuthFilterTest {
         String secret = "super-secret-token";
         try {
             ApiKeyAuthFilter filter = new ApiKeyAuthFilter(List.of(KEY));
-            MockHttpServletRequest request = request("POST", "/api/v1/workflows/abc/queries");
+            MockHttpServletRequest request = request("POST", "/api/v1/workflows/abc/queries/phase");
             request.addHeader("Authorization", "Bearer " + secret);
             request.setContent("{\"secret\":\"".getBytes(StandardCharsets.UTF_8));
             filter.doFilter(request, new MockHttpServletResponse(), (req, res) -> {

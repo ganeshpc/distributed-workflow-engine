@@ -15,6 +15,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -50,8 +51,12 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * <p>Uses Testcontainers Postgres. Stubs are reset per test. The blocked-first
  * stub case proves the request thread does not wait for the saga.
  */
-@SpringBootTest
+@SpringBootTest(properties = {
+        "spring.kafka.consumer.group-id=api-test-activity-results",
+        "workflow.dispatch.workflow-task-results-group=api-test-workflow-results"
+})
 @AutoConfigureMockMvc
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @Testcontainers
 class WorkflowApiTest {
 
@@ -337,7 +342,12 @@ class WorkflowApiTest {
                 .andExpect(jsonPath("$.info.title").value("Distributed Workflow Engine"))
                 .andExpect(jsonPath("$.paths['/api/v1/workflows']").exists())
                 .andExpect(jsonPath("$.paths['/api/v1/workflows/{id}']").exists())
-                .andExpect(jsonPath("$.components.securitySchemes.bearerAuth.scheme").value("bearer"));
+                .andExpect(jsonPath("$.paths['/api/v1/workflows/{id}/signals/{name}']").exists())
+                .andExpect(jsonPath("$.paths['/api/v1/workflows/{id}/queries/{name}']").exists())
+                .andExpect(jsonPath("$.paths['/api/v1/workflows/{id}/cancel']").exists())
+                .andExpect(jsonPath("$.paths['/api/v1/workflows/{id}/terminate']").exists())
+                .andExpect(jsonPath("$.components.securitySchemes.bearerAuth.scheme").value("bearer"))
+                .andExpect(jsonPath("$.security[0].bearerAuth").isArray());
     }
 
     @Test
@@ -346,8 +356,8 @@ class WorkflowApiTest {
         String[] paths = {
                 "/api/v1/workflows",
                 "/api/v1/workflows/" + UUID.randomUUID(),
-                "/api/v1/workflows/" + UUID.randomUUID() + "/signals",
-                "/api/v1/workflows/" + UUID.randomUUID() + "/queries",
+                "/api/v1/workflows/" + UUID.randomUUID() + "/signals/ping",
+                "/api/v1/workflows/" + UUID.randomUUID() + "/queries/phase",
                 "/api/v1/workflows/" + UUID.randomUUID() + "/cancel",
                 "/api/v1/workflows/" + UUID.randomUUID() + "/terminate"
         };
@@ -382,9 +392,27 @@ class WorkflowApiTest {
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.error").value("Not Found"));
 
-        mockMvc.perform(get("/api/v1/workflows/" + UUID.randomUUID() + "/signals")
+        UUID unknown = UUID.randomUUID();
+        mockMvc.perform(post("/api/v1/workflows/" + unknown + "/signals/ping")
+                        .header("Authorization", TestCredentials.AUTHORIZATION)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.error").value("Not Found"));
+        mockMvc.perform(post("/api/v1/workflows/" + unknown + "/queries/phase")
+                        .header("Authorization", TestCredentials.AUTHORIZATION)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.error").value("Not Found"));
+        mockMvc.perform(post("/api/v1/workflows/" + unknown + "/cancel")
                         .header("Authorization", TestCredentials.AUTHORIZATION))
-                .andExpect(status().isNotFound());
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.error").value("Not Found"));
+        mockMvc.perform(post("/api/v1/workflows/" + unknown + "/terminate")
+                        .header("Authorization", TestCredentials.AUTHORIZATION))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.error").value("Not Found"));
 
         mockMvc.perform(post("/api/v1/workflows")
                         .header("Authorization", TestCredentials.AUTHORIZATION)

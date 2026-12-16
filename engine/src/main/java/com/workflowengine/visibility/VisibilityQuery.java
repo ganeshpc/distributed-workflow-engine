@@ -129,7 +129,8 @@ public class VisibilityQuery {
                     row.getStatus(),
                     row.getStartTime(),
                     row.getCloseTime(),
-                    row.getTaskQueue()));
+                    row.getTaskQueue(),
+                    row.getParentWorkflowId()));
         }
         return new VisibilityPage(List.copyOf(hits), token);
     }

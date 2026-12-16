@@ -10,7 +10,8 @@ package com.workflowengine.api;
  * {@code TIMED_OUT} or {@code CANCELED} step status.
  *
  * <p>A crash after a {@code RUNNING} commit leaves the step {@code RUNNING}
- * (a leftover). Phase 1 does not re-invoke it.
+ * (a leftover). Since Phase 14 the recovery scanner republishes that activity at
+ * the same attempt while its deadline is not due; Phase 1 did not re-invoke it.
  */
 public enum StepStatus {
 

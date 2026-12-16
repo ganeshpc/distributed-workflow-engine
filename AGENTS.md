@@ -26,7 +26,7 @@ The code through Phase 7 is the current-state core (Conductor / Step Functions /
 
 Honesty labels used in `docs/architecture.md`:
 
-- **Phase 1** — implemented. Single Spring Boot process + PostgreSQL. Linear `ORDER` saga. In-process stub activities. REST start/query. No auto-resume.
+- **Phase 1** — implemented, and later phases changed it. It shipped one process, PostgreSQL, a linear `ORDER` saga, in-process stubs, and REST start/get. It did not auto-resume. Phase 5 removed the in-process invoker. Phase 14 resumes by republishing history. The live rules are the current contract in `docs/architecture.md`.
 - **Planned** — later increment. Do not start unless the user asked for that phase.
 - **Theoretical** — discussed, and not part of the Temporal-clone destination unless a later revision promotes it.
 
@@ -34,7 +34,7 @@ Current code is Phases 15–23. Phase 22 is the production platform: a bearer to
 
 Phase 17: `Workflow.sleep` records `START_TIMER`. The engine appends `TIMER_STARTED` with `fire_at` from its `Clock` (never the worker clock) and a `workflow_timer` row (Flyway `V9`). `TimerPoller` appends `TIMER_FIRED` once, deletes that row, and schedules a workflow task when none is outstanding, and only for a stored shard this process owns or prefers. A non-owner leaves the row. A restart of the owner fires a row that is still there and cannot fire it twice. `POST /api/v1/workflows/{id}/signals/{name}` appends `WORKFLOW_SIGNALED` when this process holds the execution's stored shard: 404 unknown, 409 closed when the owner sees it (including `CONTINUED_AS_NEW`), 503 when this process does not hold the shard (nothing is appended and the shard is not acquired), 202 accepted. The JSON body is not logged at INFO. If a workflow task is outstanding, its completion schedules the follow-up so the signal is not lost. `POST /api/v1/workflows/{id}/queries/{name}` publishes `workflow.queries.<queue>` (full history) and waits `workflow.query.timeout-ms` (default 3000). No answer is 504. A publish failure is 503. A query appends nothing, takes no shard lease, and may run on any server. Query results use a per-owner consumer group so the process that is waiting receives the reply. A query of a parent parked on a running child answers from that replay. Query and signal handlers must not call `Workflow`. `TIMER_SIGNAL` is registered on the engine and the worker only when `spring.profiles.active` includes `test`. The engine bean is `TimerSignalWorkflowConfiguration` in main sources, so a deployed engine with that profile admits the type. The worker `test` profile also subscribes to `timer-signal-workflows`.
 
-Phase 19: a child workflow is a new run on that same queue path. `Workflow.executeChild` parks on `START_CHILD_WORKFLOW`. `LinkedExecutions` writes `CHILD_WORKFLOW_STARTED` and admits the child in the same Postgres transaction (not XA), with `task_queue` copied from the child type's definition. The new run stores the parent's `shard_id` and does not recompute it from the new id, so one fence covers the parent event, the new run, both visibility tasks, and a later child-close. A child whose id would hash onto another shard still completes on the parent's owner. The child's task token is minted when that task is first routed for publish, not inside the parent's dirty transaction, so the parent's `@Version` still rises once and the child stays at 0. The smaller run id is locked first when a child close also updates the parent. Parent close policy is abandon, including when Phase 23 cancels or terminates the parent: the child sees no cancel and no terminate and keeps running. Terminate of that parent fences the shared shard once and does not write the child. Continue-as-new closes the run as `CONTINUED_AS_NEW` and admits a new run id on the same shard in that same transaction; `lineage_id` ties the chain, and `GET /api/v1/workflows/{id}` returns that run only (`continuedWorkflowId` / `continuedFromWorkflowId`). The new run's history starts empty. Pending timers are deleted and are not copied. Signals already recorded stay on the closed run and are not copied. Stickiness is not copied, so the new run does not reuse another run's sticky cache entry. The first workflow-task completion moves `PENDING` to `RUNNING` in that transaction even when the task schedules no activity, so a timer-only or signal-only run is not left `PENDING` at version 1. ORDER still schedules its first activity in that same transaction, so its terminal versions stay 11 / 3 / 11. Probe types `PARENT_CHILD`, `CHILD_ECHO`, `CONTINUE_RUN`, `SIGNAL_CONTINUE`, and `TIMER_CONTINUE` exist only on the `test` profile and use the `order-workflows` queue.
+Phase 19: a child workflow is a new run on that same queue path. `Workflow.executeChild` parks on `START_CHILD_WORKFLOW`. `LinkedExecutions` writes `CHILD_WORKFLOW_STARTED` and admits the child in the same Postgres transaction (not XA), with `task_queue` copied from the child type's definition. The new run stores the parent's `shard_id` and does not recompute it from the new id, so one fence covers the parent event, the new run, both visibility tasks, and a later child-close. A child whose id would hash onto another shard still completes on the parent's owner. The child's task token is minted when that task is first routed for publish, not inside the parent's dirty transaction, so the parent's `@Version` still rises once and the child stays at 0. The smaller run id is locked first when a child close also updates the parent. Parent close policy is abandon, including when Phase 23 cancels or terminates the parent: the child sees no cancel and no terminate and keeps running. Terminate of that parent fences the shared shard once and does not write the child. Continue-as-new closes the run as `CONTINUED_AS_NEW` and admits a new run id on the same shard in that same transaction; `lineage_id` ties the chain, and `GET /api/v1/workflows/{id}` returns that run only (`continuedWorkflowId` / `continuedFromWorkflowId`). The new run's history starts empty. Pending timers are deleted and are not copied. Signals already recorded stay on the closed run and are not copied. Stickiness is not copied, so the new run does not reuse another run's sticky cache entry. The first workflow-task completion moves `PENDING` to `RUNNING` in that transaction even when the task schedules no activity, so a timer-only or signal-only run is not left `PENDING` at version 1. ORDER still schedules its first activity in that same transaction, so its terminal versions stay 11 / 3 / 11. Probe types `PARENT_CHILD`, `CHILD_ECHO`, `CONTINUE_RUN`, `SIGNAL_CONTINUE`, `TIMER_CONTINUE`, and `HOLD_CONTINUE` exist only on the `test` profile and use the `order-workflows` queue.
 
 Phase 20 visibility follows shard ownership. Each append transaction, after the shard fence, writes one `visibility_task` (including `shard_id`) in `beforeCommit`. A linked run's task carries the inherited shard, so the parent's owner indexes the child. `VisibilityIndexer` on the `visibility-` thread drains only tasks for shards this process holds, so two servers do not race, and upserts `workflow_visibility`. The list can lag history. `GET /api/v1/workflows/{id}` is still a point read of the projection. `GET /api/v1/workflows` lists the index (`type`, `status`, `startTimeFrom` inclusive, `startTimeTo` exclusive, `pageSize` 1..100, opaque `nextPageToken`) and does not return input, output, or the idempotency key. The row copies `task_queue` from the instance and `parent_workflow_id` when the run is a child. `CONTINUED_AS_NEW`, `CANCELED`, and `TERMINATED` are indexed as terminal, with a close time. A child run and a timer-only or signal-only run are indexed the same way. There is no high-water mark: a task that commits later is still applied, and an older `event_id` does not overwrite a newer row. The index does not change `@Version`. `@Version` counts stay 11 / 3 / 11. Schema is `V7__task_queues.sql`, `V9__timers.sql`, `V11__child_and_continue_as_new.sql`, `V12__visibility.sql`, `V13__shard_ownership.sql`, and `V15__cancel_heartbeat_retry.sql`. Flyway's current version is 15, the highest migration present. `V15` keeps `CONTINUED_AS_NEW` in the status check and adds `CANCELED` and `TERMINATED`.
 
@@ -121,7 +121,7 @@ These are load-bearing. A PR that violates them is out of spec even if tests are
 
 ### Product shape
 
-- PostgreSQL is the source of truth for orchestration metadata. Kafka, when it appears, is transport only.
+- PostgreSQL is the source of truth for orchestration metadata. Kafka is transport only. It is not the source of truth.
 - The engine owns workflow/step lifecycle. It does **not** own orders, inventory, payments, shipments, or notifications.
 - Stubs return canned JSON. They do not check stock or talk to a card network. Do not add business tables to the engine schema.
 - No XA / two-phase commit. Ever.
@@ -190,7 +190,7 @@ Every append transaction changes `last_event_id`, so `@Version` rises by exactly
 - Every activity receives `workflowInputJson` re-serialized from instance `input_json` (same JSON **value** for every step). Not the raw HTTP bytes.
 - `stepInputJson` is always `null`. Step `input_json` stays SQL `NULL`.
 - Do not chain step N-1 `output_json` into step N.
-- On instance `COMPLETED`, copy the last step’s `output_json`. On `FAILED` / in-flight, instance `output_json` is `null`.
+- On instance `COMPLETED`, `output_json` is the `WORKFLOW_COMPLETED` payload (the workflow function's return value). For `ORDER` that is the last step's output; a run with no activities completes with a payload and no step rows. On `FAILED` / in-flight, instance `output_json` is `null`.
 
 ### Identity and idempotency
 
@@ -247,7 +247,7 @@ Error bodies are generic (`Bad Request`, `Unauthorized`, `Forbidden`, `Not Found
 - JSON payloads are `JSONB`. Row timestamps such as `created_at` are `TIMESTAMPTZ`, assigned by PostgreSQL. Map those with Hibernate `@Generated` / `insertable=false, updatable=false`. Tests must not assert equality with `Instant.now()` from the JVM. Phase 17 `fire_at` on `workflow_event` and `workflow_timer` is the engine `Clock`, not PostgreSQL `now()`.
 - Step order is `workflow_step.position`. Names are not an order. Do not `ORDER BY started_at`.
 - `workflow_event` is append-only and is written only in the transition transaction that updates the projection. Do not update or delete those rows.
-- Do not add a `TIMED_OUT` status. Phase 3 records start-to-close timeouts as `ACTIVITY_TIMED_OUT` with error `TIMED_OUT` and column `deadline_at`. Phase 23 records a missed heartbeat as `HEARTBEAT_TIMEOUT` and adds instance statuses `CANCELED` and `TERMINATED` (`V15`). `COMPENSATING` / `COMPENSATED` have been in the schema since Phase 7. `CONTINUED_AS_NEW` has been in the schema since Phase 19. `V15` must keep it.
+- Do not add a `TIMED_OUT` status. A start-to-close timeout on the last allowed attempt is recorded as `ACTIVITY_TIMED_OUT` with error `TIMED_OUT` (column `deadline_at`); earlier attempts are retried by policy without an event (Phase 23). Phase 23 records a missed heartbeat as `HEARTBEAT_TIMEOUT` and adds instance statuses `CANCELED` and `TERMINATED` (`V15`). `COMPENSATING` / `COMPENSATED` have been in the schema since Phase 7. `CONTINUED_AS_NEW` has been in the schema since Phase 19. `V15` must keep it.
 - Schema PRs after Phase 1 are expand/contract if rows exist that matter.
 
 New migrations: `V{n}__{snake_description}.sql`. Never edit an applied `V1__init.sql` once this database has been used beyond a disposable laptop drop. Phase 22 database roles are created by the Compose init scripts, not by Flyway. `V14` only revokes `workflow_runtime` on `flyway_schema_history`.
@@ -336,8 +336,8 @@ Lombok-generated members (`@Getter`/`@Setter`/`@RequiredArgsConstructor`/`@Slf4j
 Write complete sentences. Do not restate the class name. Cover all of the following when they apply; if one does not apply, say so briefly (for example "Not thread-safe; request-scoped" or "No special failure handling beyond letting exceptions propagate to `RestExceptionHandler`").
 
 1. **What the type represents or is responsible for.** One or two sentences. Be precise about the boundary (HTTP adapter vs admission vs executor vs persistence vs stub).
-2. **Role in the architecture** when that is not obvious from the package. Name the collaborators and the direction of the dependency. Point to the phase (`Phase 1` / `Planned`) when the type is a temporary seam (`InProcessActivityInvoker`, stubs, `failAt`).
-3. **Important invariants or lifecycle behavior.** Examples: admit snapshot must remain `PENDING`/`version=0`; `@Version` is the only incrementer; step `position` is order; `output_json` is copied only on instance `COMPLETED`; leftover `RUNNING` is stuck until Phase 2.
+2. **Role in the architecture** when that is not obvious from the package. Name the collaborators and the direction of the dependency. Point to the phase when the type is a seam a later phase replaced (`failAt` is test-profile only).
+3. **Important invariants or lifecycle behavior.** Examples: admit snapshot must remain `PENDING`/`version=0`; `@Version` is the only incrementer; step `position` is order; `output_json` is copied only on instance `COMPLETED`; a lost task is republished by `RecoveryScanner` for a shard this process holds.
 4. **Important concurrency or thread-safety characteristics.** Which thread runs it (Tomcat request, `workflow-` executor, later scanner). Whether two threads may touch the same instance. What the unique-key and `@Version` races mean. Whether the type is immutable, request-scoped, or a process-wide singleton.
 5. **Important failure or error-handling behavior.** What it returns vs throws. Request-thread HTTP mapping vs executor-thread log-and-stop. Invoker never throws for stub/business failure. Unique-violation reload. Generic error bodies.
 
@@ -352,7 +352,7 @@ When a type or package introduces a project concept, the Javadoc (type, `package
 | Idempotent admission | `StartWorkflowService`, unique index on `idempotency_key` |
 | Leftover (`PENDING` never-started, `RUNNING` mid-step) | `WorkflowExecutor`, Phase 1 crash contract |
 | `@Version` / optimistic concurrency | `WorkflowInstanceEntity` |
-| Sync in-process `ActivityInvoker` vs later async dispatch | `ActivityInvoker`, `InProcessActivityInvoker` |
+| Worker activity invoke | `WorkerActivityInvoker`. The Phase 1 in-process invoker is gone. |
 | `failAt` demo failure injection | stub package / `StubSupport` |
 | Admit snapshot vs polled `GET` | `WorkflowController`, `AdmissionResult` |
 | Visibility index (list that can lag history; not the projection) | `VisibilityTaskWriter`, `VisibilityIndexer`, `package-info` in `com.workflowengine.visibility` |
@@ -383,7 +383,7 @@ When you add a new concept (retry policy, `next_attempt_at`, outbox, compensatio
 - Document thread: "runs on the HTTP request thread" vs "runs on `workflowTaskExecutor`" vs "must be called with no open workflow transaction".
 - Use `{@code …}` for types, method names, JSON fields, SQL identifiers, and status values.
 - Use `@implNote` for implementation constraints (do not reload after submit; do not catch `Exception` on the executor and convert to step `FAILED`).
-- Use `@apiNote` for caller-facing warnings (Phase 1 does not resume; `201` is not terminal).
+- Use `@apiNote` for caller-facing warnings (`201` is not terminal; a lost task is republished, it is not left stuck the way Phase 1 left it).
 - Do not write Javadoc that only repeats the identifier (`/** The id. */`). If there is nothing to add, the member is probably in the wrong place or should be documented as part of the type.
 
 ### Style
@@ -443,7 +443,7 @@ No Prometheus, Jaeger, ELK, or Zipkin in Compose until Phase 11.
 ## Testing
 
 - JUnit Jupiter. AssertJ. Testcontainers 2 `postgres:16` (`org.testcontainers.postgresql.PostgreSQLContainer`) with `@ServiceConnection` for persistence and API tests.
-- No Kafka Testcontainers until Phase 5.
+- Kafka delivery tests use Testcontainers. Do not mock the broker for those tests.
 - Do not mock PostgreSQL for state-machine tests. The point is committed visibility.
 - Do not use `Instant.now()` equality against DB timestamps.
 - Do not `assertEquals` snapshot JSON against the raw POST body (JSONB re-serializes).
@@ -526,7 +526,7 @@ Phase 22: bearer API keys on `/api/v1/**`, TLS at Caddy, runtime DB roles with D
 
 Refuse even if it photographs well. Changing these requires an architecture-doc revision, not a drive-by PR.
 
-- Five microservices, Kafka, gRPC, or empty worker modules on a Phase 1/2 change
+- gRPC, a fifth service, or an empty worker module. Kafka is already the task carrier (see the next bullet)
 - Kafka (or anything else) as source of truth for workflow state
 - Shared business tables in the engine database
 - XA / 2PC

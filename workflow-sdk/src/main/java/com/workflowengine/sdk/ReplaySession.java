@@ -35,7 +35,7 @@ import java.util.function.BooleanSupplier;
  */
 final class ReplaySession {
 
-    /** How many activity, timer, or await calls have parked since the JVM started. */
+    /** How many activity, timer, await, or child-workflow calls have parked since the JVM started. */
     static final AtomicInteger PARKS = new AtomicInteger();
 
     /**

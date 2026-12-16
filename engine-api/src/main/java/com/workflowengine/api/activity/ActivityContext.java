@@ -16,8 +16,9 @@ import java.util.UUID;
  * @param attempt current attempt after the step-start transaction incremented it
  * @param workflowInputJson JSON text from {@code workflow_instance.input_json}; never null
  * @param stepInputJson Phase 1 always null
- * @param heartbeatDetails details from the previous attempt's last heartbeat;
- * null on the first attempt and when that attempt never heartbeated. Phase 23.
+ * @param heartbeatDetails details from the last heartbeat recorded for this activity
+ * (stored on the in-flight retry row, so a retry or a republish of the same attempt
+ * sees them); null when it has never heartbeated. Phase 23.
  * Not a history event. The retry attempt reads them here.
  */
 public record ActivityContext(

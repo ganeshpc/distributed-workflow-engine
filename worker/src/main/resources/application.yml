@@ -3,14 +3,17 @@ spring:
     web-application-type: none
   datasource:
     url: jdbc:postgresql://localhost:5433/worker
-    username: worker
-    password: worker
+    # Least-privilege role on the worker database. Local demo password only.
+    username: ${WORKER_DB_USERNAME:worker_runtime}
+    password: ${WORKER_DB_PASSWORD:worker_runtime}
   jpa:
     hibernate:
       ddl-auto: none
   flyway:
     enabled: true
     locations: classpath:db/worker
+    # Compose and the host run set SPRING_FLYWAY_USER to worker_migrator.
+    # Unset here so tests keep the datasource user. Not the bootstrap superuser.
   kafka:
     bootstrap-servers: localhost:9092
     consumer:

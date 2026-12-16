@@ -10,8 +10,10 @@ import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
  *
  * <p>Scans the engine packages only. Activity stubs live in the worker
  * process and must not be component-scanned here, including when a test
- * classpath contains the worker jar. Listens on port 8080. Actuator exposes
- * {@code health} only.
+ * classpath contains the worker jar. Listens on port 8080 inside the process.
+ * Compose does not publish that port; TLS ends at the edge proxy. Actuator
+ * exposes {@code health} only. {@code /api/v1} requires a bearer API key, and
+ * startup fails when {@code workflow.auth.api-keys} is empty.
  *
  * <p>Entity and repository scans stay on {@code com.workflowengine.persistence},
  * {@code com.workflowengine.history}, {@code com.workflowengine.matching},

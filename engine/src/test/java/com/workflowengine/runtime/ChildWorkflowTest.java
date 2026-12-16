@@ -12,6 +12,7 @@ import com.workflowengine.persistence.WorkflowInstanceEntity;
 import com.workflowengine.persistence.WorkflowInstanceRepository;
 import com.workflowengine.timer.WorkflowTimerRepository;
 import com.workflowengine.support.KafkaWorkers;
+import com.workflowengine.support.TestCredentials;
 import com.workflowengine.support.WorkflowAwait;
 import com.workflowengine.worker.workflow.WorkflowTaskBlockHook;
 import org.junit.jupiter.api.AfterAll;
@@ -45,7 +46,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * <p>The probe types exist only on the {@code test} profile. ORDER is not used,
  * so its terminal versions stay untouched. Timeouts are widened so a busy
  * machine does not record a workflow-task retry into a history this test
- * asserts is short.
+ * asserts is short. HTTP calls send {@link com.workflowengine.support.TestCredentials},
+ * the same bearer token the Phase 22 filter requires on these routes.
  */
 class ChildWorkflowTest {
 
@@ -393,6 +395,7 @@ class ChildWorkflowTest {
 
     private int postAction(UUID id, String action) throws Exception {
         HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + "/api/v1/workflows/" + id + "/" + action))
+                .header("Authorization", TestCredentials.AUTHORIZATION)
                 .POST(HttpRequest.BodyPublishers.noBody())
                 .build();
         return HTTP.send(request, HttpResponse.BodyHandlers.ofString()).statusCode();
@@ -446,6 +449,7 @@ class ChildWorkflowTest {
                 + "\",\"input\":" + input + "}";
         HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + "/api/v1/workflows"))
                 .header("Content-Type", "application/json")
+                .header("Authorization", TestCredentials.AUTHORIZATION)
                 .POST(HttpRequest.BodyPublishers.ofString(body))
                 .build();
         HttpResponse<String> response = HTTP.send(request, HttpResponse.BodyHandlers.ofString());
@@ -472,6 +476,7 @@ class ChildWorkflowTest {
     private int postSignal(UUID id, String name, String body) throws Exception {
         HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + "/api/v1/workflows/" + id + "/signals/" + name))
                 .header("Content-Type", "application/json")
+                .header("Authorization", TestCredentials.AUTHORIZATION)
                 .POST(HttpRequest.BodyPublishers.ofString(body))
                 .build();
         return HTTP.send(request, HttpResponse.BodyHandlers.ofString()).statusCode();
@@ -480,13 +485,17 @@ class ChildWorkflowTest {
     private HttpResponse<String> postQuery(UUID id, String name) throws Exception {
         HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + "/api/v1/workflows/" + id + "/queries/" + name))
                 .header("Content-Type", "application/json")
+                .header("Authorization", TestCredentials.AUTHORIZATION)
                 .POST(HttpRequest.BodyPublishers.ofString("{}"))
                 .build();
         return HTTP.send(request, HttpResponse.BodyHandlers.ofString());
     }
 
     private JsonNode get(UUID id) throws Exception {
-        HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + "/api/v1/workflows/" + id)).GET().build();
+        HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + "/api/v1/workflows/" + id))
+                .header("Authorization", TestCredentials.AUTHORIZATION)
+                .GET()
+                .build();
         HttpResponse<String> response = HTTP.send(request, HttpResponse.BodyHandlers.ofString());
         assertThat(response.statusCode()).isEqualTo(200);
         return JSON.readTree(response.body());

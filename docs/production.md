@@ -10,13 +10,13 @@ The code that is real:
 | TLS edge | `docker/caddy/Caddyfile`, `scripts/generate-dev-certs.sh` |
 | DB roles | `docker/postgres/init-*-roles.sh`, `db/engine-privileges.sql`, `db/worker-privileges.sql`, `V14__runtime_role_flyway_history.sql` |
 
-Postgres history stays the source of truth. Kafka stays the carrier for tasks and results. Phase 21 shard leases stay the rule for who may append.
+Postgres history stays the source of truth. Kafka stays the carrier for tasks and results. Phase 21 shard leases are implemented and stay the rule for who may append and who may index visibility. `ShardOwnership.fence` is that check: a stale epoch writes zero events and no visibility task. `GET /api/v1/workflows` is under the same bearer prefix as every other `/api/v1` route.
 
 ## Authentication
 
 **Problem.** Anyone who can open the HTTP port can admit a workflow, read its input, and replay an idempotency key. That input is customer data.
 
-**Design.** Every path that is `/api/v1` or starts with `/api/v1/` requires `Authorization: Bearer <token>`. Accepted tokens are the comma-separated secret `WORKFLOW_AUTH_API_KEYS`. The packaged `application.yml` has no default token. An empty list aborts startup, so a forgotten secret fails closed. The filter hashes each configured token and the presented token with SHA-256 and compares the digests with `MessageDigest.isEqual`, always walking the whole list. Missing, malformed, and unknown tokens all return `401` and `{"error":"Unauthorized"}`, plus `WWW-Authenticate: Bearer` with no error detail. The header is never logged. A token in the query string is ignored, because query strings land in access logs. `/actuator/health` is outside the prefix so the proxy can probe the process. `/scalar` and `/v3/api-docs` are also outside it.
+**Design.** Every path that is `/api/v1` or starts with `/api/v1/` requires `Authorization: Bearer <token>`. That includes the visibility list `GET /api/v1/workflows`. Accepted tokens are the comma-separated secret `WORKFLOW_AUTH_API_KEYS`. The packaged `application.yml` has no default token. An empty list aborts startup, so a forgotten secret fails closed. The filter hashes each configured token and the presented token with SHA-256 and compares the digests with `MessageDigest.isEqual`, always walking the whole list. Missing, malformed, and unknown tokens all return `401` and `{"error":"Unauthorized"}`, plus `WWW-Authenticate: Bearer` with no error detail. The header is never logged. A token in the query string is ignored, because query strings land in access logs. `/actuator/health` is outside the prefix so the proxy can probe the process. `/scalar` and `/v3/api-docs` are also outside it.
 
 The prefix is the whole authorization boundary. A later phase can add `/signals`, `/queries`, `/cancel`, `/terminate`, or a list route under `/api/v1/` and the filter already covers it.
 
@@ -74,7 +74,7 @@ Compose init then creates two login roles per database:
 
 The migrator has `USAGE` and `CREATE` on schema `public`. The runtime has `USAGE` only, plus DML. `CONNECT` is revoked from `PUBLIC` and granted to those two roles. Neither role is a superuser.
 
-`ALTER DEFAULT PRIVILEGES FOR ROLE workflow_migrator` grants `SELECT`, `INSERT`, `UPDATE`, `DELETE` on future tables, `USAGE`/`SELECT`/`UPDATE` on future sequences, and `EXECUTE` on future functions to the runtime role. A later migration (visibility, cancellation, and anything through V15) runs as the migrator, and the new tables are writable without editing this phase. The same statement exists for the worker migrator.
+`ALTER DEFAULT PRIVILEGES FOR ROLE workflow_migrator` grants `SELECT`, `INSERT`, `UPDATE`, `DELETE` on future tables, `USAGE`/`SELECT`/`UPDATE` on future sequences, and `EXECUTE` on future functions to the runtime role. The grant is in place before Flyway runs, so tables that migration creates are writable without editing this script. That includes `visibility_task` and `workflow_visibility` (`V12`) and `shard_lease` (`V13`), and it includes a later migration such as cancellation. The same statement exists for the worker migrator.
 
 Flyway creates `flyway_schema_history` as the migrator, so the default grant would include it. `V14` revokes that grant when `workflow_runtime` exists. Tests that never create the role skip the revoke. The worker has no matching migration; `worker_runtime` can also DML the worker's Flyway history table. Tightening that is a one-statement worker migration when a phase next touches the worker schema.
 
@@ -94,7 +94,7 @@ Demo passwords are the role names (`workflow_runtime`, and so on). They are loca
 
 **Temporal.** Schema setup is a separate tool (`temporal-sql-tool` / `temporal-cassandra-tool`) run as a privileged user. The frontend, history, and matching services connect as a server user that can read and write the tables and cannot rebuild the schema. Visibility can use yet another user. We have two databases (engine history, worker attempt store) instead of Temporal's several services, and the same split inside each.
 
-**This project.** `SPRING_DATASOURCE_*` is the runtime role. `SPRING_FLYWAY_*` is the migrator. Tests that are not the privilege test still use the Testcontainers superuser, so they do not depend on Compose. `RuntimeRolePrivilegeTest` and `WorkerRuntimeRolePrivilegeTest` create the roles, run Flyway as the migrator, and assert `CREATE TABLE` fails for the runtime role.
+**This project.** `SPRING_DATASOURCE_*` is the runtime role. `SPRING_FLYWAY_*` is the migrator. Tests that are not the privilege test still use the Testcontainers superuser, so they do not depend on Compose. `RuntimeRolePrivilegeTest` and `WorkerRuntimeRolePrivilegeTest` create the roles, run Flyway as the migrator, and assert `CREATE TABLE` fails for the runtime role. The engine test also inserts, updates, and deletes `visibility_task`, `workflow_visibility`, and `shard_lease` as `workflow_runtime`.
 
 ## Deployment topology
 
@@ -181,7 +181,7 @@ Continue-as-new is the other lever: a workflow that would otherwise grow without
 
 ## More than one shard owner
 
-**Not turned on in Compose.** Phase 21 already implements the ownership rule. Tests run two engine contexts against one Postgres. This Compose file still starts one engine. `replicas: 2` without a plan just makes two processes fight for the same shards.
+**Not turned on in Compose.** The lease and the fence are implemented (Phase 21). `ShardOwnership` acquires `shard_lease`. `epoch` is the fencing token: it increments when a process acquires, steals, or releases a shard. `ShardOwnership.fence`, inside the append transaction, locks that row and appends only when this process still holds the epoch it acquired. A stale owner writes zero events and no visibility task. `VisibilityIndexer` drains `visibility_task` only for shards this process holds. Tests run two engine contexts against one Postgres. This Compose file still starts one engine. `replicas: 2` without disjoint `workflow.shard.prefer` ranges makes two processes fight for the same shards.
 
 **Problem.** One engine process is one failure domain and one CPU. A crash waits out the lease before anybody else appends.
 
@@ -205,7 +205,7 @@ Compose stays at one replica so a laptop does not run two JVMs and so a reviewer
 
 **Temporal.** History is sharded. One history host owns a shard. `rangeId` is the fencing token; a stale owner with a lower range id cannot append. A shard controller steals shards whose owner has missed heartbeats. Matching is a different service and is also sharded. Frontend is stateless and can be replicated freely. Our engine is frontend plus history in one process, so replicating it means replicating both, and the lease is what keeps the history half single-writer.
 
-**This project.** `shard_lease.epoch` is the range id. The `shard-lease-` thread is the heartbeat. There is no separate shard controller: each process tries to acquire on its own tick. That is enough for a fixed set of replicas. It is not a membership protocol.
+**This project.** `shard_lease.epoch` is the range id, and it is the token `ShardOwnership.fence` checks on every append. The `shard-lease-` thread renews the lease from the engine clock and is the heartbeat. There is no separate shard controller: each process tries to acquire on its own tick. That is enough for a fixed set of replicas. It is not a membership protocol. Visibility follows the same lease. The append transaction enqueues one `visibility_task` only after the fence succeeds, and only the holder of that shard applies the row.
 
 ## Kafka authentication
 
@@ -243,7 +243,7 @@ Logs stay key=value with `workflowId`, `type`, `step`, `attempt`, `status`, `ver
 
 **Failure.** A health check that requires the database will mark the process down when Postgres blips, and the proxy will stop sending it traffic, which is what we want for admits. A health check that only checks the JVM will keep sending traffic into a process that cannot append. The current check is the Spring health endpoint, which includes the database when the datasource health indicator is on. A lease that this process does not hold is not a health failure: another replica may hold it. Do not fail the pod because `prefer` shards are owned elsewhere.
 
-**Temporal.** Server metrics cover persistence latency, shard lock latency, and poll rates. SDKs emit workflow and activity metrics. The Web UI reads visibility. We have `GET` of one projection and health. Visibility is Phase 20. The UI is not this phase.
+**Temporal.** Server metrics cover persistence latency, shard lock latency, and poll rates. SDKs emit workflow and activity metrics. The Web UI reads visibility. We have `GET` of one projection, the Phase 20 visibility list, and health. The UI is not this phase.
 
 ## CI
 

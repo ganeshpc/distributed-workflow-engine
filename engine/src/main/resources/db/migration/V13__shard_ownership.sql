@@ -12,6 +12,9 @@
 -- Expand-only. Rows that already existed get shard_id 0, which may not match
 -- the hash, and this process will not append to them. Drop the local volume
 -- when upgrading a laptop database (docker compose down -v).
+--
+-- visibility_task (V12) stores the same shard_id so each server indexes only
+-- shards it holds. Existing queue rows get 0, same as an upgraded instance.
 
 ALTER TABLE workflow_instance ADD COLUMN shard_id INT;
 UPDATE workflow_instance SET shard_id = 0 WHERE shard_id IS NULL;
@@ -31,3 +34,11 @@ CREATE TABLE shard_lease (
     CONSTRAINT chk_shard_lease_shard_id CHECK (shard_id >= 0),
     CONSTRAINT chk_shard_lease_epoch CHECK (epoch >= 1)
 );
+
+ALTER TABLE visibility_task ADD COLUMN shard_id INT;
+UPDATE visibility_task SET shard_id = 0 WHERE shard_id IS NULL;
+ALTER TABLE visibility_task ALTER COLUMN shard_id SET NOT NULL;
+ALTER TABLE visibility_task ADD CONSTRAINT chk_visibility_task_shard_id
+    CHECK (shard_id >= 0);
+CREATE INDEX idx_visibility_task_shard_due
+    ON visibility_task (shard_id, not_before, id);

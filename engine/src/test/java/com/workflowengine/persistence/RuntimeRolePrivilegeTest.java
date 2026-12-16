@@ -25,11 +25,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * The engine runtime role can change rows and cannot run DDL.
  *
  * <p>Flyway applies the engine migrations as {@code workflow_migrator}.
- * {@code workflow_runtime} then fails {@code CREATE TABLE}. A table created
- * by the migrator after migrate (a stand-in for a later phase) is writable
- * by the runtime role, which is what {@code ALTER DEFAULT PRIVILEGES} is for.
- * The container superuser only bootstraps the roles. Neither application role
- * is a superuser.
+ * {@code workflow_runtime} then fails {@code CREATE TABLE}. Tables from
+ * {@code V12} ({@code visibility_task}, {@code workflow_visibility}) and
+ * {@code V13} ({@code shard_lease}) are writable, because
+ * {@code ALTER DEFAULT PRIVILEGES FOR ROLE} the migrator was applied before
+ * Flyway created them. A table created by the migrator after migrate (a
+ * stand-in for a later phase) is writable for the same reason. The container
+ * superuser only bootstraps the roles. Neither application role is a superuser.
  */
 @Testcontainers
 class RuntimeRolePrivilegeTest {
@@ -69,6 +71,9 @@ class RuntimeRolePrivilegeTest {
 
         try (Connection admin = connect(postgres.getUsername(), postgres.getPassword())) {
             assertThat(owner(admin, "workflow_instance")).isEqualTo(MIGRATOR);
+            assertThat(owner(admin, "visibility_task")).isEqualTo(MIGRATOR);
+            assertThat(owner(admin, "workflow_visibility")).isEqualTo(MIGRATOR);
+            assertThat(owner(admin, "shard_lease")).isEqualTo(MIGRATOR);
             assertThat(roleFlag(admin, MIGRATOR, "rolsuper")).isFalse();
             assertThat(roleFlag(admin, RUNTIME, "rolsuper")).isFalse();
         }
@@ -85,6 +90,41 @@ class RuntimeRolePrivilegeTest {
                     """);
             execute(runtime, "UPDATE shard_lease SET owner_id = 'privilege-test-2' WHERE shard_id = 0");
             execute(runtime, "DELETE FROM shard_lease WHERE shard_id = 0");
+            execute(runtime, """
+                    INSERT INTO visibility_task (
+                        id, workflow_id, event_id, workflow_type, status, start_time, shard_id)
+                    VALUES (
+                        '00000000-0000-0000-0000-000000000001',
+                        '00000000-0000-0000-0000-000000000002',
+                        1, 'ORDER', 'PENDING', now(), 0)
+                    """);
+            execute(runtime, """
+                    UPDATE visibility_task SET status = 'RUNNING'
+                    WHERE id = '00000000-0000-0000-0000-000000000001'
+                    """);
+            execute(runtime, """
+                    INSERT INTO workflow_visibility (
+                        workflow_id, workflow_type, status, start_time, last_event_id)
+                    VALUES (
+                        '00000000-0000-0000-0000-000000000002',
+                        'ORDER', 'RUNNING', now(), 1)
+                    """);
+            execute(runtime, """
+                    UPDATE workflow_visibility SET status = 'COMPLETED', last_event_id = 2
+                    WHERE workflow_id = '00000000-0000-0000-0000-000000000002'
+                    """);
+            assertThat(count(runtime, "visibility_task")).isEqualTo(1);
+            assertThat(count(runtime, "workflow_visibility")).isEqualTo(1);
+            execute(runtime, """
+                    DELETE FROM visibility_task
+                    WHERE id = '00000000-0000-0000-0000-000000000001'
+                    """);
+            execute(runtime, """
+                    DELETE FROM workflow_visibility
+                    WHERE workflow_id = '00000000-0000-0000-0000-000000000002'
+                    """);
+            assertThat(count(runtime, "visibility_task")).isZero();
+            assertThat(count(runtime, "workflow_visibility")).isZero();
         }
 
         try (Connection migrator = connect(MIGRATOR, MIGRATOR_PASSWORD)) {

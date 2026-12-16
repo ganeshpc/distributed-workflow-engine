@@ -14,12 +14,14 @@ import java.util.UUID;
  *
  * @param eventId monotonic id within the execution, starting at 1
  * @param eventType what was recorded; not null
- * @param activityName activity for {@code ACTIVITY_*} events; null otherwise
+ * @param activityName activity for {@code ACTIVITY_*} events; the change id
+ * for {@code MARKER_RECORDED}; null otherwise
  * @param scheduledEventId for an activity result or timeout, the id of its
  * {@code ACTIVITY_SCHEDULED} event; for a workflow-task result or timeout, the
  * id of its {@code WORKFLOW_TASK_SCHEDULED} event; null otherwise
- * @param attempt workflow-task attempt on {@code WORKFLOW_TASK_*} events, or the
- * activity attempt on {@code ACTIVITY_*} events; null otherwise
+ * @param attempt workflow-task attempt on {@code WORKFLOW_TASK_*} events, the
+ * activity attempt on {@code ACTIVITY_*} events, or the chosen version on
+ * {@code MARKER_RECORDED}; null otherwise
  * @param payloadJson workflow input on {@code WORKFLOW_ADMITTED}, activity output
  * on {@code ACTIVITY_COMPLETED} (and on {@code ACTIVITY_FAILED} when the worker
  * sent one), the result on {@code WORKFLOW_COMPLETED}, the child input on
@@ -50,4 +52,34 @@ public record HistoryEvent(
         UUID relatedWorkflowId,
         String workflowType
 ) {
+
+    /**
+     * An event that names no other run.
+     *
+     * <p>Markers and the events Phase 18 recorded use this shape. The parent,
+     * the related run, and the child workflow type are null. Child and
+     * continue-as-new events use the canonical constructor.
+     *
+     * @param eventId monotonic id within the execution, starting at 1
+     * @param eventType what was recorded; not null
+     * @param activityName activity name, or the marker change id; null otherwise
+     * @param scheduledEventId scheduling event this one answers; null otherwise
+     * @param attempt task attempt, activity attempt, or marker version; null otherwise
+     * @param payloadJson input, output, or result JSON; null otherwise
+     * @param error failure text; null otherwise
+     * @param timeoutMillis start-to-close timeout on an activity schedule; null otherwise
+     */
+    public HistoryEvent(
+            long eventId,
+            HistoryEventType eventType,
+            String activityName,
+            Long scheduledEventId,
+            Integer attempt,
+            String payloadJson,
+            String error,
+            Long timeoutMillis
+    ) {
+        this(eventId, eventType, activityName, scheduledEventId, attempt, payloadJson, error,
+                timeoutMillis, null, null, null);
+    }
 }

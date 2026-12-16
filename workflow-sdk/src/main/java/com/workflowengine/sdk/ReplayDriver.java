@@ -29,8 +29,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  *
  * <p>shortcut: a workflow that spins without parking and ignores interrupt
  * keeps one pool thread until it returns. The pool size is the bound.
- * Phase 15 sticky workers would keep that thread across tasks; this phase
- * joins it on every task.
+ * A sticky worker caches history, not this thread: every task joins, and
+ * the caller passes the cached prefix plus the new events.
  *
  * <p>The caller thread may read {@link System#nanoTime()} to enforce
  * {@link #REPLAY_DEADLINE}. The workflow thread does not. A deadline or an

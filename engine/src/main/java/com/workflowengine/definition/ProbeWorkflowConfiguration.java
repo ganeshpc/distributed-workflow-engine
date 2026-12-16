@@ -1,5 +1,6 @@
 package com.workflowengine.definition;
 
+import com.workflowengine.api.matching.TaskQueueNames;
 import com.workflowengine.domain.StepDefinition;
 import com.workflowengine.domain.WorkflowDefinition;
 import org.springframework.context.annotation.Bean;
@@ -67,7 +68,9 @@ public class ProbeWorkflowConfiguration {
      * A workflow type with no projection rows.
      *
      * <p>Immutable. Version is 1. No compensation activities, so a failed close
-     * stays {@code FAILED}. No failure handling of its own.
+     * stays {@code FAILED}. Workflow tasks use the ORDER workflow queue so the
+     * test worker, which subscribes to that queue, receives them. The types
+     * schedule no activities. No failure handling of its own.
      */
     private static final class EmptyDefinition implements WorkflowDefinition {
 
@@ -87,6 +90,18 @@ public class ProbeWorkflowConfiguration {
         @Override
         public int version() {
             return 1;
+        }
+
+        /** {@inheritDoc} */
+        @Override
+        public String workflowTaskQueue() {
+            return TaskQueueNames.ORDER_WORKFLOWS;
+        }
+
+        /** {@inheritDoc} */
+        @Override
+        public String activityTaskQueue() {
+            return TaskQueueNames.ORDER_ACTIVITIES;
         }
 
         /** {@inheritDoc} */

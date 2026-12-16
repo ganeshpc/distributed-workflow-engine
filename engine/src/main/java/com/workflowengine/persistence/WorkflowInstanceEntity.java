@@ -68,6 +68,14 @@ public class WorkflowInstanceEntity {
     @Column(name = "type", nullable = false, length = 64)
     private String type;
 
+    /**
+     * Workflow task queue this execution was started on. Phase 15 matching
+     * state, copied from the definition at admission. Not a history event.
+     * Sticky delivery uses a different queue without changing this column.
+     */
+    @Column(name = "task_queue", nullable = false, length = 128)
+    private String taskQueue;
+
     /** {@code WorkflowDefinition.version()} copied at admit. */
     @Column(name = "definition_version", nullable = false)
     private int definitionVersion;

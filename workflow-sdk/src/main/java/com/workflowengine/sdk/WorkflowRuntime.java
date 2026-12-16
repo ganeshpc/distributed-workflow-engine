@@ -14,7 +14,9 @@ import java.util.List;
  * thread has produced the full command list or a worker failure, and the
  * thread is free for the next task before the call returns. There is no
  * cache of parked workflows across tasks: every task starts the function
- * from the beginning. A sticky cache is Phase 15.
+ * from the first event of the history it is given. The worker's sticky
+ * cache, when a task arrived with only the new events, has already appended
+ * those events to the cached prefix and passed that full list in.
  *
  * <p>Safe for concurrent calls up to the pool size. Further callers wait on
  * the pool queue. A worker failure ({@link Decision#failure()} not null) means

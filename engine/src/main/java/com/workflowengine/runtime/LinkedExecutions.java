@@ -43,7 +43,14 @@ import java.util.UUID;
  * that after commit. It does not flush: a flush would also write the already
  * dirty parent and bump {@code @Version} a second time in the same transaction.
  * The child row is {@code persist}ed before its events so the insert order
- * satisfies the history foreign key.
+ * satisfies the history foreign key. The new run copies the type's workflow
+ * task queue onto {@code task_queue}. Its task token is not inserted here:
+ * {@code TaskAttempts.mintWorkflow} flushes the persistence context, and a
+ * flush in this transaction would also write the already-dirty parent and
+ * bump {@code @Version} a second time. The first publish of the new run mints
+ * the token. Stickiness is keyed by run id, and this method does not copy
+ * {@code workflow_sticky}, so a new run starts with an empty history on the
+ * normal queue.
  *
  * <p>Parent close policy is abandon. A running child is left running when its
  * parent closes. A later child result is not appended to a terminal parent,
@@ -137,7 +144,7 @@ public class LinkedExecutions {
         WorkflowDefinition definition = definitions.findByType(attributes.workflowType()).orElseThrow();
         String key = "child:" + parent.getId() + ":" + scheduledEventId + ":" + index;
         admit(childId, childId, definition.type(), definition.version(), attributes.inputJson(), key,
-                parent.getId(), null, databaseNow);
+                definition.workflowTaskQueue(), parent.getId(), null, databaseNow);
         log.info("child workflow started workflowId={} type={} step=null attempt={} status={} version={} "
                         + "childWorkflowId={} childType={}",
                 parent.getId(), parent.getType(), parent.getWorkflowTaskAttempt(), parent.getStatus(),
@@ -162,7 +169,7 @@ public class LinkedExecutions {
         UUID nextId = UUID.randomUUID();
         history.append(from, NewHistoryEvent.continuedAsNew(nextId, inputJson), databaseNow);
         admit(nextId, from.getLineageId(), from.getType(), from.getDefinitionVersion(), inputJson,
-                "can:" + from.getId(), from.getParentWorkflowId(), from.getId(), databaseNow);
+                "can:" + from.getId(), from.getTaskQueue(), from.getParentWorkflowId(), from.getId(), databaseNow);
         log.info("workflow continued workflowId={} type={} step={} status={} version={} nextWorkflowId={}",
                 from.getId(), from.getType(), from.getCurrentStep(), from.getStatus(),
                 from.getVersion() + 1, nextId);
@@ -220,7 +227,9 @@ public class LinkedExecutions {
      *
      * <p>Does not flush. {@code lineageId} is not an event field; it is assigned
      * here. The parent and the previous run are carried on {@code WORKFLOW_ADMITTED}
-     * so the projection copies them.
+     * so the projection copies them. {@code taskQueue} is the normal Phase 15
+     * queue. No sticky row is written: the new run id has an empty history and
+     * must not be routed with another run's cached prefix.
      */
     private void admit(
             UUID id,
@@ -229,12 +238,16 @@ public class LinkedExecutions {
             int definitionVersion,
             String inputJson,
             String idempotencyKey,
+            String taskQueue,
             UUID parentWorkflowId,
             UUID continuedFrom,
             Instant databaseNow
     ) {
         if (idempotencyKey.length() > 128) {
             throw new IllegalStateException("linked idempotency key exceeds 128 characters");
+        }
+        if (taskQueue == null || taskQueue.isBlank()) {
+            throw new IllegalStateException("linked run has no workflow task queue");
         }
         WorkflowInstanceEntity run = new WorkflowInstanceEntity();
         run.setId(id);
@@ -244,6 +257,7 @@ public class LinkedExecutions {
         run.setStatus(WorkflowStatus.PENDING);
         run.setInputJson(inputJson);
         run.setIdempotencyKey(idempotencyKey);
+        run.setTaskQueue(taskQueue);
         List<WorkflowEventEntity> events = List.of(
                 history.prepare(run, NewHistoryEvent.admitted(inputJson, parentWorkflowId, continuedFrom), databaseNow),
                 history.prepare(run, NewHistoryEvent.workflowTaskScheduled(1), databaseNow));

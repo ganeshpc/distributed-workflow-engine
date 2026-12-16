@@ -14,13 +14,16 @@ import java.util.UUID;
 /**
  * Read-only index of one workflow task's history for replay.
  *
- * <p>Command events are {@code ACTIVITY_SCHEDULED}, {@code WORKFLOW_COMPLETED},
- * {@code WORKFLOW_FAILED}, and since Phase 19 {@code CHILD_WORKFLOW_STARTED}
- * and {@code WORKFLOW_CONTINUED_AS_NEW}, in the order the engine recorded them.
- * That is the same set {@code CommandMatcher} compares. Activity results are
- * indexed by activity name, which Phase 14 uses as the activity's identity. A
- * later result for the same name replaces the earlier one. Child results are
- * indexed by the child lineage id on {@code CHILD_WORKFLOW_COMPLETED} and
+ * <p>Command events are {@code ACTIVITY_SCHEDULED}, {@code MARKER_RECORDED},
+ * {@code WORKFLOW_COMPLETED}, {@code WORKFLOW_FAILED}, and since Phase 19
+ * {@code CHILD_WORKFLOW_STARTED} and {@code WORKFLOW_CONTINUED_AS_NEW}, in the
+ * order the engine recorded them. That is the same set {@code CommandMatcher}
+ * compares. A marker's change id is {@link HistoryEvent#activityName()} and
+ * its version is {@link HistoryEvent#attempt()}. A marker and a child start
+ * are both command positions. Activity results are indexed by activity name,
+ * which Phase 14 uses as the activity's identity. A later result for the same
+ * name replaces the earlier one. Child results are indexed by the child
+ * lineage id on {@code CHILD_WORKFLOW_COMPLETED} and
  * {@code CHILD_WORKFLOW_FAILED}.
  *
  * <p>Built once per task on the caller thread and then only read. Safe to
@@ -94,10 +97,12 @@ final class HistoryView {
     /**
      * Whether {@code command} is the same decision as {@code recorded}.
      *
-     * <p>Type must match. An activity must also use the same name. The timeout
-     * and the closing payload are not compared here; the engine's matcher
-     * uses the same rule. {@link WorkflowReplayer} compares closing payloads
-     * when it demands an exact reproduction.
+     * <p>Type must match. An activity must also use the same name. A marker must
+     * use the same change id and version. A child start must use the same type
+     * and child id. The timeout and the closing payload
+     * are not compared here; the engine's matcher uses the same rule.
+     * {@link WorkflowReplayer} compares closing payloads when it demands an
+     * exact reproduction.
      *
      * @param recorded command event from history; not null
      * @param command command the workflow just issued; not null
@@ -108,17 +113,20 @@ final class HistoryView {
         if (expected == null || command.type() != expected) {
             return false;
         }
-        if (command.type() == WorkflowCommandType.SCHEDULE_ACTIVITY) {
-            return command.scheduleActivity().activityName().equals(recorded.activityName());
-        }
-        if (command.type() == WorkflowCommandType.START_CHILD_WORKFLOW) {
-            String childId = command.startChild().workflowId();
-            return childId != null
-                    && recorded.relatedWorkflowId() != null
-                    && childId.equals(recorded.relatedWorkflowId().toString())
-                    && command.startChild().workflowType().equals(recorded.workflowType());
-        }
-        return true;
+        return switch (command.type()) {
+            case SCHEDULE_ACTIVITY -> command.scheduleActivity().activityName().equals(recorded.activityName());
+            case RECORD_MARKER -> recorded.attempt() != null
+                    && recorded.attempt() == command.recordMarker().version()
+                    && command.recordMarker().changeId().equals(recorded.activityName());
+            case START_CHILD_WORKFLOW -> {
+                String childId = command.startChild().workflowId();
+                yield childId != null
+                        && recorded.relatedWorkflowId() != null
+                        && childId.equals(recorded.relatedWorkflowId().toString())
+                        && command.startChild().workflowType().equals(recorded.workflowType());
+            }
+            default -> true;
+        };
     }
 
     /**
@@ -163,6 +171,7 @@ final class HistoryView {
     static WorkflowCommandType commandType(HistoryEventType type) {
         return switch (type) {
             case ACTIVITY_SCHEDULED -> WorkflowCommandType.SCHEDULE_ACTIVITY;
+            case MARKER_RECORDED -> WorkflowCommandType.RECORD_MARKER;
             case WORKFLOW_COMPLETED -> WorkflowCommandType.COMPLETE_WORKFLOW;
             case WORKFLOW_FAILED -> WorkflowCommandType.FAIL_WORKFLOW;
             case CHILD_WORKFLOW_STARTED -> WorkflowCommandType.START_CHILD_WORKFLOW;

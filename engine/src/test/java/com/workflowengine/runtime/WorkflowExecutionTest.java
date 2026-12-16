@@ -19,6 +19,7 @@ import com.workflowengine.api.workflow.WorkflowTask;
 import com.workflowengine.history.WorkflowEventEntity;
 import com.workflowengine.history.WorkflowHistory;
 import com.workflowengine.worker.workflow.OrderWorkflowDecider;
+import com.workflowengine.worker.workflow.WorkflowCodeHook;
 import com.workflowengine.persistence.WorkflowInstanceEntity;
 import com.workflowengine.persistence.WorkflowInstanceRepository;
 import com.workflowengine.persistence.WorkflowStepEntity;
@@ -123,12 +124,14 @@ class WorkflowExecutionTest {
     @BeforeEach
     void resetStubs() {
         ActivityBlockHook.clear();
+        WorkflowCodeHook.clear();
         StubInvocationCounters.reset();
     }
 
     @AfterEach
     void releaseStubs() {
         ActivityBlockHook.clear();
+        WorkflowCodeHook.clear();
     }
 
     @Test
@@ -192,6 +195,45 @@ class WorkflowExecutionTest {
         assertThat(done.getWorkflowTaskScheduledEventId()).isNull();
         assertThat(done.getLastEventId()).isEqualTo(expected.size());
         assertMonotonicHistory(done.getId(), WorkflowStatus.COMPLETED);
+    }
+
+    /**
+     * An exception from the workflow function fails the workflow task and leaves the execution open.
+     */
+    @Test
+    void unexpectedWorkflowExceptionFailsTheTaskAndDoesNotCloseTheExecution() throws Exception {
+        WorkflowCodeHook.failWith("workflow-code-boom");
+        try {
+            UUID id = startWorkflowService.start(command(
+                    "boom-" + UUID.randomUUID(), "{\"customerId\":\"cust-9\"}")).snapshot().id();
+            long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+            WorkflowEventEntity failed = null;
+            while (System.nanoTime() < deadline && failed == null) {
+                failed = history.read(id).stream()
+                        .filter(event -> event.getEventType() == HistoryEventType.WORKFLOW_TASK_FAILED)
+                        .findFirst()
+                        .orElse(null);
+                if (failed == null) {
+                    Thread.sleep(25);
+                }
+            }
+            assertThat(failed).as("workflow task failure").isNotNull();
+            assertThat(failed.getError()).isEqualTo(WorkflowExecutor.WORKER_FAILURE);
+            assertThat(failed.getDetail()).contains("workflow-code-boom");
+            WorkflowInstanceEntity instance = instances.findById(id).orElseThrow();
+            assertThat(instance.getStatus()).isEqualTo(WorkflowStatus.PENDING);
+            assertThat(instance.getWorkflowTaskScheduledEventId()).isNotNull();
+            assertThat(instance.getWorkflowTaskAttempt()).isGreaterThanOrEqualTo(2);
+            assertThat(history.read(id))
+                    .extracting(WorkflowEventEntity::getEventType)
+                    .doesNotContain(HistoryEventType.WORKFLOW_COMPLETED, HistoryEventType.WORKFLOW_FAILED,
+                            HistoryEventType.ACTIVITY_SCHEDULED);
+            assertThat(instance.getSteps())
+                    .extracting(WorkflowStepEntity::getStatus)
+                    .containsOnly(StepStatus.PENDING);
+        } finally {
+            WorkflowCodeHook.clear();
+        }
     }
 
     @Test

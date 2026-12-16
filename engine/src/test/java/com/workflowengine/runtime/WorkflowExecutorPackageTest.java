@@ -15,10 +15,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * Guards the process boundary: the engine's decision-loop classes
- * ({@code runtime} and {@code history}) must not name the worker module. The
- * worker is on the engine's test classpath only, so a reference would compile in
- * tests and break the engine jar. Decisions arrive as commands; activities run in
- * the worker.
+ * ({@code runtime} and {@code history}) must not name the worker module or
+ * {@code workflow-sdk}. Both are on the engine's test classpath only, so a
+ * reference would compile in tests and break the engine jar. Decisions arrive
+ * as commands; activities and workflow functions run in the worker.
  */
 class WorkflowExecutorPackageTest {
 
@@ -34,6 +34,7 @@ class WorkflowExecutorPackageTest {
             String bytecode = new String(Files.readAllBytes(classFile), StandardCharsets.ISO_8859_1);
             assertThat(bytecode).as(classFile.toString())
                     .doesNotContain("com/workflowengine/worker")
+                    .doesNotContain("com/workflowengine/sdk")
                     .doesNotContain("activity/stub");
         }
 

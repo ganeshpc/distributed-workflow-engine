@@ -30,8 +30,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * Flyway through V11 plus JPA: five steps, unique idempotency key, unique position,
  * {@code @Version} starts at 0, {@code deadline_at} round-trips. No executor and no REST.
- * V7 is the matching migration and V11 is the child and continue-as-new migration.
- * The current version is the highest of those, which is 11.
+ * V9 adds timers and V11 adds child workflows and continue-as-new. The current
+ * version is the highest migration present, which is 11.
  */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE, properties = {
         "spring.kafka.consumer.group-id=persistence-test-activity-results",

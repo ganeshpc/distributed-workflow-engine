@@ -102,6 +102,8 @@ public class WorkflowHistory {
         row.setError(event.error());
         row.setDetail(event.detail());
         row.setTimeoutMs(event.timeoutMillis());
+        row.setEventName(event.eventName());
+        row.setFireAt(event.fireAt());
         row.setParentWorkflowId(event.parentWorkflowId());
         row.setRelatedWorkflowId(event.relatedWorkflowId());
         row.setWorkflowType(event.workflowType());
@@ -193,6 +195,8 @@ public class WorkflowHistory {
                 row.getPayloadJson(),
                 row.getError(),
                 row.getTimeoutMs(),
+                row.getEventName(),
+                row.getFireAt() == null ? null : row.getFireAt().toEpochMilli(),
                 row.getParentWorkflowId(),
                 row.getRelatedWorkflowId(),
                 row.getWorkflowType()

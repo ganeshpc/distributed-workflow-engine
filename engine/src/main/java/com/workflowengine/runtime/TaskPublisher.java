@@ -1,6 +1,7 @@
 package com.workflowengine.runtime;
 
 import com.workflowengine.api.activity.ActivityTask;
+import com.workflowengine.api.workflow.QueryTask;
 import com.workflowengine.api.workflow.WorkflowTask;
 
 /**
@@ -35,4 +36,15 @@ public interface TaskPublisher {
      * @throws RuntimeException when the broker does not acknowledge the record
      */
     void publishWorkflowTask(WorkflowTask task);
+
+    /**
+     * Sends a query task to {@code workflow.queries.<queue>}.
+     *
+     * <p>The query does not append history. A lost request times out at the
+     * HTTP caller; it is not recovered by the scanner.
+     *
+     * @param task full history and the query name; not null
+     * @throws RuntimeException when the broker does not acknowledge the record
+     */
+    void publishQuery(QueryTask task);
 }

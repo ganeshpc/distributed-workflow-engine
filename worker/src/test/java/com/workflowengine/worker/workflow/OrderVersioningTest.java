@@ -153,7 +153,7 @@ class OrderVersioningTest {
                 List.of(new OrderWorkflowDecider()),
                 null,
                 cache,
-                new WorkerTaskQueues("workflow.tasks.", "activity.tasks.",
+                new WorkerTaskQueues("workflow.tasks.", "activity.tasks.", "workflow.queries.",
                         "order-workflows", "order-activities", "sticky-worker-1", true),
                 "workflow.task.results");
         WorkflowTask full = listener.prepare(partial);
@@ -168,6 +168,7 @@ class OrderVersioningTest {
     private String label(WorkflowCommand command) {
         return switch (command.type()) {
             case SCHEDULE_ACTIVITY -> command.scheduleActivity().activityName();
+            case START_TIMER -> "TIMER:" + command.startTimer().timerId();
             case RECORD_MARKER -> "MARKER:" + command.recordMarker().changeId() + ":" + command.recordMarker().version();
             case COMPLETE_WORKFLOW -> "COMPLETE";
             case FAIL_WORKFLOW -> "FAIL";

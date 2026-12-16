@@ -2,6 +2,7 @@ package com.workflowengine.runtime;
 
 import com.workflowengine.api.activity.ActivityTask;
 import com.workflowengine.api.matching.TaskQueueNames;
+import com.workflowengine.api.workflow.QueryTask;
 import com.workflowengine.api.workflow.WorkflowTask;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.kafka.core.KafkaTemplate;
@@ -33,6 +34,7 @@ public class KafkaTaskPublisher implements TaskPublisher {
     private final KafkaTemplate<String, Object> kafka;
     private final String activityTopicPrefix;
     private final String workflowTopicPrefix;
+    private final String queryTopicPrefix;
 
     /**
      * Builds the publisher.
@@ -40,15 +42,18 @@ public class KafkaTaskPublisher implements TaskPublisher {
      * @param kafka producer; values are {@code engine-api} records written as JSON by Spring Kafka
      * @param activityTopicPrefix prefix for activity queues, default {@code activity.tasks.}
      * @param workflowTopicPrefix prefix for workflow queues, default {@code workflow.tasks.}
+     * @param queryTopicPrefix prefix for query queues, default {@code workflow.queries.}
      */
     public KafkaTaskPublisher(
             KafkaTemplate<String, Object> kafka,
             @Value("${workflow.dispatch.activity-task-topic-prefix:activity.tasks.}") String activityTopicPrefix,
-            @Value("${workflow.dispatch.workflow-task-topic-prefix:workflow.tasks.}") String workflowTopicPrefix
+            @Value("${workflow.dispatch.workflow-task-topic-prefix:workflow.tasks.}") String workflowTopicPrefix,
+            @Value("${workflow.dispatch.query-topic-prefix:workflow.queries.}") String queryTopicPrefix
     ) {
         this.kafka = kafka;
         this.activityTopicPrefix = activityTopicPrefix;
         this.workflowTopicPrefix = workflowTopicPrefix;
+        this.queryTopicPrefix = queryTopicPrefix;
     }
 
     /** {@inheritDoc} */
@@ -56,6 +61,13 @@ public class KafkaTaskPublisher implements TaskPublisher {
     public void publishActivityTask(ActivityTask task) {
         send(TaskQueueNames.topic(activityTopicPrefix, task.taskQueue()), task.context().workflowId(), task,
                 "activity task queue=" + task.taskQueue() + " step=" + task.context().stepName());
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public void publishQuery(QueryTask task) {
+        send(TaskQueueNames.topic(queryTopicPrefix, task.taskQueue()), task.workflowId(), task,
+                "query queue=" + task.taskQueue() + " name=" + task.queryName());
     }
 
     /** {@inheritDoc} */

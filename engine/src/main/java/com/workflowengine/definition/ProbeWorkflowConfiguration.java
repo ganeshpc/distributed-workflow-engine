@@ -34,6 +34,15 @@ public class ProbeWorkflowConfiguration {
     /** Workflow that continue-as-new until its {@code n} input reaches 5. */
     public static final String CONTINUE = "CONTINUE_RUN";
 
+    /** Waits for a signal, then continues as new. The signal stays on the closed run. */
+    public static final String SIGNAL_CONTINUE = "SIGNAL_CONTINUE";
+
+    /**
+     * Starts a timer and continues as new in one decision. The unfired timer is
+     * dropped and the new run starts with an empty history.
+     */
+    public static final String TIMER_CONTINUE = "TIMER_CONTINUE";
+
     /**
      * Registers {@link #PARENT}.
      *
@@ -62,6 +71,26 @@ public class ProbeWorkflowConfiguration {
     @Bean
     public WorkflowDefinition continueRunProbe() {
         return new EmptyDefinition(CONTINUE);
+    }
+
+    /**
+     * Registers {@link #SIGNAL_CONTINUE}.
+     *
+     * @return the definition
+     */
+    @Bean
+    public WorkflowDefinition signalContinueProbe() {
+        return new EmptyDefinition(SIGNAL_CONTINUE);
+    }
+
+    /**
+     * Registers {@link #TIMER_CONTINUE}.
+     *
+     * @return the definition
+     */
+    @Bean
+    public WorkflowDefinition timerContinueProbe() {
+        return new EmptyDefinition(TIMER_CONTINUE);
     }
 
     /**

@@ -23,9 +23,11 @@ import java.util.UUID;
  * not regress {@code status} or {@code closeTime}. {@code startTime} is set on
  * insert and left alone after that. The row can lag the projection.
  *
- * <p>No idempotency key, input, or output. {@code taskQueue} is null until
- * Phase 15. Not thread-safe; the indexer writes it and the list query reads
- * committed rows. Lombok generates the accessors and the no-arg constructor.
+ * <p>No idempotency key, input, or output. {@code taskQueue} is the Phase 15
+ * queue copied from the instance. {@code parentWorkflowId} names the parent
+ * run of a child and stays null for a root run. Not thread-safe; the indexer
+ * writes it and the list query reads committed rows. Lombok generates the
+ * accessors and the no-arg constructor.
  */
 @Getter
 @Setter
@@ -56,9 +58,13 @@ public class WorkflowVisibilityEntity {
     @Column(name = "close_time")
     private Instant closeTime;
 
-    /** Task queue, or null until Phase 15. */
+    /** Workflow task queue, or null when the instance has none. */
     @Column(name = "task_queue", length = 255)
     private String taskQueue;
+
+    /** Parent run of a child execution; null for a root run. */
+    @Column(name = "parent_workflow_id")
+    private UUID parentWorkflowId;
 
     /**
      * Highest applied {@code visibility_task.event_id}. An update with an

@@ -19,6 +19,10 @@
       <groupId>com.workflowengine</groupId>
       <artifactId>engine-api</artifactId>
     </dependency>
+    <dependency>
+      <groupId>com.workflowengine</groupId>
+      <artifactId>workflow-sdk</artifactId>
+    </dependency>
 
     <dependency>
       <groupId>org.springframework.boot</groupId>

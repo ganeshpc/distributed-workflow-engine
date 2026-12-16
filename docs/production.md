@@ -18,7 +18,7 @@ Postgres history stays the source of truth. Kafka stays the carrier for tasks an
 
 **Design.** Every path that is `/api/v1` or starts with `/api/v1/` requires `Authorization: Bearer <token>`. That includes the visibility list `GET /api/v1/workflows`. Accepted tokens are the comma-separated secret `WORKFLOW_AUTH_API_KEYS`. The packaged `application.yml` has no default token. An empty list aborts startup, so a forgotten secret fails closed. The filter hashes each configured token and the presented token with SHA-256 and compares the digests with `MessageDigest.isEqual`, always walking the whole list. Missing, malformed, and unknown tokens all return `401` and `{"error":"Unauthorized"}`, plus `WWW-Authenticate: Bearer` with no error detail. The header is never logged. A token in the query string is ignored, because query strings land in access logs. `/actuator/health` is outside the prefix so the proxy can probe the process. `/scalar` and `/v3/api-docs` are also outside it.
 
-The prefix is the whole authorization boundary. A later phase can add `/signals`, `/queries`, `/cancel`, `/terminate`, or a list route under `/api/v1/` and the filter already covers it.
+The prefix is the whole authorization boundary. Signals (`POST /api/v1/workflows/{id}/signals/{name}`), queries (`POST .../queries/{name}`), cancel, and terminate are under that prefix and use the same bearer token. The filter was not edited when those routes arrived.
 
 Phase 22 tokens are full access. The denial writer can emit `{"error":"Forbidden"}` for a later check that accepts the credential and still refuses the operation. Nothing returns 403 today.
 
@@ -74,9 +74,9 @@ Compose init then creates two login roles per database:
 
 The migrator has `USAGE` and `CREATE` on schema `public`. The runtime has `USAGE` only, plus DML. `CONNECT` is revoked from `PUBLIC` and granted to those two roles. Neither role is a superuser.
 
-`ALTER DEFAULT PRIVILEGES FOR ROLE workflow_migrator` grants `SELECT`, `INSERT`, `UPDATE`, `DELETE` on future tables, `USAGE`/`SELECT`/`UPDATE` on future sequences, and `EXECUTE` on future functions to the runtime role. The grant is in place before Flyway runs, so tables that migration creates are writable without editing this script. That includes `visibility_task` and `workflow_visibility` (`V12`) and `shard_lease` (`V13`), and it includes a later migration such as cancellation. The same statement exists for the worker migrator.
+`ALTER DEFAULT PRIVILEGES FOR ROLE workflow_migrator` grants `SELECT`, `INSERT`, `UPDATE`, `DELETE` on future tables, `USAGE`/`SELECT`/`UPDATE` on future sequences, and `EXECUTE` on future functions to the runtime role. The grant is in place before Flyway runs, so tables that migration creates are writable without editing this script. That includes `task_attempt` and `workflow_sticky` (`V7`), `workflow_timer` (`V9`), the child and continue-as-new columns on `workflow_instance` (`V11`), `visibility_task` and `workflow_visibility` (`V12`), `shard_lease` (`V13`), and `activity_retry` (`V15`). Column adds on a table the runtime role can already update, such as `cancel_requested` and `heartbeat_deadline_at`, are usable for the same reason. Flyway's current version is 15. The same default-privilege statement exists for the worker migrator.
 
-Flyway creates `flyway_schema_history` as the migrator, so the default grant would include it. `V14` revokes that grant when `workflow_runtime` exists. Tests that never create the role skip the revoke. The worker has no matching migration; `worker_runtime` can also DML the worker's Flyway history table. Tightening that is a one-statement worker migration when a phase next touches the worker schema.
+Flyway creates `flyway_schema_history` as the migrator, so the default grant would include it. `V14` revokes that grant when `workflow_runtime` exists. Tests that never create the role skip the revoke. The worker schema is at version 3 (`activity_completion`, then `task_token`, then `error_type`). There is no worker migration that revokes `worker_runtime` on `flyway_schema_history`; that role can also DML the worker's Flyway history table. Tightening that is a one-statement worker migration when a phase next touches the worker schema.
 
 Demo passwords are the role names (`workflow_runtime`, and so on). They are local-only. A volume created before this phase does not have the roles. Drop it with `docker compose down -v`.
 
@@ -94,7 +94,7 @@ Demo passwords are the role names (`workflow_runtime`, and so on). They are loca
 
 **Temporal.** Schema setup is a separate tool (`temporal-sql-tool` / `temporal-cassandra-tool`) run as a privileged user. The frontend, history, and matching services connect as a server user that can read and write the tables and cannot rebuild the schema. Visibility can use yet another user. We have two databases (engine history, worker attempt store) instead of Temporal's several services, and the same split inside each.
 
-**This project.** `SPRING_DATASOURCE_*` is the runtime role. `SPRING_FLYWAY_*` is the migrator. Tests that are not the privilege test still use the Testcontainers superuser, so they do not depend on Compose. `RuntimeRolePrivilegeTest` and `WorkerRuntimeRolePrivilegeTest` create the roles, run Flyway as the migrator, and assert `CREATE TABLE` fails for the runtime role. The engine test also inserts, updates, and deletes `visibility_task`, `workflow_visibility`, and `shard_lease` as `workflow_runtime`.
+**This project.** `SPRING_DATASOURCE_*` is the runtime role. `SPRING_FLYWAY_*` is the migrator. Tests that are not the privilege test still use the Testcontainers superuser, so they do not depend on Compose. `RuntimeRolePrivilegeTest` and `WorkerRuntimeRolePrivilegeTest` create the roles, run Flyway as the migrator, and assert `CREATE TABLE` fails for the runtime role. The engine test also inserts, updates, and deletes `visibility_task`, `workflow_visibility`, `shard_lease`, `task_attempt`, `workflow_sticky`, `workflow_timer`, and `activity_retry` as `workflow_runtime`, and updates the child and continue-as-new columns.
 
 ## Deployment topology
 
@@ -213,7 +213,21 @@ Compose stays at one replica so a laptop does not run two JVMs and so a reviewer
 
 **Problem.** Anyone who can reach the broker can publish an `ActivityCompletion` or a `WorkflowTaskCompletion`. The engine fences the shard and ignores a result that is not the outstanding attempt. A forged result that *does* name the outstanding attempt is applied. That is a real side effect once activities stop being stubs.
 
-**Design.** SASL/SCRAM (or mTLS) on the broker. The engine and the worker use different principals. ACLs: the worker can consume `activity.tasks` and `workflow.tasks` and produce `activity.results` and `workflow.task.results`. The worker cannot produce tasks. The engine can produce tasks and consume results. The engine cannot be the worker. Credentials come from the same secret store as the database passwords. A principal is not a superuser on the cluster.
+**Design.** SASL/SCRAM (or mTLS) on the broker. The engine and the worker use different principals. Topics in this system, and the ACL each principal needs:
+
+| Topic | Who produces | Who consumes |
+|---|---|---|
+| `workflow.tasks.<queue>` | Engine | Worker. ORDER's queue is `order-workflows`, so the topic is `workflow.tasks.order-workflows`. |
+| `workflow.tasks.<sticky-queue>` | Engine | The worker that owns that sticky queue. The Compose worker's queue is `sticky-worker-1`, topic `workflow.tasks.sticky-worker-1`. A sticky queue is another workflow-task topic, not a second design. |
+| `activity.tasks.<queue>` | Engine | Worker. ORDER's queue is `order-activities`, topic `activity.tasks.order-activities`. |
+| `workflow.queries.<queue>` | Engine | Worker. Full history, not a sticky suffix. ORDER uses `workflow.queries.order-workflows`. The test type `TIMER_SIGNAL` uses `workflow.queries.timer-signal-workflows`. |
+| `activity.heartbeats` | Worker | Engine. Keyed by the activity task token. |
+| `activity.heartbeat.results` | Engine | Worker. The reply that says whether cancel was requested. |
+| `workflow.task.results` | Worker | Engine. |
+| `activity.results` | Worker | Engine. |
+| `workflow.query.results` | Worker | Engine. One reply per query request. |
+
+The worker can consume `workflow.tasks.<queue>`, `activity.tasks.<queue>`, and `workflow.queries.<queue>`, and produce `workflow.task.results`, `activity.results`, `activity.heartbeats`, and `workflow.query.results`. The worker cannot produce tasks. The engine can produce `workflow.tasks.<queue>` (including sticky queues), `activity.tasks.<queue>`, `workflow.queries.<queue>`, and `activity.heartbeat.results`, and consume `workflow.task.results`, `activity.results`, `activity.heartbeats`, and `workflow.query.results`. The engine cannot be the worker. Credentials come from the same secret store as the database passwords. A principal is not a superuser on the cluster.
 
 **Trade-off.** SCRAM is a username and password: familiar, and another secret to rotate. mTLS is the same credential shape as Temporal's workers and is more work to issue. Either is enough. PLAINTEXT is the demo. The broker remains transport. It does not become the source of truth.
 

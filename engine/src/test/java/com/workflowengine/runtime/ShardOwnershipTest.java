@@ -4,14 +4,32 @@ import com.workflowengine.WorkflowEngineApplication;
 import com.workflowengine.api.StartWorkflowCommand;
 import com.workflowengine.api.WorkflowStatus;
 import com.workflowengine.api.activity.ActivityCompletion;
+import com.workflowengine.api.workflow.WorkflowTaskCompletion;
 import com.workflowengine.application.AdmissionResult;
+import com.workflowengine.application.CancelWorkflowService;
+import com.workflowengine.application.QueryWorkflowService;
+import com.workflowengine.application.SignalWorkflowService;
 import com.workflowengine.application.StartWorkflowService;
+import com.workflowengine.application.TerminateWorkflowService;
+import com.workflowengine.definition.ProbeWorkflowConfiguration;
 import com.workflowengine.history.WorkflowEventEntity;
 import com.workflowengine.history.WorkflowHistory;
+import com.workflowengine.matching.ActivityRetryEntity;
+import com.workflowengine.matching.ActivityRetryPhase;
+import com.workflowengine.matching.ActivityRetryRepository;
+import com.workflowengine.matching.TaskAttemptEntity;
+import com.workflowengine.matching.TaskAttemptRepository;
+import com.workflowengine.matching.TaskKind;
+import com.workflowengine.matching.TaskRouting;
+import com.workflowengine.matching.WorkflowStickyEntity;
+import com.workflowengine.matching.WorkflowStickyRepository;
 import com.workflowengine.persistence.WorkflowInstanceEntity;
 import com.workflowengine.persistence.WorkflowInstanceRepository;
 import com.workflowengine.shard.ShardNotOwnedException;
 import com.workflowengine.shard.ShardOwnership;
+import com.workflowengine.timer.WorkflowTimerEntity;
+import com.workflowengine.timer.WorkflowTimerKey;
+import com.workflowengine.timer.WorkflowTimerRepository;
 import com.workflowengine.support.AdjustableClock;
 import com.workflowengine.visibility.VisibilityIndexer;
 import com.workflowengine.visibility.VisibilityTaskEntity;
@@ -23,6 +41,7 @@ import com.workflowengine.support.KafkaWorkers;
 import com.workflowengine.support.WorkflowAwait;
 import com.workflowengine.worker.activity.ActivityBlockHook;
 import com.workflowengine.worker.activity.CreateOrderActivity;
+import com.workflowengine.worker.workflow.WorkflowTaskBlockHook;
 import com.workflowengine.worker.activity.StubInvocationCounters;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
@@ -50,6 +69,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -117,6 +137,7 @@ class ShardOwnershipTest {
     @AfterEach
     void releaseHooks() {
         ActivityBlockHook.clear();
+        WorkflowTaskBlockHook.clear();
     }
 
     @Test
@@ -209,6 +230,8 @@ class ShardOwnershipTest {
                         .isEqualTo("workflow-engine-" + ownerId);
                 assertThat(second.getEnvironment().getProperty("workflow.dispatch.workflow-task-results-group"))
                         .isEqualTo("workflow-engine-workflow-tasks-" + ownerId);
+                assertThat(second.getEnvironment().getProperty("workflow.dispatch.heartbeat-group"))
+                        .isEqualTo("workflow-engine-heartbeats-" + ownerId);
             } finally {
                 second.close();
             }
@@ -247,6 +270,8 @@ class ShardOwnershipTest {
                     .isEqualTo("workflow-engine-" + ownerId);
             assertThat(engine.getEnvironment().getProperty("workflow.dispatch.workflow-task-results-group"))
                     .isEqualTo("workflow-engine-workflow-tasks-" + ownerId);
+            assertThat(engine.getEnvironment().getProperty("workflow.dispatch.heartbeat-group"))
+                    .isEqualTo("workflow-engine-heartbeats-" + ownerId);
         } finally {
             engine.close();
         }
@@ -474,6 +499,379 @@ class ShardOwnershipTest {
     }
 
     /**
+     * A server that does not hold the shard appends nothing: workflow-task
+     * completion, sticky fallback, a due workflow-task or activity timeout,
+     * token mint, signal, cancel, terminate, timer fire, activity result,
+     * heartbeat, heartbeat timeout, and promotion of a waiting activity retry.
+     */
+    @Test
+    void nonOwnerAppendsNothingOnLaterPaths() throws Exception {
+        WorkflowTaskBlockHook.install("ORDER");
+        ActivityBlockHook.install(CreateOrderActivity.NAME);
+        ConfigurableApplicationContext engineA = null;
+        ConfigurableApplicationContext engineB = null;
+        UUID workflowId = null;
+        try {
+            engineA = start("engine-a", "0-7", 1000, 600_000);
+            engineB = start("engine-b", "8-15", 1000, 600_000);
+            final ConfigurableApplicationContext owner = engineA;
+            final ConfigurableApplicationContext otherEngine = engineB;
+            final UUID id = admitted(owner, "fence-paths-");
+            workflowId = id;
+            assertThat(WorkflowTaskBlockHook.awaitBlocked(WAIT)).isTrue();
+            WorkflowHistory history = owner.getBean(WorkflowHistory.class);
+            WorkflowInstanceRepository instances = owner.getBean(WorkflowInstanceRepository.class);
+            TaskAttemptRepository attempts = owner.getBean(TaskAttemptRepository.class);
+            WorkflowInstanceEntity open = instances.findById(id).orElseThrow();
+            TaskAttemptEntity token = attempts.findByWorkflowInstanceIdAndKind(id, TaskKind.WORKFLOW)
+                    .getFirst();
+            int events = history.read(id).size();
+            long version = open.getVersion();
+
+            markStickyPastDeadline(owner, id, token.getToken());
+            WorkflowExecutor other = otherEngine.getBean(WorkflowExecutor.class);
+            other.onWorkflowTaskCompleted(new WorkflowTaskCompletion(
+                    id, open.getWorkflowTaskScheduledEventId(), open.getWorkflowTaskAttempt(),
+                    List.of(), null, token.getToken(), null, true));
+            other.republishWorkflowTaskIfNeeded(id);
+            otherEngine.getBean(TimeoutPoller.class).scan();
+            other.run(id);
+            assertThat(attempts.findById(token.getToken()).orElseThrow().getRouting()).isEqualTo(TaskRouting.STICKY);
+            assertThat(owner.getBean(WorkflowStickyRepository.class).findById(id)).isPresent();
+
+            stampDeadline(
+                    "UPDATE workflow_instance SET workflow_task_deadline_at = "
+                            + "TIMESTAMP WITH TIME ZONE '2000-01-01 00:00:00+00' WHERE id = ?",
+                    id);
+            other.timeoutIfDue(id);
+            otherEngine.getBean(TimeoutPoller.class).scan();
+            assertThat(history.read(id)).hasSize(events);
+            assertThat(instances.findById(id).orElseThrow().getVersion()).isEqualTo(version);
+            stampDeadline(
+                    "UPDATE workflow_instance SET workflow_task_deadline_at = "
+                            + "TIMESTAMP WITH TIME ZONE '2099-01-01 00:00:00+00' WHERE id = ?",
+                    id);
+
+            other.onWorkflowTaskCompleted(new WorkflowTaskCompletion(
+                    id, open.getWorkflowTaskScheduledEventId(), open.getWorkflowTaskAttempt(),
+                    List.of(), "WORKER_FAILURE", token.getToken(), null, false));
+            assertThatThrownBy(() -> otherEngine.getBean(SignalWorkflowService.class).signal(id, "go", "{}"))
+                    .isInstanceOf(ShardNotOwnedException.class);
+            assertThatThrownBy(() -> otherEngine.getBean(CancelWorkflowService.class).cancel(id))
+                    .isInstanceOf(ShardNotOwnedException.class);
+            assertThatThrownBy(() -> otherEngine.getBean(TerminateWorkflowService.class).terminate(id))
+                    .isInstanceOf(ShardNotOwnedException.class);
+            ResponseEntity<ErrorResponse> unavailable = new RestExceptionHandler()
+                    .shardUnavailable(new ShardNotOwnedException("shard not held"));
+            assertThat(unavailable.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+
+            WorkflowTimerRepository timers = owner.getBean(WorkflowTimerRepository.class);
+            WorkflowTimerEntity timer = new WorkflowTimerEntity();
+            timer.setWorkflowInstanceId(id);
+            timer.setStartedEventId(99L);
+            timer.setTimerId("non-owner");
+            timer.setFireAt(START);
+            timers.saveAndFlush(timer);
+            otherEngine.getBean(TimerPoller.class).scan();
+            other.fireTimer(id, 99L);
+            assertThat(timers.findById(new WorkflowTimerKey(id, 99L))).isPresent();
+            timers.deleteById(new WorkflowTimerKey(id, 99L));
+
+            assertThat(history.read(id)).hasSize(events);
+            assertThat(instances.findById(id).orElseThrow().getVersion()).isEqualTo(version);
+            assertThat(history.read(id))
+                    .allMatch(event -> owner.getBean(ShardOwnership.class).ownerId().equals(event.getOwnerId()));
+
+            WorkflowTaskBlockHook.clear();
+            assertThat(ActivityBlockHook.awaitBlocked(CreateOrderActivity.NAME, WAIT)).isTrue();
+            TaskAttemptEntity activity = attempts.findByWorkflowInstanceIdAndKind(id, TaskKind.ACTIVITY)
+                    .getFirst();
+            int beforeActivity = history.read(id).size();
+            stampDeadline(
+                    "UPDATE workflow_step SET deadline_at = "
+                            + "TIMESTAMP WITH TIME ZONE '2000-01-01 00:00:00+00' "
+                            + "WHERE workflow_instance_id = ? AND name = '" + CreateOrderActivity.NAME + "'",
+                    id);
+            other.timeoutIfDue(id);
+            assertThat(history.read(id)).hasSize(beforeActivity);
+            assertThat(instances.findById(id).orElseThrow().getSteps())
+                    .filteredOn(step -> CreateOrderActivity.NAME.equals(step.getName()))
+                    .singleElement()
+                    .extracting(step -> step.getStatus().name())
+                    .isEqualTo("RUNNING");
+            stampDeadline(
+                    "UPDATE workflow_step SET deadline_at = "
+                            + "TIMESTAMP WITH TIME ZONE '2099-01-01 00:00:00+00' "
+                            + "WHERE workflow_instance_id = ? AND name = '" + CreateOrderActivity.NAME + "'",
+                    id);
+            other.onActivityResult(new ActivityCompletion(
+                    id, CreateOrderActivity.NAME, activity.getAttempt(), true,
+                    "{\"stub\":true}", null, activity.getToken()));
+            assertThatThrownBy(() -> other.heartbeat(activity.getToken(), "{\"n\":1}"))
+                    .isInstanceOf(ShardNotOwnedException.class);
+            ActivityRetryEntity heartbeatRow = owner.getBean(ActivityRetryRepository.class)
+                    .findByWorkflowInstanceId(id).getFirst();
+            assertThat(heartbeatRow.getLastHeartbeatAt()).isNull();
+            stampDeadline(
+                    "UPDATE workflow_step SET heartbeat_deadline_at = "
+                            + "TIMESTAMP WITH TIME ZONE '2000-01-01 00:00:00+00' "
+                            + "WHERE workflow_instance_id = ? AND name = '" + CreateOrderActivity.NAME + "'",
+                    id);
+            other.timeoutIfDue(id);
+            otherEngine.getBean(TimeoutPoller.class).scan();
+            stampDeadline(
+                    "UPDATE activity_retry SET phase = 'WAITING', next_attempt_at = "
+                            + "TIMESTAMP WITH TIME ZONE '2000-01-01 00:00:00+00' WHERE workflow_instance_id = ?",
+                    id);
+            stampDeadline(
+                    "UPDATE workflow_step SET next_attempt_at = "
+                            + "TIMESTAMP WITH TIME ZONE '2000-01-01 00:00:00+00', heartbeat_deadline_at = NULL "
+                            + "WHERE workflow_instance_id = ? AND name = '" + CreateOrderActivity.NAME + "'",
+                    id);
+            other.promoteDueActivityRetries(id);
+            other.run(id);
+            otherEngine.getBean(TimeoutPoller.class).scan();
+            otherEngine.getBean(RecoveryScanner.class).scan();
+            ActivityRetryEntity waiting = owner.getBean(ActivityRetryRepository.class)
+                    .findByWorkflowInstanceId(id).getFirst();
+            assertThat(waiting.getPhase()).isEqualTo(ActivityRetryPhase.WAITING);
+            assertThat(waiting.getAttempt()).isEqualTo(activity.getAttempt());
+            stampDeadline(
+                    "UPDATE activity_retry SET phase = 'IN_FLIGHT', next_attempt_at = NULL "
+                            + "WHERE workflow_instance_id = ?",
+                    id);
+            stampDeadline(
+                    "UPDATE workflow_step SET next_attempt_at = NULL, heartbeat_deadline_at = NULL, "
+                            + "deadline_at = TIMESTAMP WITH TIME ZONE '2099-01-01 00:00:00+00' "
+                            + "WHERE workflow_instance_id = ? AND name = '" + CreateOrderActivity.NAME + "'",
+                    id);
+            assertThat(history.read(id)).hasSize(beforeActivity);
+            assertThat(instances.findById(id).orElseThrow().getSteps())
+                    .filteredOn(step -> CreateOrderActivity.NAME.equals(step.getName()))
+                    .singleElement()
+                    .extracting(step -> step.getStatus().name())
+                    .isEqualTo("RUNNING");
+
+            ActivityBlockHook.clear();
+            WorkflowInstanceEntity done = WorkflowAwait.awaitTerminal(instances, id, WAIT);
+            assertThat(done.getStatus()).isEqualTo(WorkflowStatus.COMPLETED);
+            assertThat(done.getVersion()).isEqualTo(11);
+            assertThat(history.read(id))
+                    .allMatch(event -> owner.getBean(ShardOwnership.class).ownerId().equals(event.getOwnerId()));
+        } finally {
+            if (engineA != null && workflowId != null) {
+                engineA.getBean(WorkflowTimerRepository.class)
+                        .deleteById(new WorkflowTimerKey(workflowId, 99L));
+            }
+            WorkflowTaskBlockHook.clear();
+            ActivityBlockHook.clear();
+            if (engineB != null) {
+                engineB.close();
+            }
+            if (engineA != null) {
+                engineA.close();
+            }
+        }
+    }
+
+    /**
+     * A child and a continued run whose ids hash onto the other server stay on
+     * the parent's shard and are appended only by that owner. A query from the
+     * other server appends nothing.
+     */
+    @Test
+    void linkedRunsStayOnTheParentShard() {
+        ConfigurableApplicationContext engineA = null;
+        ConfigurableApplicationContext engineB = null;
+        try {
+            engineA = start("engine-a", "0-7", 1000, 200, CLOCK, true, true);
+            engineB = start("engine-b", "8-15", 1000, 200, CLOCK, true, true);
+            ShardOwnership ownershipA = engineA.getBean(ShardOwnership.class);
+            WorkflowInstanceRepository instances = engineA.getBean(WorkflowInstanceRepository.class);
+            WorkflowHistory history = engineA.getBean(WorkflowHistory.class);
+            StartWorkflowService start = engineA.getBean(StartWorkflowService.class);
+
+            UUID parentId = null;
+            UUID childId = null;
+            for (int attempt = 0; attempt < 12 && childId == null; attempt++) {
+                UUID id = start.start(new StartWorkflowCommand(
+                        ProbeWorkflowConfiguration.PARENT, "parent-" + UUID.randomUUID(), "{\"echo\":1}"))
+                        .snapshot().id();
+                WorkflowAwait.awaitTerminal(instances, id, WAIT);
+                WorkflowInstanceEntity child = instances.findByParentWorkflowId(id).getFirst();
+                if (ownershipA.shardOf(child.getId()) >= 8) {
+                    parentId = id;
+                    childId = child.getId();
+                }
+            }
+            assertThat(childId).as("child id that hashes onto engine B").isNotNull();
+            WorkflowInstanceEntity parent = instances.findById(parentId).orElseThrow();
+            WorkflowInstanceEntity child = instances.findById(childId).orElseThrow();
+            assertThat(parent.getShardId()).isLessThan(8);
+            assertThat(child.getShardId()).isEqualTo(parent.getShardId());
+            assertThat(child.getStatus()).isEqualTo(WorkflowStatus.COMPLETED);
+            final ConfigurableApplicationContext otherEngine = engineB;
+            final UUID linkedChild = childId;
+            assertAppendedByHolder(engineA, otherEngine, linkedChild, ownershipA.ownerId());
+            int childEvents = history.read(linkedChild).size();
+            assertThatThrownBy(() -> otherEngine.getBean(SignalWorkflowService.class).signal(linkedChild, "go", "{}"))
+                    .isInstanceOf(ShardNotOwnedException.class);
+            assertThatThrownBy(() -> otherEngine.getBean(CancelWorkflowService.class).cancel(linkedChild))
+                    .isInstanceOf(ShardNotOwnedException.class);
+            assertThatThrownBy(() -> otherEngine.getBean(TerminateWorkflowService.class).terminate(linkedChild))
+                    .isInstanceOf(ShardNotOwnedException.class);
+            assertThat(history.read(linkedChild)).hasSize(childEvents);
+
+            int parentEvents = history.read(parentId).size();
+            String phase = engineB.getBean(QueryWorkflowService.class).query(parentId, "phase", null);
+            assertThat(phase).contains("done");
+            assertThat(history.read(parentId)).hasSize(parentEvents);
+            awaitVisibility(engineA, childId, parentId);
+
+            UUID moved = null;
+            UUID firstId = null;
+            for (int attempt = 0; attempt < 8 && moved == null; attempt++) {
+                UUID id = start.start(new StartWorkflowCommand(
+                        ProbeWorkflowConfiguration.CONTINUE, "can-" + UUID.randomUUID(), "{\"n\":0}"))
+                        .snapshot().id();
+                List<WorkflowInstanceEntity> chain = awaitChain(instances, id);
+                for (WorkflowInstanceEntity run : chain) {
+                    if (ownershipA.shardOf(run.getId()) >= 8 && run.getShardId() < 8) {
+                        firstId = id;
+                        moved = run.getId();
+                        break;
+                    }
+                }
+            }
+            assertThat(moved).as("continued run that hashes onto engine B").isNotNull();
+            WorkflowInstanceEntity continued = instances.findById(moved).orElseThrow();
+            assertThat(continued.getShardId()).isEqualTo(instances.findById(firstId).orElseThrow().getShardId());
+            final UUID linkedRun = moved;
+            assertAppendedByHolder(engineA, otherEngine, linkedRun, ownershipA.ownerId());
+            int continuedEvents = history.read(linkedRun).size();
+            assertThatThrownBy(() -> otherEngine.getBean(SignalWorkflowService.class).signal(linkedRun, "go", "{}"))
+                    .isInstanceOf(ShardNotOwnedException.class);
+            assertThat(history.read(linkedRun)).hasSize(continuedEvents);
+        } finally {
+            if (engineB != null) {
+                engineB.close();
+            }
+            if (engineA != null) {
+                engineA.close();
+            }
+        }
+    }
+
+    /**
+     * Terminate of a parent fences the parent's shard once. The child stores
+     * that shard even when its id hashes onto the other server, stays running,
+     * and gains no terminate event.
+     */
+    @Test
+    void terminateOfParentOnSharedShardIsOneOwnerAppend() {
+        ConfigurableApplicationContext engineA = null;
+        ConfigurableApplicationContext engineB = null;
+        try {
+            engineA = start("engine-a", "0-7", 1000, 200, CLOCK, true, true);
+            engineB = start("engine-b", "8-15", 1000, 200, CLOCK, true, true);
+            ShardOwnership ownershipA = engineA.getBean(ShardOwnership.class);
+            WorkflowInstanceRepository instances = engineA.getBean(WorkflowInstanceRepository.class);
+            WorkflowHistory history = engineA.getBean(WorkflowHistory.class);
+            StartWorkflowService start = engineA.getBean(StartWorkflowService.class);
+            UUID parentId = null;
+            UUID childId = null;
+            for (int attempt = 0; attempt < 12 && childId == null; attempt++) {
+                UUID id = start.start(new StartWorkflowCommand(
+                        ProbeWorkflowConfiguration.PARENT, "hold-" + UUID.randomUUID(), "{\"hold\":true}"))
+                        .snapshot().id();
+                WorkflowInstanceEntity child = awaitRunningChild(instances, id);
+                if (child != null && ownershipA.shardOf(child.getId()) >= 8) {
+                    parentId = id;
+                    childId = child.getId();
+                }
+            }
+            assertThat(childId).as("held child whose id hashes onto engine B").isNotNull();
+            WorkflowInstanceEntity parent = instances.findById(parentId).orElseThrow();
+            WorkflowInstanceEntity child = instances.findById(childId).orElseThrow();
+            assertThat(child.getShardId()).isEqualTo(parent.getShardId());
+            assertThat(parent.getShardId()).isLessThan(8);
+            assertThat(child.getStatus()).isEqualTo(WorkflowStatus.RUNNING);
+            int childEvents = history.read(childId).size();
+            int parentEvents = history.read(parentId).size();
+            int parentVersion = parent.getVersion();
+            final ConfigurableApplicationContext otherEngine = engineB;
+            final UUID heldParent = parentId;
+            final UUID heldChild = childId;
+            assertThatThrownBy(() -> otherEngine.getBean(TerminateWorkflowService.class).terminate(heldParent))
+                    .isInstanceOf(ShardNotOwnedException.class);
+            assertThatThrownBy(() -> otherEngine.getBean(CancelWorkflowService.class).cancel(heldChild))
+                    .isInstanceOf(ShardNotOwnedException.class);
+            assertThat(history.read(heldParent)).hasSize(parentEvents);
+            assertThat(history.read(heldChild)).hasSize(childEvents);
+
+            engineA.getBean(TerminateWorkflowService.class).terminate(parentId);
+            WorkflowInstanceEntity terminated = instances.findById(parentId).orElseThrow();
+            WorkflowInstanceEntity stillRunning = instances.findById(childId).orElseThrow();
+            assertThat(terminated.getStatus()).isEqualTo(WorkflowStatus.TERMINATED);
+            assertThat(terminated.getVersion()).isEqualTo(parentVersion + 1);
+            assertThat(history.read(parentId)).hasSize(parentEvents + 1);
+            assertThat(history.read(parentId).getLast().getEventType().name()).isEqualTo("WORKFLOW_TERMINATED");
+            assertThat(stillRunning.getStatus()).isEqualTo(WorkflowStatus.RUNNING);
+            assertThat(stillRunning.getShardId()).isEqualTo(terminated.getShardId());
+            assertThat(history.read(childId)).hasSize(childEvents);
+            assertThat(history.read(childId))
+                    .noneMatch(event -> event.getEventType().name().equals("WORKFLOW_TERMINATED")
+                            || event.getEventType().name().equals("WORKFLOW_CANCEL_REQUESTED"));
+
+            engineA.getBean(SignalWorkflowService.class).signal(childId, "go", "{}");
+            WorkflowInstanceEntity childDone = WorkflowAwait.awaitTerminal(instances, childId, WAIT);
+            assertThat(childDone.getStatus()).isEqualTo(WorkflowStatus.COMPLETED);
+            assertThat(instances.findById(parentId).orElseThrow().getStatus()).isEqualTo(WorkflowStatus.TERMINATED);
+            assertThat(history.read(parentId)).hasSize(parentEvents + 1);
+        } finally {
+            if (engineB != null) {
+                engineB.close();
+            }
+            if (engineA != null) {
+                engineA.close();
+            }
+        }
+    }
+
+    /**
+     * Waits until {@code parentId} has a running child. Returns null when the
+     * parent closes without one.
+     *
+     * @param instances shared repository
+     * @param parentId parent execution
+     * @return the running child, or null
+     */
+    private static WorkflowInstanceEntity awaitRunningChild(WorkflowInstanceRepository instances, UUID parentId) {
+        long deadline = System.nanoTime() + WAIT.toNanos();
+        while (System.nanoTime() < deadline) {
+            List<WorkflowInstanceEntity> children = instances.findByParentWorkflowId(parentId);
+            if (!children.isEmpty() && children.getFirst().getStatus() == WorkflowStatus.RUNNING) {
+                WorkflowInstanceEntity parent = instances.findById(parentId).orElseThrow();
+                if (parent.getStatus() == WorkflowStatus.RUNNING) {
+                    return children.getFirst();
+                }
+            }
+            WorkflowInstanceEntity parent = instances.findById(parentId).orElse(null);
+            if (parent != null && parent.getStatus() != WorkflowStatus.PENDING
+                    && parent.getStatus() != WorkflowStatus.RUNNING) {
+                return null;
+            }
+            try {
+                Thread.sleep(25);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("interrupted waiting for a child", ex);
+            }
+        }
+        return null;
+    }
+
+    /**
      * Admits on {@code engine} and returns the new id. The admit snapshot stays at version 0.
      *
      * @param engine server that holds the new execution's shard
@@ -557,6 +955,102 @@ class ShardOwnershipTest {
         assertGapFree(events);
         assertThat(events).isNotEmpty();
         assertThat(events).allMatch(event -> ownerId.equals(event.getOwnerId()));
+    }
+
+    /**
+     * Asserts history was appended by the server that holds the stored shard.
+     * The id's hash may name a different shard. That is a linked run.
+     *
+     * @param owner server that holds {@code shard_id}
+     * @param other server that must not hold it
+     * @param workflowId execution id
+     * @param ownerId expected {@code workflow_event.owner_id}
+     */
+    private static void assertAppendedByHolder(
+            ConfigurableApplicationContext owner,
+            ConfigurableApplicationContext other,
+            UUID workflowId,
+            String ownerId
+    ) {
+        WorkflowInstanceEntity row = owner.getBean(WorkflowInstanceRepository.class)
+                .findById(workflowId).orElseThrow();
+        int shard = row.getShardId();
+        assertThat(owner.getBean(ShardOwnership.class).heldShards()).contains(shard);
+        assertThat(other.getBean(ShardOwnership.class).heldShards()).doesNotContain(shard);
+        List<WorkflowEventEntity> events = owner.getBean(WorkflowHistory.class).read(workflowId);
+        assertGapFree(events);
+        assertThat(events).isNotEmpty().allMatch(event -> ownerId.equals(event.getOwnerId()));
+    }
+
+    /**
+     * Writes a sticky route whose schedule-to-start deadline is already past.
+     *
+     * @param engine owner, used only as a repository handle
+     * @param workflowId execution id
+     * @param token outstanding workflow-task token
+     */
+    private static void markStickyPastDeadline(ConfigurableApplicationContext engine, UUID workflowId, String token) {
+        TaskAttemptEntity row = engine.getBean(TaskAttemptRepository.class).findById(token).orElseThrow();
+        row.setRouting(TaskRouting.STICKY);
+        row.setQueueName("sticky-order-workflows");
+        row.setScheduleToStartDeadlineAt(START.minusSeconds(5));
+        engine.getBean(TaskAttemptRepository.class).saveAndFlush(row);
+        WorkflowStickyEntity sticky = new WorkflowStickyEntity();
+        sticky.setWorkflowInstanceId(workflowId);
+        sticky.setStickyQueue("sticky-order-workflows");
+        sticky.setSeenEventId(1L);
+        sticky.setScheduleToStartMs(5000L);
+        engine.getBean(WorkflowStickyRepository.class).saveAndFlush(sticky);
+    }
+
+    /**
+     * Waits until the continue-as-new chain has six runs and the last is completed.
+     *
+     * @param instances repository
+     * @param firstId the run that was admitted
+     * @return the chain, oldest first
+     */
+    private static List<WorkflowInstanceEntity> awaitChain(WorkflowInstanceRepository instances, UUID firstId) {
+        long deadline = System.nanoTime() + WAIT.toNanos();
+        List<WorkflowInstanceEntity> chain = List.of();
+        while (System.nanoTime() < deadline) {
+            chain = instances.findByLineageIdOrderByCreatedAtAsc(firstId);
+            if (chain.size() == 6 && chain.getLast().getStatus() == WorkflowStatus.COMPLETED) {
+                return chain;
+            }
+            try {
+                Thread.sleep(25);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("interrupted waiting for continue-as-new", ex);
+            }
+        }
+        throw new AssertionError("continue-as-new chain did not finish; size=" + chain.size());
+    }
+
+    /**
+     * Waits until the visibility row for {@code workflowId} names {@code parentId}.
+     *
+     * @param engine any engine on the shared database
+     * @param workflowId child execution
+     * @param parentId parent execution
+     */
+    private static void awaitVisibility(ConfigurableApplicationContext engine, UUID workflowId, UUID parentId) {
+        WorkflowVisibilityRepository visibility = engine.getBean(WorkflowVisibilityRepository.class);
+        long deadline = System.nanoTime() + WAIT.toNanos();
+        while (System.nanoTime() < deadline) {
+            var row = visibility.findById(workflowId);
+            if (row.isPresent() && parentId.equals(row.get().getParentWorkflowId())) {
+                return;
+            }
+            try {
+                Thread.sleep(25);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("interrupted waiting for visibility", ex);
+            }
+        }
+        throw new AssertionError("visibility row for " + workflowId + " did not record the parent");
     }
 
     private static void assertGapFree(List<WorkflowEventEntity> events) {
@@ -657,6 +1151,24 @@ class ShardOwnershipTest {
                 """);
     }
 
+    /**
+     * Moves a deadline without touching {@code @Version}. A JPA save would
+     * increment it and hide a non-owner append.
+     *
+     * @param sql update with one UUID parameter
+     * @param workflowId execution id
+     */
+    private static void stampDeadline(String sql, UUID workflowId) {
+        try (Connection connection = DriverManager.getConnection(
+                postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
+             PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setObject(1, workflowId);
+            assertThat(statement.executeUpdate()).isEqualTo(1);
+        } catch (Exception ex) {
+            throw new IllegalStateException("could not stamp a deadline for " + workflowId, ex);
+        }
+    }
+
     private static void updateLease(int shard, String sql) {
         try (Connection connection = DriverManager.getConnection(
                 postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
@@ -714,13 +1226,37 @@ class ShardOwnershipTest {
      */
     private static ConfigurableApplicationContext start(
             String ownerId, String prefer, long renewMs, long scanMs, Clock clock, boolean visibilityEnabled) {
+        return start(ownerId, prefer, renewMs, scanMs, clock, visibilityEnabled, false);
+    }
+
+    /**
+     * Starts one engine. {@code testProfile} admits the Phase 19 probe types.
+     *
+     * @param ownerId lease owner id and Kafka client id
+     * @param prefer shard list, or blank for every shard
+     * @param renewMs lease renew delay
+     * @param scanMs recovery, timeout, and timer scan delay
+     * @param clock engine clock bean
+     * @param visibilityEnabled when false, the indexer schedule does not drain
+     * @param testProfile when true, {@code spring.profiles.active=test}
+     * @return running context; the caller closes it
+     */
+    private static ConfigurableApplicationContext start(
+            String ownerId,
+            String prefer,
+            long renewMs,
+            long scanMs,
+            Clock clock,
+            boolean visibilityEnabled,
+            boolean testProfile
+    ) {
         SpringApplicationBuilder builder = new SpringApplicationBuilder(WorkflowEngineApplication.class)
                 .web(WebApplicationType.NONE)
                 .initializers(applicationContext -> {
                     GenericApplicationContext generic = (GenericApplicationContext) applicationContext;
                     generic.registerBean("clock", Clock.class, () -> clock);
                 });
-        return builder.run(
+        List<String> args = new ArrayList<>(List.of(
                 "--spring.datasource.url=" + postgres.getJdbcUrl(),
                 "--spring.datasource.username=" + postgres.getUsername(),
                 "--spring.datasource.password=" + postgres.getPassword(),
@@ -738,8 +1274,14 @@ class ShardOwnershipTest {
                 "--workflow.timeout.interval-ms=" + scanMs,
                 "--workflow.workflow-task.timeout-ms=600000",
                 "--workflow.visibility.enabled=" + visibilityEnabled,
+                "--workflow.timer.interval-ms=" + scanMs,
+                "--workflow.query.timeout-ms=15000",
                 KafkaWorkers.bootstrapArg(kafka)
-        );
+        ));
+        if (testProfile) {
+            args.add("--spring.profiles.active=test");
+        }
+        return builder.run(args.toArray(String[]::new));
     }
 
     /**

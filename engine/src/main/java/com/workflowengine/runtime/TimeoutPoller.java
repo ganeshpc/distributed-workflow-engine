@@ -18,29 +18,36 @@ import java.time.Instant;
 import java.util.List;
 
 /**
- * Applies the two engine-clock deadlines: an activity attempt's
- * {@code deadline_at} and the outstanding workflow task's deadline.
+ * Applies the engine-clock deadlines: an activity attempt's
+ * {@code deadline_at}, its {@code heartbeat_deadline_at}, and the outstanding
+ * workflow task's deadline. The same pass promotes an activity retry whose
+ * wait has elapsed.
  *
- * <p>A due activity deadline makes {@link WorkflowExecutor#timeoutIfDue}
- * append {@code ACTIVITY_TIMED_OUT} with error {@code TIMED_OUT} and schedule a
- * workflow task, so the worker's decision code decides what the failure means
- * (fail the workflow, or compensate). The activity is not interrupted, its
- * {@code attempt} is not incremented, and a late result is discarded because
- * the attempt is no longer {@code RUNNING}.
+ * <p>A due start-to-close deadline fails that attempt with {@code TIMED_OUT}.
+ * A due heartbeat deadline fails it with {@code HEARTBEAT_TIMEOUT}. If the
+ * activity's retry policy allows another attempt, the executor schedules that
+ * attempt and appends nothing. Otherwise it appends {@code ACTIVITY_TIMED_OUT}
+ * with the final attempt and schedules a workflow task, so the worker's
+ * decision code decides what the failure means. The activity is not
+ * interrupted. A late result is discarded because the token was consumed.
  *
  * <p>A due <strong>workflow-task timeout</strong> means a worker received the
  * task and did not answer in time (crashed, hung, or the publish was lost).
  * The executor appends {@code WORKFLOW_TASK_TIMED_OUT} and a new
  * {@code WORKFLOW_TASK_SCHEDULED} with the next attempt; a late completion for
  * the timed-out task is discarded. This keeps a crashed decision from stalling
- * the execution.
+ * the execution. When those deadlines are not due, the same pass republishes a
+ * workflow task whose sticky schedule-to-start deadline has passed. That
+ * republish appends no event.
  *
  * <p>Depends on {@link WorkflowInstanceRepository} for the scan. It does not
- * call {@link WorkflowDispatcher}. Phase 21: a deadline is written only for a
- * shard this process holds. Runs on the scheduler thread and once at
+ * call {@link WorkflowDispatcher}. Phase 21: a deadline, including a heartbeat
+ * deadline, is written only for a shard this process holds, and a due
+ * {@code activity_retry} wait is promoted only for that shard. Runs on the
+ * scheduler thread and once at
  * {@link ApplicationReadyEvent}. Spring singleton. Terminal executions are
- * never selected. A null deadline is never due. This is not a durable timer;
- * timers are history events in Phase 17.
+ * never selected. A null deadline is never due. This is not a durable timer.
+ * {@link TimerPoller} fires due rows in {@code workflow_timer}.
  *
  * <p>Failure handling: {@link WorkflowExecutor#timeoutIfDue} logs
  * infrastructure failures and the next poll retries. Disabling
@@ -110,7 +117,10 @@ public class TimeoutPoller {
                 log.info("timeout due workflowId={} type={} status={} version={}",
                         instance.getId(), instance.getType(), instance.getStatus(), instance.getVersion());
                 executor.timeoutIfDue(instance.getId());
+            } else {
+                executor.republishWorkflowTaskIfNeeded(instance.getId());
             }
+            executor.promoteDueActivityRetries(instance.getId());
         }
     }
 
@@ -126,7 +136,7 @@ public class TimeoutPoller {
                 && WorkflowExecutor.deadlineDue(instance.getWorkflowTaskDeadlineAt(), now);
         return workflowTaskDue || instance.getSteps().stream()
                 .filter(step -> step.getStatus() == StepStatus.RUNNING)
-                .map(WorkflowStepEntity::getDeadlineAt)
-                .anyMatch(deadline -> WorkflowExecutor.deadlineDue(deadline, now));
+                .anyMatch(step -> WorkflowExecutor.deadlineDue(step.getDeadlineAt(), now)
+                        || WorkflowExecutor.deadlineDue(step.getHeartbeatDeadlineAt(), now));
     }
 }

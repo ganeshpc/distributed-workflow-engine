@@ -18,8 +18,10 @@ import java.util.UUID;
  * lookup, so the lease owner and the two group ids would be three different
  * values. This processor runs after config data is loaded, reads the owner id
  * once (or generates one when it is blank), and installs that same string as
- * the lease owner, {@code spring.kafka.consumer.group-id}, and
- * {@code workflow.dispatch.workflow-task-results-group}.
+ * the lease owner, {@code spring.kafka.consumer.group-id},
+ * {@code workflow.dispatch.workflow-task-results-group}, and
+ * {@code workflow.dispatch.heartbeat-group}. Heartbeats use a per-owner group
+ * so every history server receives every heartbeat and only the shard owner replies.
  *
  * <p>A command-line {@code --workflow.shard.owner-id} wins the read, and the
  * groups are derived from it. Not a Spring bean. Failure to load this class
@@ -37,8 +39,11 @@ public class ShardOwnerEnvironmentPostProcessor implements EnvironmentPostProces
     /** Workflow-task-result consumer group. */
     static final String WORKFLOW_TASK_GROUP = "workflow.dispatch.workflow-task-results-group";
 
+    /** Activity-heartbeat consumer group. Phase 23 records ride this group. */
+    static final String HEARTBEAT_GROUP = "workflow.dispatch.heartbeat-group";
+
     /**
-     * Freezes the owner id and writes both group ids from it.
+     * Freezes the owner id and writes the result and heartbeat group ids from it.
      *
      * @param environment application environment, including config data and command line
      * @param application the starting application; unused
@@ -53,6 +58,7 @@ public class ShardOwnerEnvironmentPostProcessor implements EnvironmentPostProces
         values.put(OWNER_ID, ownerId);
         values.put(ACTIVITY_GROUP, "workflow-engine-" + ownerId);
         values.put(WORKFLOW_TASK_GROUP, "workflow-engine-workflow-tasks-" + ownerId);
+        values.put(HEARTBEAT_GROUP, "workflow-engine-heartbeats-" + ownerId);
         environment.getPropertySources().addFirst(new MapPropertySource("shardOwner", values));
     }
 

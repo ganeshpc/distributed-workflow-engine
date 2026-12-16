@@ -35,6 +35,10 @@ import java.util.UUID;
  * and the outstanding workflow task) are bookkeeping for that history: the next
  * event id, and which workflow task is outstanding, when it may be published,
  * and when it times out. At most one workflow task is outstanding.
+ * Phase 19 adds the child and continue-as-new links ({@code parent_workflow_id},
+ * {@code lineage_id}, {@code continued_from_workflow_id}, {@code continued_workflow_id}).
+ * {@code CONTINUED_AS_NEW} is terminal. Phase 23 adds {@code cancel_requested}
+ * and the terminal statuses {@code CANCELED} and {@code TERMINATED}.
  *
  * <p>{@code version} is JPA {@code @Version} only. Do not increment it in SQL.
  * Every transaction that appends history changes {@code last_event_id}, so the
@@ -65,6 +69,14 @@ public class WorkflowInstanceEntity {
     @Column(name = "type", nullable = false, length = 64)
     private String type;
 
+    /**
+     * Workflow task queue this execution was started on. Phase 15 matching
+     * state, copied from the definition at admission. Not a history event.
+     * Sticky delivery uses a different queue without changing this column.
+     */
+    @Column(name = "task_queue", nullable = false, length = 128)
+    private String taskQueue;
+
     /** {@code WorkflowDefinition.version()} copied at admit. */
     @Column(name = "definition_version", nullable = false)
     private int definitionVersion;
@@ -93,9 +105,10 @@ public class WorkflowInstanceEntity {
     private String idempotencyKey;
 
     /**
-     * Shard this execution lives on, {@code floorMod(id.hashCode(), shardCount)},
-     * stored at admission and never updated. Phase 21. Only the server that
-     * holds this shard's lease may append history.
+     * Shard this execution lives on, stored at admission and never updated.
+     * Phase 21. An HTTP start stores {@code floorMod(id.hashCode(), shardCount)}.
+     * A child or a continue-as-new run copies its parent's shard instead, so
+     * one lease fences both rows. Only the server that holds this shard may append.
      */
     @Column(name = "shard_id", nullable = false)
     private int shardId;
@@ -111,6 +124,14 @@ public class WorkflowInstanceEntity {
     /** Error from the {@code FAIL_WORKFLOW} command once the execution closed failed; otherwise null. */
     @Column(name = "error", columnDefinition = "text")
     private String error;
+
+    /**
+     * True after {@code WORKFLOW_CANCEL_REQUESTED} has been appended. Phase 23
+     * projection of that event. A second cancel sees this flag and appends
+     * nothing. Not cleared when the execution later closes as {@code CANCELED}.
+     */
+    @Column(name = "cancel_requested", nullable = false)
+    private boolean cancelRequested;
 
     /**
      * Id of the newest {@code workflow_event} row for this execution, or 0
@@ -148,6 +169,34 @@ public class WorkflowInstanceEntity {
      */
     @Column(name = "workflow_task_deadline_at")
     private Instant workflowTaskDeadlineAt;
+
+    /**
+     * Run that started this execution, or null when this run is not a child.
+     * Set once, from {@code WORKFLOW_ADMITTED}, and copied onto a continue-as-new
+     * run so the final close still notifies that parent.
+     */
+    @Column(name = "parent_workflow_id")
+    private UUID parentWorkflowId;
+
+    /**
+     * First run in this continue-as-new chain. Equal to {@code id} for a run
+     * that was not continued from another. Copied onto each later run.
+     */
+    @Column(name = "lineage_id", nullable = false)
+    private UUID lineageId;
+
+    /**
+     * Previous run when this one was started by continue-as-new; otherwise null.
+     */
+    @Column(name = "continued_from_workflow_id")
+    private UUID continuedFromWorkflowId;
+
+    /**
+     * Next run when this one closed as {@code CONTINUED_AS_NEW}; otherwise null.
+     * Written by the projection from {@code WORKFLOW_CONTINUED_AS_NEW}.
+     */
+    @Column(name = "continued_workflow_id")
+    private UUID continuedWorkflowId;
 
     /** Insert-time database clock. */
     @Setter(AccessLevel.NONE)

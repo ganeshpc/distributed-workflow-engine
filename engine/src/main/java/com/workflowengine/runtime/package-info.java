@@ -21,7 +21,10 @@
  * {@code RUNNING} activity at the same attempt. {@link
  * com.workflowengine.runtime.TimeoutPoller} times out a due activity attempt
  * ({@code TIMED_OUT}) and a due workflow task (rescheduled with the next
- * attempt). {@code FAILED}, {@code COMPLETED}, and {@code COMPENSATED} stay
- * terminal.
+ * attempt). {@link com.workflowengine.runtime.TimerPoller} is a different
+ * pass: it fires durable timers from {@code workflow_timer}.
+ * {@code FAILED}, {@code COMPLETED}, and {@code COMPENSATED} stay terminal.
+ * A query waits on {@link com.workflowengine.runtime.QueryDispatcher} and
+ * appends nothing.
  */
 package com.workflowengine.runtime;

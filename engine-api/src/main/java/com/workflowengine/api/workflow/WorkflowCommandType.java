@@ -7,7 +7,8 @@ package com.workflowengine.api.workflow;
  * {@link WorkflowCommand} and exactly one command event in
  * {@link HistoryEventType}. A later phase adds a command by adding a constant
  * here, an attributes record, a field on {@link WorkflowCommand}, and its
- * history event. Immutable.
+ * history event. Signals and timer firings are external events, not commands.
+ * Immutable.
  */
 public enum WorkflowCommandType {
 
@@ -27,5 +28,12 @@ public enum WorkflowCommandType {
      * Close the execution as failed. Recorded as
      * {@link HistoryEventType#WORKFLOW_FAILED}. Must be the last command.
      */
-    FAIL_WORKFLOW
+    FAIL_WORKFLOW,
+
+    /**
+     * Start a durable timer. Recorded as {@link HistoryEventType#TIMER_STARTED}.
+     * The engine assigns the fire time. A timer id may be started at most once
+     * per execution.
+     */
+    START_TIMER
 }

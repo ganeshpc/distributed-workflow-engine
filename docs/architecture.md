@@ -4,9 +4,9 @@
 |---|---|
 | **Author** | Engineering |
 | **Date** | 2026-09-13 |
-| **Status** | Draft. Phases 1–3, 5–7, and 13–16 are implemented. Phase 4 was skipped. Phases 8 and 9 are not planned. Phase 23 (cancellation, termination, heartbeats, and activity retry policy) was added after the original roadmap. The product aim is a production-ready Temporal clone. Phase 13 is the history log. Phase 14 makes history the source of truth. Phase 15 matches tasks onto named queues, with opaque task tokens and sticky workflow workers. Phase 16 replays the ORDER saga as a Java workflow function on that path: a sticky task is the cached history plus the new events. Kafka remains the carrier. The next clone phase is Phase 17 (timers, signals, queries). Phases 10 and 12 are withdrawn. Where an early section still says Phase 1 is the next slice, [Incremental Roadmap](#incremental-roadmap) is the status to follow. |
+| **Status** | Draft. Phases 1–3, 5–7, and 13–17 are implemented. Phase 4 was skipped. Phases 8 and 9 are not planned. Phase 23 (cancellation, termination, heartbeats, and activity retry policy) was added after the original roadmap. The product aim is a production-ready Temporal clone. Phase 13 is the history log. Phase 14 makes history the source of truth. Phase 15 matches tasks onto named queues, with opaque task tokens and sticky workflow workers. Phase 16 replays the ORDER saga as a Java workflow function on that path: a sticky task is the cached history plus the new events. Phase 17 adds durable timers, signals, and queries on that path. Kafka remains the carrier. The next clone phase is Phase 18 (version markers). Phases 10 and 12 are withdrawn. Where an early section still says Phase 1 is the next slice, [Incremental Roadmap](#incremental-roadmap) is the status to follow. |
 | **Type** | Architecture + incremental implementation plan |
-| **Code in this revision** | Phases 1–3, 5–7, and 13–16. History is the source of truth. The worker replays a Java workflow function and returns commands. Matching puts workflow tasks and activity tasks on separate named queues, binds each outstanding attempt to an opaque token, and can keep a hot execution on one worker by sending only the new events. The SDK replays the cached full history plus those events. Timers, signals, and queries are not in this revision. |
+| **Code in this revision** | Phases 1–3, 5–7, and 13–17. History is the source of truth. The worker replays a Java workflow function and returns commands. Matching puts workflow tasks and activity tasks on separate named queues, binds each outstanding attempt to an opaque token, and can keep a hot execution on one worker by sending only the new events. The SDK replays the cached full history plus those events. A timer is a history event fired from a Postgres row. A signal is a history event from HTTP. A query replays history on a worker and appends nothing. |
 
 Honesty labels used throughout:
 
@@ -1359,7 +1359,7 @@ The function calls an activity stub (`Workflow.newActivityStub`). The stub appen
 - The command matches the recorded command event at that index and the activity's result is in history: the thread resumes. Success returns the output JSON. `ACTIVITY_FAILED` and `ACTIVITY_TIMED_OUT` throw `ActivityFailure` with the recorded error (a blank error becomes `ACTIVITY_FAILED:<name>`).
 - The command is past the recorded commands, the result is not in history yet, or the command disagrees with the recorded event: the thread is stopped. The task returns every command issued from the first line, including the one that stopped it.
 
-Sticky delivery does not keep a parked workflow thread. `WorkflowTaskListener` stores a normal task's full history in `StickyHistoryCache`. A sticky task (`partialHistory`) carries only the new events. The listener appends them when the first new event id is the cached last id plus one, then calls `WorkflowRuntime.decide` with that full list (the cached prefix plus the new events). The SDK replays `OrderWorkflowImpl` from the first event of the list it is given, the same way it replays a normal task. A cache miss sets `cacheMiss` on the completion and does not decide; the engine republishes the same attempt on the normal queue with full history and appends nothing. A decision's completion echoes the task token and names this worker's sticky queue. The session and the thread-local are dropped when the task returns, and the thread goes back to the pool. A function that spins and ignores interrupt can hold one of the 8 threads until it returns; that is the bound. Phase 17 and later add timers, signals, queries, versioning, child workflows, and cancellation as further commands that park the same way. They are not implemented. Activity arguments are not sent on the command in this phase; the activity still receives the workflow input from the task, and step input stays null.
+Sticky delivery does not keep a parked workflow thread. `WorkflowTaskListener` stores a normal task's full history in `StickyHistoryCache`. A sticky task (`partialHistory`) carries only the new events. The listener appends them when the first new event id is the cached last id plus one, then calls `WorkflowRuntime.decide` with that full list (the cached prefix plus the new events). The SDK replays `OrderWorkflowImpl` from the first event of the list it is given, the same way it replays a normal task. A cache miss sets `cacheMiss` on the completion and does not decide; the engine republishes the same attempt on the normal queue with full history and appends nothing. A decision's completion echoes the task token and names this worker's sticky queue. The session and the thread-local are dropped when the task returns, and the thread goes back to the pool. A function that spins and ignores interrupt can hold one of the 8 threads until it returns; that is the bound. Phase 17 adds timers, signals, and queries that park the same way. Versioning, child workflows, and cancellation are not implemented. Activity arguments are not sent on the command in this phase; the activity still receives the workflow input from the task, and step input stays null.
 
 A normal return appends `COMPLETE_WORKFLOW` with the returned string (or null for `void`). `WorkflowFailure`, and an `ActivityFailure` the function does not catch, append `FAIL_WORKFLOW`. Any other exception is a worker failure: the completion's `failure` is set, the command list is empty, and the engine records `WORKFLOW_TASK_FAILED` with `WORKER_FAILURE` and a retry. The execution is not closed.
 
@@ -1371,13 +1371,25 @@ Workflow code and the SDK types that run on the workflow thread must not call `S
 
 `OrderWorkflowImpl.execute` runs `CREATE_ORDER`, `RESERVE_INVENTORY`, `PROCESS_PAYMENT`, `CREATE_SHIPMENT`, `SEND_NOTIFICATION`, each with a 5-minute start-to-close timeout. It returns the last output. On `ActivityFailure` it runs `COMPENSATE_<name>` for the completed activities, newest first, then throws `WorkflowFailure` with the original error. A compensation failure throws `WorkflowFailure` with that compensation's error and stops. Terminal versions are unchanged: happy path `COMPLETED` at 11, `failAt=CREATE_ORDER` `FAILED` at 3, `failAt=PROCESS_PAYMENT` `COMPENSATED` at 11, unknown `failAt` completes.
 
-### Phase 17 — Timers, signals, and queries (**Planned**)
+### Phase 17 — Timers, signals, and queries (**implemented**, PR-20)
 
-Depends on Phase 14, and on Phase 16 for any behavior expressed as workflow code.
+Depends on Phase 14 and Phase 16. ORDER's `@Version` counts stay 11 / 3 / 11. The test type `TIMER_SIGNAL` is registered on the worker only when `spring.profiles.active=test`, and the engine test context registers its definition. It is not part of the ORDER saga.
 
-- A timer is a history event. Firing it schedules a workflow task. The Phase 3 poller remains the deadline for a current-state step. It is not this timer.
-- A signal is a history event from `POST /api/v1/workflows/{id}/signals/{name}`. It schedules a workflow task.
-- A query reads the projection or a replay and appends nothing. `GET` of the projection stays the point read. A query handler is not that `GET`.
+**Timer**
+
+`Workflow.sleep(Duration)` records `START_TIMER`. The timer id is the count of timers that replay has started (`"1"`, `"2"`, …). The command carries the duration, not a fire time. `CommandMatcher` accepts it when the id and the duration match `TIMER_STARTED`. The engine, in that same transaction, sets `workflow_event.fire_at` to the engine `Clock` plus the duration and inserts `workflow_timer` (`V9__timers.sql`). `TimerPoller` reads at most `workflow.timer.batch-size` due rows per pass (default 100), using that same clock. `WorkflowExecutor.fireTimer` appends `TIMER_FIRED` (referencing the started event), deletes the row, and schedules a workflow task when none is outstanding. The delete commits with the event, so a timer fires once and a restart does not lose a row that is still there. The startup pass fires timers that came due while the process was down. `TimeoutPoller` is unchanged: it is the activity and workflow-task deadline, not this timer.
+
+**Signal**
+
+`POST /api/v1/workflows/{id}/signals/{name}` with a JSON body appends `WORKFLOW_SIGNALED` under the instance lock. The name is 1..128 characters. The body is limited by the 64 KB filter and is not logged at INFO. Unknown id is 404. A closed execution (`COMPLETED`, `FAILED`, `COMPENSATED`) is 409 and appends nothing. Success is 202. When no workflow task is outstanding, the same transaction schedules one. When one is outstanding, that task's completion schedules the follow-up, the same rule as an activity result that arrived during the task, so the signal is not dropped. Delivery order is history order. At `Workflow.await`, and before a timer command, the SDK invokes `@SignalMethod` handlers for signals whose event id is before the next recorded command (or every signal still in the task, when the workflow is only waiting). Handlers must not call `Workflow`.
+
+**Query**
+
+`POST /api/v1/workflows/{id}/queries/{name}` is not `GET`. The engine reads history without locking the instance, publishes a `QueryTask` on `workflow.queries.<queue>` (full history, not the sticky suffix), and waits up to `workflow.query.timeout-ms` (default 3000) for `workflow.query.results`. The worker's query listener is a different Kafka consumer from the workflow-task listener. It replays the workflow function on a `workflow-sdk-` thread and runs the `@QueryMethod`. The answer is `{"result": ...}`. Nothing is appended. A handler that calls `Workflow` fails the query (`QUERY_MUTATION`) and the HTTP call is 500. An unknown query name is 404. No worker answering is 504 `Gateway Timeout`. A publish failure is 503. The payload and the result are not logged at INFO.
+
+**Commands and events added**
+
+`START_TIMER` → `TIMER_STARTED`. External events: `TIMER_FIRED`, `WORKFLOW_SIGNALED`. `HistoryEvent` gains `eventName` and `fireAtEpochMilli`. Workflow code must not branch on the fire time.
 
 ### Phase 18 — Versioning (**Planned**)
 
@@ -1458,7 +1470,7 @@ Choreography fails the product intent: no single place to ask "where is order 10
 
 ### 3. Use Temporal / Cadence / Conductor instead of building one
 
-This repository is the production system. The aim is a production-ready Temporal clone, not a recommendation to adopt Temporal instead, and not a learning project. Phase 7 is the current-state core. It is not yet that clone. The remaining product work is the history service, deterministic replay, task matching, timers, signals, queries, and worker SDKs.
+This repository is the production system. The aim is a production-ready Temporal clone, not a recommendation to adopt Temporal instead, and not a learning project. Phase 7 is the current-state core. It is not yet that clone. History, replay, matching, the Java SDK, timers, signals, and queries are in the code. The remaining product work is version markers, child workflows, visibility, shard ownership, the production platform, and cancellation.
 
 ### 4. One deployable vs many microservices on day 1
 
@@ -1808,12 +1820,13 @@ gRPC-if-Kafka-is-slow is not this PR. Task queues and task tokens are PR-18.
 - **Depends on:** PR-17 and PR-18
 - **Description:** One language. The ORDER saga and its compensation are one workflow function. Replay of a recorded history fails on non-determinism. On the Phase 15 path the listener expands a sticky partial history and the SDK replays that full list; the completion echoes the task token. See [Phase 16](#phase-16--java-workflow-sdk-implemented-pr-19).
 
-### PR-20 — Timers, signals, queries (**Phase 17**)
+### PR-20 — Timers, signals, queries (**Phase 17**, **implemented**)
 
+- **Status:** **implemented**
 - **Title:** History events for time, signals, and queries
-- **Files/components:** timer events; `POST` signal; query that appends nothing
+- **Files/components:** `workflow_timer` and `TimerPoller`; `POST` signal; query on `workflow.queries.<queue>` that appends nothing; SDK `Workflow.sleep` and `Workflow.await`
 - **Depends on:** PR-17 and PR-19
-- **Description:** The Phase 3 poller stays the current-state deadline. It is not the timer.
+- **Description:** The Phase 3 poller stays the activity and workflow-task deadline. It is not the timer. A timer row survives restart and fires once. A signal during an outstanding workflow task is delivered on the follow-up task. A query replays history and appends nothing. See [Phase 17](#phase-17--timers-signals-and-queries-implemented-pr-20).
 
 ### PR-21 — Versioning (**Phase 18**)
 

@@ -28,10 +28,12 @@
  * released when the task returns. This package does not cache a parked
  * thread. The worker's sticky cache stores history only and passes the
  * cached prefix plus the new events into each task; replay still starts
- * from the first event of that list. Timers, signals, queries
- * (Phase 17), versioning (Phase 18), child workflows (Phase 19), and
- * cancellation or activity retry (Phase 23) are not in this package yet.
- * New commands should enter through {@link com.workflowengine.sdk.Workflow}
- * the same way activity stubs do.
+ * from the first event of that list. Phase 17 adds
+ * {@link com.workflowengine.sdk.Workflow#sleep}, {@link com.workflowengine.sdk.Workflow#await},
+ * {@link com.workflowengine.sdk.SignalMethod}, and {@link com.workflowengine.sdk.QueryMethod}.
+ * Sleep records a timer command and parks until {@code TIMER_FIRED}. Await parks
+ * with no command. A query runs the handler after replay and must not call
+ * {@link com.workflowengine.sdk.Workflow}. Versioning (Phase 18), child workflows
+ * (Phase 19), and cancellation (Phase 23) are not in this package yet.
  */
 package com.workflowengine.sdk;

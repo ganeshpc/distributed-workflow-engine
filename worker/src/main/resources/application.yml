@@ -33,6 +33,7 @@ workflow:
     sticky-cache-size: 1000
     consumer-group: workflow-worker-tasks
     workflow-task-consumer-group: workflow-worker-workflow-tasks
+    query-consumer-group: workflow-worker-queries
     workflow-task-queues: order-workflows
     activity-task-queues: order-activities
   dispatch:
@@ -40,3 +41,5 @@ workflow:
     results-topic: activity.results
     workflow-task-topic-prefix: workflow.tasks.
     workflow-task-results-topic: workflow.task.results
+    query-topic-prefix: workflow.queries.
+    query-results-topic: workflow.query.results

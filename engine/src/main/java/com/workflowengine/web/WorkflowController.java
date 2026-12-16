@@ -4,6 +4,8 @@ import com.workflowengine.api.StartWorkflowCommand;
 import com.workflowengine.application.AdmissionResult;
 import com.workflowengine.application.GetWorkflowService;
 import com.workflowengine.application.InvalidStartWorkflowException;
+import com.workflowengine.application.QueryWorkflowService;
+import com.workflowengine.application.SignalWorkflowService;
 import com.workflowengine.application.StartWorkflowService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
@@ -14,14 +16,17 @@ import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.responses.ApiResponses;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 import java.net.URI;
@@ -47,6 +52,8 @@ public class WorkflowController {
 
     private final StartWorkflowService startWorkflowService;
     private final GetWorkflowService getWorkflowService;
+    private final SignalWorkflowService signalWorkflowService;
+    private final QueryWorkflowService queryWorkflowService;
     private final ObjectMapper objectMapper;
 
     /**
@@ -116,6 +123,90 @@ public class WorkflowController {
             @PathVariable("id") UUID id
     ) {
         return WorkflowResponses.from(getWorkflowService.get(id), objectMapper);
+    }
+
+    /**
+     * Records a signal and schedules a workflow task when none is outstanding.
+     *
+     * <p>The body is JSON and is not logged. A closed execution is 409. An
+     * unknown id is 404. Runs on the request thread and returns after the
+     * append commits; it does not wait for the workflow to observe the signal.
+     *
+     * @param id workflow id
+     * @param name signal name, 1..128 characters
+     * @param body JSON payload; required
+     * @throws com.workflowengine.application.WorkflowNotFoundException unknown id, 404
+     * @throws com.workflowengine.application.WorkflowClosedException closed execution, 409
+     * @throws com.workflowengine.application.BadWorkflowRequestException invalid name or body, 400
+     */
+    @PostMapping("/{id}/signals/{name}")
+    @ResponseStatus(HttpStatus.ACCEPTED)
+    @Operation(summary = "Signal a workflow", description = "Appends the signal to history and "
+            + "schedules a workflow task when none is outstanding. 409 when the execution is closed.")
+    @ApiResponses({
+            @ApiResponse(responseCode = "202", description = "Signal appended"),
+            @ApiResponse(responseCode = "400", description = "Invalid name or body"),
+            @ApiResponse(responseCode = "404", description = "Unknown id"),
+            @ApiResponse(responseCode = "409", description = "Execution is closed"),
+            @ApiResponse(responseCode = "413", description = "Body larger than 64 KB")
+    })
+    public void signal(
+            @PathVariable("id") UUID id,
+            @PathVariable("name") String name,
+            @RequestBody JsonNode body
+    ) {
+        signalWorkflowService.signal(id, name, write(body));
+    }
+
+    /**
+     * Runs a query handler by replaying history on a worker.
+     *
+     * <p>Appends nothing. This is not {@link #get}. A worker that does not
+     * answer before the configured timeout is 504. The body is optional JSON
+     * and is not logged.
+     *
+     * @param id workflow id
+     * @param name query name, 1..128 characters
+     * @param body JSON payload; may be omitted
+     * @return the handler's string
+     * @throws com.workflowengine.application.WorkflowNotFoundException unknown id or query name, 404
+     * @throws com.workflowengine.application.QueryTimeoutException no worker answered, 504
+     * @throws com.workflowengine.application.QueryUnavailableException publish failed, 503
+     */
+    @PostMapping("/{id}/queries/{name}")
+    @Operation(summary = "Query a workflow", description = "Replays history on a worker and runs the "
+            + "named query handler. Appends nothing. 504 when no worker answers in time.")
+    @ApiResponses({
+            @ApiResponse(responseCode = "200", description = "Handler result",
+                    content = @Content(schema = @Schema(implementation = QueryResponse.class))),
+            @ApiResponse(responseCode = "400", description = "Invalid name"),
+            @ApiResponse(responseCode = "404", description = "Unknown id or query name"),
+            @ApiResponse(responseCode = "413", description = "Body larger than 64 KB"),
+            @ApiResponse(responseCode = "503", description = "Query could not be published"),
+            @ApiResponse(responseCode = "504", description = "No worker answered before the timeout")
+    })
+    public QueryResponse query(
+            @PathVariable("id") UUID id,
+            @PathVariable("name") String name,
+            @RequestBody(required = false) JsonNode body
+    ) {
+        String payload = body == null || body.isNull() ? null : write(body);
+        return new QueryResponse(queryWorkflowService.query(id, name, payload));
+    }
+
+    /**
+     * Writes a JSON tree to text for history or a query task.
+     *
+     * @param body parsed JSON; not null
+     * @return JSON text
+     * @throws IllegalStateException if the tree cannot be written
+     */
+    private String write(JsonNode body) {
+        try {
+            return objectMapper.writeValueAsString(body);
+        } catch (JacksonException ex) {
+            throw new IllegalStateException("cannot write JSON body", ex);
+        }
     }
 
     /**

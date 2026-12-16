@@ -2,11 +2,11 @@
 
 The `engine` module is the Spring Boot process that admits an ORDER workflow, records its history, and accepts the decisions a worker makes by replaying that history. This page follows a start request through the classes that handle it.
 
-Keep this file in the same change as the code it draws. When a class in the table below changes its thread, transaction, status write, publish, or the next class it calls, update the matching diagram and the table row. That includes the worker classes drawn on the result paths (`WorkflowTaskListener`, `OrderWorkflowDecider`, `OrderWorkflowImpl`, `StickyHistoryCache`, `WorkflowRuntime`, `TaskListener`, `ActivityIdempotencyStore`, `WorkerActivityInvoker`). `AGENTS.md` requires the update. A diagram that no longer matches the code is a bug.
+Keep this file in the same change as the code it draws. When a class in the table below changes its thread, transaction, status write, publish, or the next class it calls, update the matching diagram and the table row. That includes the worker classes drawn on the result paths (`WorkflowTaskListener`, `QueryTaskListener`, `OrderWorkflowDecider`, `OrderWorkflowImpl`, `StickyHistoryCache`, `WorkflowRuntime`, `TaskListener`, `ActivityIdempotencyStore`, `WorkerActivityInvoker`) and the timer and signal classes (`TimerPoller`, `SignalWorkflowService`, `QueryWorkflowService`). `AGENTS.md` requires the update. A diagram that no longer matches the code is a bug.
 
 A client posts to `POST /api/v1/workflows`. The request thread commits the instance as `PENDING` with the events `WORKFLOW_ADMITTED` and `WORKFLOW_TASK_SCHEDULED`, and a task token for that workflow task, and returns. A `workflow-*` thread publishes that **workflow task** on `workflow.tasks.<queue>` (`order-workflows` for ORDER, or the worker's sticky queue when the execution is sticky). The worker appends a sticky partial history to `StickyHistoryCache` and replays the full list through `OrderWorkflowImpl` on a `workflow-sdk-` thread. It answers with commands and the token on `workflow.task.results`. The engine matches those commands with history, appends the new ones, and publishes any scheduled activity on `activity.tasks.<queue>` (`order-activities` for ORDER). Each activity result on `activity.results` names the activity token, appends an event, and schedules the next workflow task. The loop ends when an accepted command closes the workflow. A completion with an unknown token appends nothing.
 
-History in `workflow_event` is the source of truth. `workflow_instance` and `workflow_step` are a projection that `WorkflowProjection` updates from each event in the same transaction. Each transaction commits before anything it scheduled is published. The happy path ends at instance `COMPLETED` with `version` 11. `GET /api/v1/workflows/{id}` reads the projection. The `201` body is the admit snapshot and stays `PENDING` / `version` 0.
+History in `workflow_event` is the source of truth. `workflow_instance` and `workflow_step` are a projection that `WorkflowProjection` updates from each event in the same transaction. Each transaction commits before anything it scheduled is published. The happy path ends at instance `COMPLETED` with `version` 11. `GET /api/v1/workflows/{id}` reads the projection. The `201` body is the admit snapshot and stays `PENDING` / `version` 0. A timer, a signal, and a query are separate from that ORDER path. A timer row lives in `workflow_timer` until `TIMER_FIRED`. A signal is appended on `POST /api/v1/workflows/{id}/signals/{name}`. A query replays history on `workflow.queries.<queue>` and appends nothing.
 
 ## Admit the request
 
@@ -68,7 +68,7 @@ flowchart TD
   rtopic["Topic workflow.task.results<br/>Value is WorkflowTaskCompletion"]
   rlisten["WorkflowTaskResultListener.onResult<br/>runtime/WorkflowTaskResultListener.java<br/>Group workflow-engine-workflow-task-results<br/>Calls WorkflowExecutor.onWorkflowTaskCompleted"]
   lock["WorkflowExecutor.applyWorkflowTaskCompletion<br/>runtime/WorkflowExecutor.java<br/>One transaction<br/>Unknown token: discard before the instance lock, no history write<br/>cacheMiss: TaskAttempts.forceNormal, no history write<br/>Then instance SELECT FOR UPDATE<br/>Stale or reused token, or closed execution: discard, no history write"]
-  match{"CommandMatcher.match<br/>runtime/CommandMatcher.java<br/>Command i must match recorded command event i<br/>ACTIVITY_SCHEDULED name, WORKFLOW_COMPLETED, WORKFLOW_FAILED"}
+  match{"CommandMatcher.match<br/>runtime/CommandMatcher.java<br/>Command i must match recorded command event i<br/>ACTIVITY_SCHEDULED name, TIMER_STARTED id and duration,<br/>WORKFLOW_COMPLETED, WORKFLOW_FAILED"}
   reject["WorkflowExecutor.failWorkflowTask<br/>runtime/WorkflowExecutor.java<br/>Append WORKFLOW_TASK_FAILED: NON_DETERMINISTIC, BAD_COMMAND, or WORKER_FAILURE<br/>Append WORKFLOW_TASK_SCHEDULED attempt plus 1<br/>Nothing for the commands"]
   accept["WorkflowExecutor.applyWorkflowTaskCompletion<br/>runtime/WorkflowExecutor.java<br/>Append WORKFLOW_TASK_COMPLETED<br/>One event per new command<br/>Follow-up WORKFLOW_TASK_SCHEDULED if a result arrived after the task"]
   proj["WorkflowHistory.append and WorkflowProjection.apply<br/>history/WorkflowHistory.java, history/WorkflowProjection.java<br/>event_id = last_event_id plus 1<br/>ACTIVITY_SCHEDULED: row RUNNING, attempt 1, deadline_at, next_attempt_at<br/>instance RUNNING, or COMPENSATING for COMPENSATE_*<br/>WORKFLOW_COMPLETED: COMPLETED, output_json<br/>WORKFLOW_FAILED: COMPENSATED or FAILED<br/>version plus 1 at commit"]
@@ -126,6 +126,29 @@ flowchart TD
 
 `WorkflowExecutor` remembers in memory which workflow task this process last published for each execution. After a crash that record is empty, so the startup scan republishes every outstanding workflow task; that is how a task lost between its commit and its publish is recovered. A task that was published but never answered times out and is retried. `WorkflowDispatcher` keeps an inflight set so the scanner does not start a second `run` for the same id. `FAILED`, `COMPLETED`, and `COMPENSATED` are terminal; the scanner does not select them, and an idempotent `POST` does not submit them.
 
+## Fire a timer, accept a signal, answer a query
+
+These paths do not run the ORDER activities. `TimeoutPoller` is not the timer.
+
+```mermaid
+flowchart TD
+  sleep["Workflow.sleep<br/>workflow-sdk Workflow.java<br/>START_TIMER command, timer id 1, 2, ...<br/>Parks until TIMER_FIRED is in history"]
+  accept["WorkflowExecutor.applyWorkflowTaskCompletion<br/>runtime/WorkflowExecutor.java<br/>Appends TIMER_STARTED<br/>fire_at is the engine Clock plus the duration<br/>Inserts workflow_timer in the same transaction"]
+  poll["TimerPoller.scan<br/>runtime/TimerPoller.java<br/>schedule- thread<br/>At most workflow.timer.batch-size due rows<br/>WorkflowExecutor.fireTimer"]
+  fired["WorkflowExecutor.applyTimerFired<br/>runtime/WorkflowExecutor.java<br/>One transaction, instance lock<br/>Appends TIMER_FIRED, deletes the timer row<br/>Schedules a workflow task when none is outstanding"]
+  postSig["WorkflowController.signal<br/>web/WorkflowController.java<br/>POST /api/v1/workflows/id/signals/name<br/>JSON body, not logged"]
+  sig["SignalWorkflowService.signal<br/>application/SignalWorkflowService.java<br/>WorkflowExecutor.signal<br/>404 unknown, 409 closed<br/>Appends WORKFLOW_SIGNALED<br/>Schedules a workflow task when none is outstanding<br/>Otherwise the open task's completion schedules the follow-up"]
+  postQ["WorkflowController.query<br/>web/WorkflowController.java<br/>POST /api/v1/workflows/id/queries/name"]
+  qsvc["QueryWorkflowService.query<br/>application/QueryWorkflowService.java<br/>Reads history, does not lock, appends nothing"]
+  qpub["KafkaTaskPublisher.publishQuery<br/>runtime/KafkaTaskPublisher.java<br/>Topic workflow.queries. plus the task queue<br/>QueryDispatcher waits workflow.query.timeout-ms"]
+  qlisten["QueryTaskListener.onQuery<br/>worker workflow/QueryTaskListener.java<br/>Separate consumer from WorkflowTaskListener<br/>WorkflowRuntime.query runs the handler<br/>Publishes workflow.query.results"]
+  qback["QueryResultListener.onResult<br/>runtime/QueryResultListener.java<br/>Completes the HTTP wait<br/>200 result, 504 on timeout, 503 if publish fails"]
+
+  sleep --> accept --> poll --> fired
+  postSig --> sig
+  postQ --> qsvc --> qpub --> qlisten --> qback
+```
+
 `GET` is separate from this loop.
 
 ```mermaid
@@ -147,7 +170,7 @@ Engine paths are under `engine/src/main/java/com/workflowengine/`. Worker and `e
 | Class | Source | Thread | What it does on this path |
 |---|---|---|---|
 | `BodySizeFilter` | `web/BodySizeFilter.java` | HTTP | Rejects an `/api/` body over 64 KB with 413. |
-| `WorkflowController` | `web/WorkflowController.java` | HTTP | Admits on POST and loads a snapshot on GET. |
+| `WorkflowController` | `web/WorkflowController.java` | HTTP | Admits on POST, loads a snapshot on GET, appends a signal, and waits for a query. |
 | `WorkflowResponses` | `web/WorkflowResponses.java` | HTTP | Turns a snapshot into the JSON body. |
 | `RestExceptionHandler` | `web/RestExceptionHandler.java` | HTTP | Generic 400, 404, 413, 503, and 500 bodies. |
 | `StartWorkflowService` | `application/StartWorkflowService.java` | HTTP | Validates, commits the admit transaction with `WORKFLOW_ADMITTED`, the first workflow task, and its token, submits only the insert winner. |
@@ -167,8 +190,14 @@ Engine paths are under `engine/src/main/java/com/workflowengine/`. Worker and `e
 | `WorkflowTaskResultListener` | `runtime/WorkflowTaskResultListener.java` | Kafka listener | Delivers `WorkflowTaskCompletion` to `onWorkflowTaskCompleted`. |
 | `ActivityResultListener` | `runtime/ActivityResultListener.java` | Kafka listener | Delivers `ActivityCompletion` to `onActivityResult`. |
 | `RecoveryScanner` | `runtime/RecoveryScanner.java` | `schedule-` | Reads history, finds the outstanding workflow task, submits what is due and unpublished. |
-| `TimeoutPoller` | `runtime/TimeoutPoller.java` | `schedule-` | Asks `timeoutIfDue` to record due activity and workflow-task deadlines, and asks for a sticky fallback when those are not due. |
+| `TimeoutPoller` | `runtime/TimeoutPoller.java` | `schedule-` | Asks `timeoutIfDue` to record due activity and workflow-task deadlines, and asks for a sticky fallback when those are not due. Not the durable timer. |
+| `TimerPoller` | `runtime/TimerPoller.java` | `schedule-` | Fires due `workflow_timer` rows, bounded per pass, from the engine clock. |
+| `QueryDispatcher` | `runtime/QueryDispatcher.java` | HTTP, completed by the query listener | Publishes a query task and waits up to `workflow.query.timeout-ms`. Appends nothing. |
+| `QueryResultListener` | `runtime/QueryResultListener.java` | Kafka listener | Delivers `QueryCompletion` to the waiting HTTP call. |
+| `SignalWorkflowService` | `application/SignalWorkflowService.java` | HTTP | Validates the signal name and asks `WorkflowExecutor.signal`. |
+| `QueryWorkflowService` | `application/QueryWorkflowService.java` | HTTP | Reads history and asks `QueryDispatcher`. Does not lock the instance. |
 | `WorkflowTaskListener` | `worker/src/main/java/com/workflowengine/worker/workflow/WorkflowTaskListener.java` | worker listener | Extends the sticky cache or reports a miss, runs the decider, and publishes `WorkflowTaskCompletion` with the token and sticky queue. The listener thread waits; it does not run the workflow function. |
+| `QueryTaskListener` | `worker/src/main/java/com/workflowengine/worker/workflow/QueryTaskListener.java` | worker query listener | Replays full history and runs the named query handler. Separate consumer from the workflow-task listener. Publishes `QueryCompletion`. Appends nothing. |
 | `OrderWorkflowDecider` | `worker/src/main/java/com/workflowengine/worker/workflow/OrderWorkflowDecider.java` | worker listener | Adapter: checks the ORDER definition version and calls `WorkflowRuntime.decide` on the full history. A worker failure is rethrown so the listener reports it. |
 | `StickyHistoryCache` | `worker/src/main/java/com/workflowengine/worker/workflow/StickyHistoryCache.java` | worker listener | LRU cache of replayed history, default 1000 executions. A gap is a miss. The SDK replays the cached prefix plus the new events. |
 | `WorkflowRuntime` | `workflow-sdk/src/main/java/com/workflowengine/sdk/WorkflowRuntime.java` | caller waits; function on `workflow-sdk-` | Borrows one of 8 pooled threads, replays `OrderWorkflowImpl` from the first event, returns every command or a worker failure. |

@@ -1,10 +1,15 @@
 package com.workflowengine.sdk;
 
+import com.workflowengine.api.workflow.HistoryEvent;
 import com.workflowengine.api.workflow.WorkflowCommand;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 
 /**
  * Handshake between the caller thread and one workflow thread for a single task.
@@ -24,8 +29,20 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 final class ReplaySession {
 
-    /** How many activity calls have parked since the JVM started. */
+    /** How many activity, timer, or await calls have parked since the JVM started. */
     static final AtomicInteger PARKS = new AtomicInteger();
+
+    /**
+     * Why the workflow thread is parked. The caller thread reads it under {@link #lock}.
+     */
+    enum ParkKind {
+        /** Waiting for an activity result. */
+        ACTIVITY,
+        /** Waiting for {@code TIMER_FIRED}. */
+        TIMER,
+        /** Waiting for a condition, with no new command. */
+        AWAIT
+    }
 
     /**
      * Where one replay is in the handshake. Only the two threads that share
@@ -53,17 +70,42 @@ final class ReplaySession {
 
     private State state = State.RUNNING;
     private boolean stop;
+    private ParkKind parkKind;
     private HistoryView.ActivityOutcome resume;
     private String failure;
     private Throwable failureCause;
+    private Object target;
+    private Map<String, Method> signalHandlers = Map.of();
+    private Map<String, Method> queryHandlers = Map.of();
+    private final String queryName;
+    private final String queryPayload;
+    private String queryResult;
+    private String queryFailure;
+    private boolean queryAnswered;
+    private boolean blocked;
+    private int deliveredSignals;
+    private int timerSequence;
 
     /**
-     * Binds the session to one task's history.
+     * Binds the session to one task's history. Not a query.
      *
      * @param history indexed history; not null
      */
     ReplaySession(HistoryView history) {
+        this(history, null, null);
+    }
+
+    /**
+     * Binds the session to one task, optionally to answer a query after replay.
+     *
+     * @param history indexed history; not null
+     * @param queryName query to run when replay parks or returns; null for a workflow task
+     * @param queryPayload JSON payload for the query; may be null
+     */
+    ReplaySession(HistoryView history, String queryName, String queryPayload) {
         this.history = history;
+        this.queryName = queryName;
+        this.queryPayload = queryPayload;
     }
 
     /** Session installed on the workflow thread, or null on any other thread. */
@@ -98,6 +140,7 @@ final class ReplaySession {
      * @param command command the workflow just issued; not null
      */
     void addCommand(WorkflowCommand command) {
+        rejectControl();
         synchronized (lock) {
             if (stop) {
                 throw new DestroyWorkflowThreadError();
@@ -120,6 +163,7 @@ final class ReplaySession {
                 throw new DestroyWorkflowThreadError();
             }
             PARKS.incrementAndGet();
+            parkKind = ParkKind.ACTIVITY;
             state = State.PARKED;
             lock.notifyAll();
             while (state == State.PARKED) {
@@ -214,6 +258,16 @@ final class ReplaySession {
     }
 
     /**
+     * Lets a parked timer call continue. No activity result is attached.
+     *
+     * <p>Called on the caller thread while holding {@link #lock}.
+     */
+    void resumeTimer() {
+        state = State.RUNNING;
+        lock.notifyAll();
+    }
+
+    /**
      * Whether the workflow thread has left the task.
      *
      * <p>Caller holds {@link #lock}.
@@ -225,7 +279,7 @@ final class ReplaySession {
     }
 
     /**
-     * Whether the workflow thread is inside an activity call.
+     * Whether the workflow thread is inside a park (activity, timer, or await).
      *
      * <p>Caller holds {@link #lock}.
      *
@@ -233,6 +287,17 @@ final class ReplaySession {
      */
     boolean parked() {
         return state == State.PARKED;
+    }
+
+    /**
+     * Why the thread is parked.
+     *
+     * <p>Caller holds {@link #lock}.
+     *
+     * @return the kind set when the thread parked
+     */
+    ParkKind parkKind() {
+        return parkKind;
     }
 
     /**
@@ -251,5 +316,252 @@ final class ReplaySession {
      */
     Throwable failureCause() {
         return failureCause;
+    }
+
+    /**
+     * Query the caller asked for, or null when this session is a workflow task.
+     *
+     * @return query name, or null
+     */
+    String queryName() {
+        return queryName;
+    }
+
+    /**
+     * Handler return value after {@link #answerQuery()}.
+     *
+     * @return the result, or null
+     */
+    String queryResult() {
+        return queryResult;
+    }
+
+    /**
+     * Why the query did not answer, or null on success.
+     *
+     * @return failure text, or null
+     */
+    String queryFailure() {
+        return queryFailure;
+    }
+
+    /**
+     * Installs the workflow object and its handlers. Called on the workflow thread.
+     *
+     * @param implementation workflow instance; not null
+     * @param signals signal name to method; not null
+     * @param queries query name to method; not null
+     */
+    void bind(Object implementation, Map<String, Method> signals, Map<String, Method> queries) {
+        this.target = implementation;
+        this.signalHandlers = signals;
+        this.queryHandlers = queries;
+    }
+
+    /**
+     * Issues {@code START_TIMER} with the next deterministic id and parks until it has fired.
+     *
+     * <p>Called on the workflow thread. Signals recorded before this timer's command
+     * event are delivered first. A new timer (not in history yet) parks and the
+     * caller stops the thread.
+     *
+     * @param durationMillis delay the command carries; zero or positive
+     */
+    void sleep(long durationMillis) {
+        rejectControl();
+        int index;
+        synchronized (lock) {
+            index = commands.size();
+        }
+        HistoryEvent recorded = history.commandAt(index);
+        deliverSignalsBefore(recorded == null ? null : recorded.eventId());
+        String timerId = Integer.toString(++timerSequence);
+        addCommand(WorkflowCommand.startTimer(timerId, durationMillis));
+        awaitPark(ParkKind.TIMER);
+    }
+
+    /**
+     * Delivers signals visible in this task, then returns when {@code condition} is true.
+     *
+     * <p>When the condition is still false, parks with no command so the task can
+     * complete and wait for a later signal or timer. Called on the workflow thread.
+     *
+     * @param condition deterministic predicate over workflow fields; not null
+     */
+    void awaitCondition(BooleanSupplier condition) {
+        rejectControl();
+        deliverSignalsBefore(null);
+        if (condition.getAsBoolean()) {
+            return;
+        }
+        awaitPark(ParkKind.AWAIT);
+    }
+
+    /**
+     * Runs the named query handler on the workflow thread and marks the session finished.
+     *
+     * <p>A missing handler, a handler that schedules a command, or a handler exception
+     * records a query failure. Does not append a workflow command of its own.
+     */
+    void answerQuery() {
+        if (queryAnswered) {
+            return;
+        }
+        Method method = queryHandlers.get(queryName);
+        if (method == null) {
+            failQuery("UNKNOWN_QUERY:" + queryName);
+            return;
+        }
+        int before;
+        synchronized (lock) {
+            before = commands.size();
+        }
+        blocked = true;
+        try {
+            Object value = method.getParameterCount() == 0
+                    ? method.invoke(target)
+                    : method.invoke(target, queryPayload);
+            if (value != null && !(value instanceof String)) {
+                failQuery("QUERY_MUTATION");
+                return;
+            }
+            synchronized (lock) {
+                if (commands.size() != before) {
+                    failQuery("QUERY_MUTATION");
+                    return;
+                }
+            }
+            succeedQuery((String) value);
+        } catch (InvocationTargetException ex) {
+            Throwable cause = ex.getCause() == null ? ex : ex.getCause();
+            String message = cause.getMessage();
+            failQuery(message != null && message.contains("QUERY_MUTATION") ? "QUERY_MUTATION" : "QUERY_FAILED");
+        } catch (IllegalAccessException ex) {
+            failQuery("QUERY_FAILED");
+        } finally {
+            blocked = false;
+        }
+    }
+
+    /**
+     * Rejects workflow control from a signal handler or a query.
+     *
+     * @throws IllegalStateException with message {@code QUERY_MUTATION} when blocked
+     */
+    private void rejectControl() {
+        if (blocked) {
+            throw new IllegalStateException("QUERY_MUTATION");
+        }
+    }
+
+    /**
+     * Delivers undelivered signals in history order, up to but not including {@code exclusiveEventId}.
+     *
+     * @param exclusiveEventId boundary event id; null delivers every remaining signal in this task
+     */
+    private void deliverSignalsBefore(Long exclusiveEventId) {
+        List<HistoryView.Signal> due = history.signalsFrom(deliveredSignals, exclusiveEventId);
+        deliveredSignals += due.size();
+        for (HistoryView.Signal signal : due) {
+            invokeSignal(signal);
+        }
+    }
+
+    /**
+     * Invokes the handler for {@code signal}, if the workflow has one.
+     *
+     * <p>An unknown name is skipped. The event remains in history. The handler
+     * must not schedule work.
+     *
+     * @param signal recorded signal; not null
+     */
+    private void invokeSignal(HistoryView.Signal signal) {
+        Method handler = signal.name() == null ? null : signalHandlers.get(signal.name());
+        if (handler == null || target == null) {
+            return;
+        }
+        blocked = true;
+        try {
+            if (handler.getParameterCount() == 0) {
+                handler.invoke(target);
+            } else {
+                handler.invoke(target, signal.payloadJson());
+            }
+        } catch (InvocationTargetException ex) {
+            Throwable cause = ex.getCause() == null ? ex : ex.getCause();
+            if (cause instanceof DestroyWorkflowThreadError error) {
+                throw error;
+            }
+            if (cause instanceof RuntimeException runtime) {
+                throw runtime;
+            }
+            throw new IllegalStateException("signal handler failed", cause);
+        } catch (IllegalAccessException ex) {
+            throw new IllegalStateException("signal handler failed", ex);
+        } finally {
+            blocked = false;
+        }
+    }
+
+    /**
+     * Parks until the caller resumes or stops the thread.
+     *
+     * @param kind why this call is waiting
+     */
+    private void awaitPark(ParkKind kind) {
+        rejectControl();
+        synchronized (lock) {
+            if (stop) {
+                throw new DestroyWorkflowThreadError();
+            }
+            PARKS.incrementAndGet();
+            parkKind = kind;
+            state = State.PARKED;
+            lock.notifyAll();
+            while (state == State.PARKED) {
+                try {
+                    lock.wait();
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    throw new DestroyWorkflowThreadError();
+                }
+            }
+            if (stop || state == State.DESTROY) {
+                throw new DestroyWorkflowThreadError();
+            }
+            resume = null;
+            parkKind = null;
+            state = State.RUNNING;
+            lock.notifyAll();
+        }
+    }
+
+    /**
+     * Records a successful query and wakes the caller.
+     *
+     * @param result handler return value; may be null
+     */
+    private void succeedQuery(String result) {
+        synchronized (lock) {
+            queryResult = result;
+            queryAnswered = true;
+            state = State.FINISHED;
+            lock.notifyAll();
+        }
+    }
+
+    /**
+     * Records a failed query and wakes the caller. Commands already issued stay
+     * for diagnostics but the engine does not append them for a query.
+     *
+     * @param message failure text; not null
+     */
+    private void failQuery(String message) {
+        synchronized (lock) {
+            queryFailure = message;
+            queryAnswered = true;
+            state = State.FINISHED;
+            lock.notifyAll();
+        }
     }
 }

@@ -3,9 +3,11 @@
  * {@code engine-api} module.
  *
  * <p>Request threads validate, persist the admit transaction, and return. They never run
- * {@link com.workflowengine.runtime.WorkflowExecutor}. Clients poll
- * {@code GET /api/v1/workflows/{id}} for a terminal snapshot. There is no
- * list, cancel, signal, or {@code ?wait=} in Phase 1.
+ * the workflow function. Clients poll
+ * {@code GET /api/v1/workflows/{id}} for a terminal snapshot. Phase 17 adds
+ * {@code POST .../signals/{name}} (appends history) and
+ * {@code POST .../queries/{name}} (replays on a worker, appends nothing).
+ * There is no list, cancel, or {@code ?wait=}.
  *
  * <p>Error bodies are generic. SQL, stack traces, and connection strings
  * never leave this package.

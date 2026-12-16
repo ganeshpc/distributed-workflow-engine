@@ -50,6 +50,27 @@ public final class WorkflowRuntime {
     }
 
     /**
+     * Replays {@code task} and runs the named query handler.
+     *
+     * <p>Uses one workflow-sdk thread, the same pool as {@link #decide}. The
+     * caller blocks until the handler returns or the replay deadline passes.
+     * This method does not append history. A query handler that calls
+     * {@link Workflow} fails the query. The workflow-task listener is not
+     * involved; a query must be invoked from its own thread.
+     *
+     * @param workflowClass implementation with the query method; not an interface
+     * @param task history to replay; not null
+     * @param queryName handler name; not blank
+     * @param queryPayload JSON text for a one-argument handler; may be null
+     * @return the handler result, or a failure with a null result
+     * @throws IllegalStateException if called on a workflow thread, or if the caller is interrupted
+     * @throws IllegalArgumentException if {@code workflowClass} is an interface or the name is blank
+     */
+    public static QueryAnswer query(Class<?> workflowClass, WorkflowTask task, String queryName, String queryPayload) {
+        return ReplayDriver.query(workflowClass, task, queryName, queryPayload);
+    }
+
+    /**
      * What one replay produced.
      *
      * <p>When {@code failure} is null, {@code commands} is the full list from
@@ -68,5 +89,20 @@ public final class WorkflowRuntime {
         public Decision {
             commands = commands == null ? List.of() : List.copyOf(commands);
         }
+    }
+
+    /**
+     * What one query replay produced.
+     *
+     * <p>When {@code failure} is null, {@code result} is the handler's return
+     * value (possibly null). When {@code failure} is set, the HTTP caller
+     * must not treat {@code result} as an answer, and history is unchanged
+     * because this type never appends.
+     *
+     * @param result handler return value; null when {@code failure} is set or the handler returned null
+     * @param failure {@code UNKNOWN_QUERY}, {@code QUERY_MUTATION}, {@code QUERY_FAILED},
+     * a replay failure, or null on success
+     */
+    public record QueryAnswer(String result, String failure) {
     }
 }

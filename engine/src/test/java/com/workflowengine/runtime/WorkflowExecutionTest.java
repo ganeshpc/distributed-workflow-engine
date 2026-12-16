@@ -18,7 +18,11 @@ import com.workflowengine.api.workflow.WorkflowCommand;
 import com.workflowengine.api.workflow.WorkflowTask;
 import com.workflowengine.history.WorkflowEventEntity;
 import com.workflowengine.history.WorkflowHistory;
+import com.workflowengine.worker.workflow.NarrowOrderWorkflow;
+import com.workflowengine.worker.workflow.OrderChange;
 import com.workflowengine.worker.workflow.OrderWorkflowDecider;
+import com.workflowengine.worker.workflow.VersionedOrderWorkflow;
+import com.workflowengine.worker.workflow.WorkflowCodeHook;
 import com.workflowengine.persistence.WorkflowInstanceEntity;
 import com.workflowengine.persistence.WorkflowInstanceRepository;
 import com.workflowengine.persistence.WorkflowStepEntity;
@@ -30,6 +34,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -62,7 +67,11 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  *
  * <p>Uses Testcontainers Postgres and Kafka. Does not mock the database.
  */
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE)
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE, properties = {
+        "spring.kafka.consumer.group-id=execution-test-activity-results",
+        "workflow.dispatch.workflow-task-results-group=execution-test-workflow-results"
+})
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @Testcontainers
 class WorkflowExecutionTest {
 
@@ -118,12 +127,16 @@ class WorkflowExecutionTest {
     @BeforeEach
     void resetStubs() {
         ActivityBlockHook.clear();
+        WorkflowCodeHook.clear();
+        OrderChange.clear();
         StubInvocationCounters.reset();
     }
 
     @AfterEach
     void releaseStubs() {
         ActivityBlockHook.clear();
+        WorkflowCodeHook.clear();
+        OrderChange.clear();
     }
 
     @Test
@@ -187,6 +200,45 @@ class WorkflowExecutionTest {
         assertThat(done.getWorkflowTaskScheduledEventId()).isNull();
         assertThat(done.getLastEventId()).isEqualTo(expected.size());
         assertMonotonicHistory(done.getId(), WorkflowStatus.COMPLETED);
+    }
+
+    /**
+     * An exception from the workflow function fails the workflow task and leaves the execution open.
+     */
+    @Test
+    void unexpectedWorkflowExceptionFailsTheTaskAndDoesNotCloseTheExecution() throws Exception {
+        WorkflowCodeHook.failWith("workflow-code-boom");
+        try {
+            UUID id = startWorkflowService.start(command(
+                    "boom-" + UUID.randomUUID(), "{\"customerId\":\"cust-9\"}")).snapshot().id();
+            long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+            WorkflowEventEntity failed = null;
+            while (System.nanoTime() < deadline && failed == null) {
+                failed = history.read(id).stream()
+                        .filter(event -> event.getEventType() == HistoryEventType.WORKFLOW_TASK_FAILED)
+                        .findFirst()
+                        .orElse(null);
+                if (failed == null) {
+                    Thread.sleep(25);
+                }
+            }
+            assertThat(failed).as("workflow task failure").isNotNull();
+            assertThat(failed.getError()).isEqualTo(WorkflowExecutor.WORKER_FAILURE);
+            assertThat(failed.getDetail()).contains("workflow-code-boom");
+            WorkflowInstanceEntity instance = instances.findById(id).orElseThrow();
+            assertThat(instance.getStatus()).isEqualTo(WorkflowStatus.PENDING);
+            assertThat(instance.getWorkflowTaskScheduledEventId()).isNotNull();
+            assertThat(instance.getWorkflowTaskAttempt()).isGreaterThanOrEqualTo(2);
+            assertThat(history.read(id))
+                    .extracting(WorkflowEventEntity::getEventType)
+                    .doesNotContain(HistoryEventType.WORKFLOW_COMPLETED, HistoryEventType.WORKFLOW_FAILED,
+                            HistoryEventType.ACTIVITY_SCHEDULED);
+            assertThat(instance.getSteps())
+                    .extracting(WorkflowStepEntity::getStatus)
+                    .containsOnly(StepStatus.PENDING);
+        } finally {
+            WorkflowCodeHook.clear();
+        }
     }
 
     @Test
@@ -388,6 +440,117 @@ class WorkflowExecutionTest {
                 .containsOnly(0);
     }
 
+    /** New v2 code records the marker in the first completion and notifies before it ships. */
+    @Test
+    void versionedOrderRecordsTheMarkerAndNotifiesBeforeShipping() {
+        OrderChange.deploy(VersionedOrderWorkflow.class);
+        try {
+            UUID id = startWorkflowService.start(command(
+                    "v2-" + UUID.randomUUID(), "{\"customerId\":\"cust-9\"}")).snapshot().id();
+            WorkflowInstanceEntity done = WorkflowAwait.awaitTerminal(instances, id, Duration.ofSeconds(30));
+
+            assertThat(done.getStatus()).isEqualTo(WorkflowStatus.COMPLETED);
+            assertThat(done.getVersion()).isEqualTo(11);
+            assertThat(done.getCurrentStep()).isEqualTo("CREATE_SHIPMENT");
+            assertThat(done.getOutputJson()).contains("CREATE_SHIPMENT");
+            List<WorkflowEventEntity> events = history.read(id);
+            assertThat(events).hasSize(25);
+            assertThat(events.get(3).getEventType()).isEqualTo(HistoryEventType.MARKER_RECORDED);
+            assertThat(events.get(3).getStepName()).isEqualTo(OrderChange.CHANGE_ID);
+            assertThat(events.get(3).getAttempt()).isEqualTo(1);
+            assertThat(events)
+                    .filteredOn(event -> event.getEventType() == HistoryEventType.ACTIVITY_SCHEDULED)
+                    .extracting(WorkflowEventEntity::getStepName)
+                    .containsExactly("CREATE_ORDER", "RESERVE_INVENTORY", "PROCESS_PAYMENT",
+                            "SEND_NOTIFICATION", "CREATE_SHIPMENT");
+            assertThat(assertReplaysDeterministically(id)).isEqualTo(6);
+        } finally {
+            OrderChange.clear();
+        }
+    }
+
+    /** Deploying code that does not call getVersion fails the task and leaves the execution open. */
+    @Test
+    void removingTheMarkerCallFailsTheTaskAndLeavesTheExecutionOpen() throws Exception {
+        OrderChange.deploy(VersionedOrderWorkflow.class);
+        ActivityBlockHook.install("CREATE_ORDER");
+        try {
+            UUID id = startWorkflowService.start(command(
+                    "strip-" + UUID.randomUUID(), "{\"customerId\":\"cust-9\"}")).snapshot().id();
+            assertThat(ActivityBlockHook.awaitBlocked("CREATE_ORDER", Duration.ofSeconds(30))).isTrue();
+            assertThat(history.read(id)).extracting(WorkflowEventEntity::getEventType)
+                    .contains(HistoryEventType.MARKER_RECORDED);
+            OrderChange.clear();
+            ActivityBlockHook.release("CREATE_ORDER");
+
+            WorkflowEventEntity failed = awaitEvent(id, HistoryEventType.WORKFLOW_TASK_FAILED, Duration.ofSeconds(30));
+            assertThat(failed.getError()).isEqualTo(CommandMatcher.NON_DETERMINISTIC);
+            WorkflowInstanceEntity open = instances.findById(id).orElseThrow();
+            assertThat(open.getStatus()).isEqualTo(WorkflowStatus.RUNNING);
+            assertThat(open.getWorkflowTaskScheduledEventId()).isNotNull();
+            assertThat(history.read(id)).extracting(WorkflowEventEntity::getEventType)
+                    .doesNotContain(HistoryEventType.WORKFLOW_COMPLETED, HistoryEventType.WORKFLOW_FAILED);
+        } finally {
+            OrderChange.clear();
+            ActivityBlockHook.clear();
+        }
+    }
+
+    /** A binary whose minimum is above the recorded version fails the task and leaves the execution open. */
+    @Test
+    void recordedVersionBelowMinSupportedFailsTheTaskAndLeavesTheExecutionOpen() throws Exception {
+        OrderChange.deploy(VersionedOrderWorkflow.class);
+        ActivityBlockHook.install("CREATE_ORDER");
+        try {
+            UUID id = startWorkflowService.start(command(
+                    "narrow-" + UUID.randomUUID(), "{\"customerId\":\"cust-9\"}")).snapshot().id();
+            assertThat(ActivityBlockHook.awaitBlocked("CREATE_ORDER", Duration.ofSeconds(30))).isTrue();
+            OrderChange.deploy(NarrowOrderWorkflow.class);
+            ActivityBlockHook.release("CREATE_ORDER");
+
+            WorkflowEventEntity failed = awaitEvent(id, HistoryEventType.WORKFLOW_TASK_FAILED, Duration.ofSeconds(30));
+            assertThat(failed.getError()).isEqualTo(WorkflowExecutor.UNSUPPORTED_VERSION);
+            assertThat(failed.getDetail()).isEqualTo(
+                    "UNSUPPORTED_VERSION: changeId=" + OrderChange.CHANGE_ID + " version=1 supported=[2,2]");
+            WorkflowInstanceEntity open = instances.findById(id).orElseThrow();
+            assertThat(open.getStatus()).isEqualTo(WorkflowStatus.RUNNING);
+            assertThat(open.getWorkflowTaskScheduledEventId()).isNotNull();
+            assertThat(history.read(id)).extracting(WorkflowEventEntity::getEventType)
+                    .doesNotContain(HistoryEventType.WORKFLOW_COMPLETED, HistoryEventType.WORKFLOW_FAILED);
+        } finally {
+            OrderChange.clear();
+            ActivityBlockHook.clear();
+        }
+    }
+
+    /**
+     * Polls history until {@code type} is appended.
+     *
+     * @param workflowId execution id
+     * @param type event to wait for
+     * @param timeout maximum wait
+     * @return the first matching event
+     */
+    private WorkflowEventEntity awaitEvent(UUID workflowId, HistoryEventType type, Duration timeout) {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        while (System.nanoTime() < deadline) {
+            WorkflowEventEntity found = history.read(workflowId).stream()
+                    .filter(event -> event.getEventType() == type)
+                    .findFirst()
+                    .orElse(null);
+            if (found != null) {
+                return found;
+            }
+            try {
+                Thread.sleep(25);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("interrupted waiting for " + type, ex);
+            }
+        }
+        throw new AssertionError("workflow " + workflowId + " did not record " + type);
+    }
+
     /**
      * Decides every accepted workflow task again from its recorded prefix.
      *
@@ -428,6 +591,7 @@ class WorkflowExecutionTest {
     private static WorkflowCommand asCommand(HistoryEvent event) {
         return switch (event.eventType()) {
             case ACTIVITY_SCHEDULED -> WorkflowCommand.scheduleActivity(event.activityName(), event.timeoutMillis());
+            case MARKER_RECORDED -> WorkflowCommand.recordMarker(event.activityName(), event.attempt());
             case WORKFLOW_COMPLETED -> WorkflowCommand.completeWorkflow(event.payloadJson());
             case WORKFLOW_FAILED -> WorkflowCommand.failWorkflow(event.error());
             default -> throw new IllegalArgumentException("not a command event: " + event.eventType());

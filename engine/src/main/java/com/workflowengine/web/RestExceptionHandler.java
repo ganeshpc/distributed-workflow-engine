@@ -1,6 +1,10 @@
 package com.workflowengine.web;
 
+import com.workflowengine.application.BadWorkflowRequestException;
 import com.workflowengine.application.InvalidStartWorkflowException;
+import com.workflowengine.application.QueryTimeoutException;
+import com.workflowengine.application.QueryUnavailableException;
+import com.workflowengine.application.WorkflowClosedException;
 import com.workflowengine.application.WorkflowNotFoundException;
 import com.workflowengine.visibility.InvalidWorkflowListException;
 import lombok.extern.slf4j.Slf4j;
@@ -33,9 +37,42 @@ public class RestExceptionHandler {
      * @param ex validation failure, or a list filter or token the engine rejects
      * @return 400 {@code Bad Request}
      */
-    @ExceptionHandler({InvalidStartWorkflowException.class, InvalidWorkflowListException.class})
+    @ExceptionHandler({
+            InvalidStartWorkflowException.class,
+            InvalidWorkflowListException.class,
+            BadWorkflowRequestException.class
+    })
     public ResponseEntity<ErrorResponse> badRequest(RuntimeException ex) {
         return ResponseEntity.badRequest().body(new ErrorResponse("Bad Request"));
+    }
+
+    /**
+     * @param ex signal sent to a closed execution
+     * @return 409 {@code Conflict}
+     */
+    @ExceptionHandler(WorkflowClosedException.class)
+    public ResponseEntity<ErrorResponse> conflict(WorkflowClosedException ex) {
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(new ErrorResponse("Conflict"));
+    }
+
+    /**
+     * @param ex no worker answered a query before the configured timeout
+     * @return 504 {@code Gateway Timeout}
+     */
+    @ExceptionHandler(QueryTimeoutException.class)
+    public ResponseEntity<ErrorResponse> gatewayTimeout(QueryTimeoutException ex) {
+        return ResponseEntity.status(HttpStatus.GATEWAY_TIMEOUT).body(new ErrorResponse("Gateway Timeout"));
+    }
+
+    /**
+     * @param ex query task could not be published
+     * @return 503 {@code Service Unavailable}
+     */
+    @ExceptionHandler(QueryUnavailableException.class)
+    public ResponseEntity<ErrorResponse> queryUnavailable(QueryUnavailableException ex) {
+        log.warn("query could not be published");
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                .body(new ErrorResponse("Service Unavailable"));
     }
 
     @ExceptionHandler({

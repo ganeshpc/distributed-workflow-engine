@@ -1,0 +1,6 @@
+# Active with spring.profiles.active=test. Serves TIMER_SIGNAL beside ORDER so a
+# Compose engine on the same profile can demonstrate timers, signals, and queries.
+workflow:
+  worker:
+    workflow-task-queues: order-workflows,timer-signal-workflows
+    activity-task-queues: order-activities,timer-signal-activities

@@ -9,18 +9,31 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.UUID;
 
 /**
  * Decides whether a worker's commands may be appended to history.
  *
  * <p>The worker replays the whole history and returns every command its
  * decision code produced, from the beginning. The recorded <em>command
- * events</em> are the history's {@code ACTIVITY_SCHEDULED},
- * {@code WORKFLOW_COMPLETED}, and {@code WORKFLOW_FAILED} events, in order.
- * Command {@code i} must match recorded command event {@code i}: the same
- * command type and, for an activity, the same activity name. The commands past
- * the last recorded command event <em>extend</em> history and are the only ones
- * appended.
+ * events</em> are {@code ACTIVITY_SCHEDULED}, {@code TIMER_STARTED},
+ * {@code MARKER_RECORDED}, {@code WORKFLOW_COMPLETED}, {@code WORKFLOW_FAILED},
+ * {@code CHILD_WORKFLOW_STARTED}, and {@code WORKFLOW_CONTINUED_AS_NEW}, in
+ * order. Command {@code i} must match recorded command event {@code i}: the
+ * same command type, the same activity name for an activity, the same timer id
+ * and duration for a timer, the same change id and version for a marker, and
+ * the same child type and child id for a child start. The timer fire time is
+ * not compared. Input JSON is not compared, because JSONB may rewrite
+ * whitespace, the same way an activity timeout is not compared. A marker, a
+ * timer, and a child start do not close the workflow, so commands after them
+ * in the same completion are still an extension. The commands past the last
+ * recorded command event <em>extend</em> history and are the only ones appended.
+ *
+ * <p>There is no special case for a missing marker. Workflow code that is
+ * replaying history written before {@code getVersion} existed does not emit a
+ * marker command, so the commands that follow keep their positions. Emitting
+ * a marker, a timer, or a child start the history does not have at that
+ * position is {@link #NON_DETERMINISTIC}.
  *
  * <p>Rejections:
  * <ul>
@@ -28,9 +41,10 @@ import java.util.Set;
  *   at its position, or the replay produced fewer commands than history
  *   records. The decision code did not reproduce history.</li>
  *   <li>{@link #BAD_COMMAND}: the extension is invalid. A command follows a
- *   closing command, or an activity name is scheduled a second time (in Phase
+ *   closing command, an activity name is scheduled a second time (in Phase
  *   14 an activity name identifies one activity in the execution and one
- *   projection row).</li>
+ *   projection row), a timer id is started a second time, or an explicit
+ *   child id is started a second time.</li>
  * </ul>
  * A rejection appends nothing for any command in the list.
  *
@@ -95,12 +109,24 @@ public final class CommandMatcher {
         }
 
         Set<String> scheduled = new HashSet<>();
+        Set<String> timers = new HashSet<>();
+        Set<String> children = new HashSet<>();
         boolean closed = false;
         for (HistoryEvent event : recordedCommands) {
-            if (event.eventType() == HistoryEventType.ACTIVITY_SCHEDULED) {
-                scheduled.add(event.activityName());
-            } else {
-                closed = true;
+            switch (event.eventType()) {
+                case ACTIVITY_SCHEDULED -> scheduled.add(event.activityName());
+                case TIMER_STARTED -> timers.add(event.eventName());
+                case CHILD_WORKFLOW_STARTED -> {
+                    if (event.relatedWorkflowId() != null) {
+                        children.add(event.relatedWorkflowId().toString());
+                    }
+                }
+                case WORKFLOW_COMPLETED, WORKFLOW_FAILED, WORKFLOW_CONTINUED_AS_NEW -> closed = true;
+                case MARKER_RECORDED -> {
+                    // A marker occupies a command position and does not close the run.
+                }
+                default -> {
+                }
             }
         }
         List<WorkflowCommand> extension = new ArrayList<>();
@@ -118,6 +144,17 @@ public final class CommandMatcher {
                 return new Rejected(BAD_COMMAND, "command " + i + " schedules "
                         + command.scheduleActivity().activityName() + " a second time");
             }
+            if (command.type() == WorkflowCommandType.START_TIMER
+                    && !timers.add(command.startTimer().timerId())) {
+                return new Rejected(BAD_COMMAND, "command " + i + " starts timer "
+                        + command.startTimer().timerId() + " a second time");
+            }
+            if (command.type() == WorkflowCommandType.START_CHILD_WORKFLOW
+                    && command.startChild().workflowId() != null
+                    && !children.add(command.startChild().workflowId())) {
+                return new Rejected(BAD_COMMAND, "command " + i + " starts child "
+                        + command.startChild().workflowId() + " a second time");
+            }
             closed = command.closesWorkflow();
             extension.add(command);
         }
@@ -134,8 +171,12 @@ public final class CommandMatcher {
     static WorkflowCommandType commandTypeOf(HistoryEventType type) {
         return switch (type) {
             case ACTIVITY_SCHEDULED -> WorkflowCommandType.SCHEDULE_ACTIVITY;
+            case TIMER_STARTED -> WorkflowCommandType.START_TIMER;
+            case MARKER_RECORDED -> WorkflowCommandType.RECORD_MARKER;
             case WORKFLOW_COMPLETED -> WorkflowCommandType.COMPLETE_WORKFLOW;
             case WORKFLOW_FAILED -> WorkflowCommandType.FAIL_WORKFLOW;
+            case CHILD_WORKFLOW_STARTED -> WorkflowCommandType.START_CHILD_WORKFLOW;
+            case WORKFLOW_CONTINUED_AS_NEW -> WorkflowCommandType.CONTINUE_AS_NEW;
             default -> null;
         };
     }
@@ -144,24 +185,49 @@ public final class CommandMatcher {
         if (actual.type() != commandTypeOf(expected.eventType())) {
             return false;
         }
-        if (actual.type() == WorkflowCommandType.SCHEDULE_ACTIVITY) {
-            return actual.scheduleActivity().activityName().equals(expected.activityName());
-        }
-        return true;
+        return switch (actual.type()) {
+            case SCHEDULE_ACTIVITY -> actual.scheduleActivity().activityName().equals(expected.activityName());
+            case START_TIMER -> actual.startTimer().timerId().equals(expected.eventName())
+                    && expected.timeoutMillis() != null
+                    && expected.timeoutMillis() == actual.startTimer().durationMillis();
+            case RECORD_MARKER -> expected.attempt() != null
+                    && expected.attempt() == actual.recordMarker().version()
+                    && actual.recordMarker().changeId().equals(expected.activityName());
+            case START_CHILD_WORKFLOW -> {
+                String childId = actual.startChild().workflowId();
+                UUID recordedId = expected.relatedWorkflowId();
+                yield childId != null
+                        && recordedId != null
+                        && childId.equals(recordedId.toString())
+                        && actual.startChild().workflowType().equals(expected.workflowType());
+            }
+            default -> true;
+        };
     }
 
     private static String describe(HistoryEvent event) {
-        return event.eventType() == HistoryEventType.ACTIVITY_SCHEDULED
-                ? "ACTIVITY_SCHEDULED(" + event.activityName() + ")"
-                : event.eventType().name();
+        return switch (event.eventType()) {
+            case ACTIVITY_SCHEDULED -> "ACTIVITY_SCHEDULED(" + event.activityName() + ")";
+            case TIMER_STARTED -> "TIMER_STARTED(" + event.eventName() + ")";
+            case MARKER_RECORDED -> "MARKER_RECORDED(" + event.activityName() + "," + event.attempt() + ")";
+            case CHILD_WORKFLOW_STARTED -> "CHILD_WORKFLOW_STARTED(" + event.workflowType() + ","
+                    + event.relatedWorkflowId() + ")";
+            default -> event.eventType().name();
+        };
     }
 
     private static String describe(WorkflowCommand command) {
         if (command == null) {
             return "null";
         }
-        return command.type() == WorkflowCommandType.SCHEDULE_ACTIVITY
-                ? "SCHEDULE_ACTIVITY(" + command.scheduleActivity().activityName() + ")"
-                : command.type().name();
+        return switch (command.type()) {
+            case SCHEDULE_ACTIVITY -> "SCHEDULE_ACTIVITY(" + command.scheduleActivity().activityName() + ")";
+            case START_TIMER -> "START_TIMER(" + command.startTimer().timerId() + ")";
+            case RECORD_MARKER -> "RECORD_MARKER(" + command.recordMarker().changeId()
+                    + "," + command.recordMarker().version() + ")";
+            case START_CHILD_WORKFLOW -> "START_CHILD_WORKFLOW(" + command.startChild().workflowType() + ","
+                    + command.startChild().workflowId() + ")";
+            default -> command.type().name();
+        };
     }
 }

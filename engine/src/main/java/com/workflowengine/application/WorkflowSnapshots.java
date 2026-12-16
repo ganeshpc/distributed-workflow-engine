@@ -45,7 +45,11 @@ public final class WorkflowSnapshots {
                 instance.getError(),
                 instance.getCreatedAt(),
                 instance.getUpdatedAt(),
-                steps
+                steps,
+                instance.getParentWorkflowId(),
+                instance.getLineageId(),
+                instance.getContinuedFromWorkflowId(),
+                instance.getContinuedWorkflowId()
         );
     }
 

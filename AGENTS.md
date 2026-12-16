@@ -26,7 +26,7 @@ The code through Phase 7 is the current-state core (Conductor / Step Functions /
 
 Honesty labels used in `docs/architecture.md`:
 
-- **Phase 1** — implemented. Single Spring Boot process + PostgreSQL. Linear `ORDER` saga. In-process stub activities. REST start/query. No auto-resume.
+- **Phase 1** — implemented, and later phases changed it. It shipped one process, PostgreSQL, a linear `ORDER` saga, in-process stubs, and REST start/get. It did not auto-resume. Phase 5 removed the in-process invoker. Phase 14 resumes by republishing history. The live rules are the current contract in `docs/architecture.md`.
 - **Planned** — later increment. Do not start unless the user asked for that phase.
 - **Theoretical** — discussed, and not part of the Temporal-clone destination unless a later revision promotes it.
 
@@ -121,7 +121,7 @@ These are load-bearing. A PR that violates them is out of spec even if tests are
 
 ### Product shape
 
-- PostgreSQL is the source of truth for orchestration metadata. Kafka, when it appears, is transport only.
+- PostgreSQL is the source of truth for orchestration metadata. Kafka is transport only. It is not the source of truth.
 - The engine owns workflow/step lifecycle. It does **not** own orders, inventory, payments, shipments, or notifications.
 - Stubs return canned JSON. They do not check stock or talk to a card network. Do not add business tables to the engine schema.
 - No XA / two-phase commit. Ever.
@@ -336,8 +336,8 @@ Lombok-generated members (`@Getter`/`@Setter`/`@RequiredArgsConstructor`/`@Slf4j
 Write complete sentences. Do not restate the class name. Cover all of the following when they apply; if one does not apply, say so briefly (for example "Not thread-safe; request-scoped" or "No special failure handling beyond letting exceptions propagate to `RestExceptionHandler`").
 
 1. **What the type represents or is responsible for.** One or two sentences. Be precise about the boundary (HTTP adapter vs admission vs executor vs persistence vs stub).
-2. **Role in the architecture** when that is not obvious from the package. Name the collaborators and the direction of the dependency. Point to the phase (`Phase 1` / `Planned`) when the type is a temporary seam (`InProcessActivityInvoker`, stubs, `failAt`).
-3. **Important invariants or lifecycle behavior.** Examples: admit snapshot must remain `PENDING`/`version=0`; `@Version` is the only incrementer; step `position` is order; `output_json` is copied only on instance `COMPLETED`; leftover `RUNNING` is stuck until Phase 2.
+2. **Role in the architecture** when that is not obvious from the package. Name the collaborators and the direction of the dependency. Point to the phase when the type is a seam a later phase replaced (`failAt` is test-profile only).
+3. **Important invariants or lifecycle behavior.** Examples: admit snapshot must remain `PENDING`/`version=0`; `@Version` is the only incrementer; step `position` is order; `output_json` is copied only on instance `COMPLETED`; a lost task is republished by `RecoveryScanner` for a shard this process holds.
 4. **Important concurrency or thread-safety characteristics.** Which thread runs it (Tomcat request, `workflow-` executor, later scanner). Whether two threads may touch the same instance. What the unique-key and `@Version` races mean. Whether the type is immutable, request-scoped, or a process-wide singleton.
 5. **Important failure or error-handling behavior.** What it returns vs throws. Request-thread HTTP mapping vs executor-thread log-and-stop. Invoker never throws for stub/business failure. Unique-violation reload. Generic error bodies.
 
@@ -352,7 +352,7 @@ When a type or package introduces a project concept, the Javadoc (type, `package
 | Idempotent admission | `StartWorkflowService`, unique index on `idempotency_key` |
 | Leftover (`PENDING` never-started, `RUNNING` mid-step) | `WorkflowExecutor`, Phase 1 crash contract |
 | `@Version` / optimistic concurrency | `WorkflowInstanceEntity` |
-| Sync in-process `ActivityInvoker` vs later async dispatch | `ActivityInvoker`, `InProcessActivityInvoker` |
+| Worker activity invoke | `WorkerActivityInvoker`. The Phase 1 in-process invoker is gone. |
 | `failAt` demo failure injection | stub package / `StubSupport` |
 | Admit snapshot vs polled `GET` | `WorkflowController`, `AdmissionResult` |
 | Visibility index (list that can lag history; not the projection) | `VisibilityTaskWriter`, `VisibilityIndexer`, `package-info` in `com.workflowengine.visibility` |
@@ -383,7 +383,7 @@ When you add a new concept (retry policy, `next_attempt_at`, outbox, compensatio
 - Document thread: "runs on the HTTP request thread" vs "runs on `workflowTaskExecutor`" vs "must be called with no open workflow transaction".
 - Use `{@code …}` for types, method names, JSON fields, SQL identifiers, and status values.
 - Use `@implNote` for implementation constraints (do not reload after submit; do not catch `Exception` on the executor and convert to step `FAILED`).
-- Use `@apiNote` for caller-facing warnings (Phase 1 does not resume; `201` is not terminal).
+- Use `@apiNote` for caller-facing warnings (`201` is not terminal; a lost task is republished, it is not left stuck the way Phase 1 left it).
 - Do not write Javadoc that only repeats the identifier (`/** The id. */`). If there is nothing to add, the member is probably in the wrong place or should be documented as part of the type.
 
 ### Style
@@ -443,7 +443,7 @@ No Prometheus, Jaeger, ELK, or Zipkin in Compose until Phase 11.
 ## Testing
 
 - JUnit Jupiter. AssertJ. Testcontainers 2 `postgres:16` (`org.testcontainers.postgresql.PostgreSQLContainer`) with `@ServiceConnection` for persistence and API tests.
-- No Kafka Testcontainers until Phase 5.
+- Kafka delivery tests use Testcontainers. Do not mock the broker for those tests.
 - Do not mock PostgreSQL for state-machine tests. The point is committed visibility.
 - Do not use `Instant.now()` equality against DB timestamps.
 - Do not `assertEquals` snapshot JSON against the raw POST body (JSONB re-serializes).
@@ -526,7 +526,7 @@ Phase 22: bearer API keys on `/api/v1/**`, TLS at Caddy, runtime DB roles with D
 
 Refuse even if it photographs well. Changing these requires an architecture-doc revision, not a drive-by PR.
 
-- Five microservices, Kafka, gRPC, or empty worker modules on a Phase 1/2 change
+- gRPC, a fifth service, or an empty worker module. Kafka is already the task carrier (see the next bullet)
 - Kafka (or anything else) as source of truth for workflow state
 - Shared business tables in the engine database
 - XA / 2PC

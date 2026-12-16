@@ -129,7 +129,7 @@ It does **not** own orders, inventory, payments, shipments, or notifications. Th
 Two consistency domains stay separate:
 
 1. **Engine metadata** — strong consistency. After a commit, `GET` sees that commit.
-2. **Business saga** — eventually consistent across real systems (planned, when stubs become workers).
+2. **Business saga** — eventually consistent across real downstream systems, when the stubs stop returning canned JSON. The worker process already runs those stubs.
 
 There is no XA / two-phase commit between those domains.
 
@@ -618,7 +618,7 @@ Heartbeats and intermediate retries are matching state on the Phase 15 task toke
 
 ## Current code vs the end goal
 
-The **end goal** is a production-ready Temporal clone. History, deterministic replay, task-queue matching, the Java workflow SDK, timers, signals, queries, version markers, child workflows, visibility, shard ownership, bearer authentication, TLS at the edge, separate database roles, cancellation, termination, heartbeats, and per-activity retry have shipped (Phases 13–23). Still design-only: namespaces, retention, extra Compose replicas, Kafka SASL, and CI, in [`docs/production.md`](docs/production.md). Phases 1–7 are the current-state core those phases sit on. Phases 8 and 9 are not that path.
+The **end goal** is a production-ready Temporal clone. History, deterministic replay, task-queue matching, the Java workflow SDK, timers, signals, queries, version markers, child workflows, visibility, shard ownership, bearer authentication, TLS at the edge, separate database roles, cancellation, termination, heartbeats, and per-activity retry have shipped (Phases 13–23). Still design-only: namespaces, retention, extra Compose replicas, Kafka SASL, and CI, in [`docs/production.md`](docs/production.md). Phases 1–7 were the current-state core those phases sit on. Phases 8 and 9 are not planned.
 
 Since Phase 14 the history in Postgres is the source of truth, and the instance and step rows are a projection. Since Phase 15, named task queues, task tokens, and sticky workers decide where a task is delivered. Since Phase 16 the ORDER saga is a workflow function replayed against that history, including a sticky task's cached prefix plus its new events. Since Phase 17 a timer, a signal, and a query use that same history. Since Phase 18 a version marker lets that function change without rewriting events already stored; the marker is one of those events, and a sticky replay still sees it. The deployed ORDER function does not use one yet. Since Phase 19 a workflow can start a child run or continue as a new run on those same queues, stored on the parent's shard. The new run's history is empty and its sticky cache key is its own id. Pending timers and recorded signals are not copied. Since Phase 21 only the owner of that stored shard appends. Kafka still carries the bytes.
 
@@ -626,7 +626,7 @@ Since Phase 14 the history in Postgres is the source of truth, and the instance 
 
 | Concern | Now (Phases 15–23) | Later |
 |---|---|---|
-| Processes | Engine JVM + one worker JVM. `/api/v1` requires a bearer token. | Optional split into service-owned workers (Phase 8). |
+| Processes | Engine JVM + one worker JVM. `/api/v1` requires a bearer token. | Phase 8's service-owned split is not planned. Phase 15 queues are how more workers subscribe. |
 | Compose | Postgres, worker Postgres, Kafka, one engine, one worker, and Caddy on `127.0.0.1:8443`. The engine port is not published. | No five microservices. `replicas` stays 1. |
 | Who runs activities | Worker process implements `Activity` from `engine-api` and skips a stored attempt | Stubs still return canned JSON. No card network or stock database. |
 | Engine replicas | Compose runs one engine. A second process appends and indexes visibility only for shards it leases (Phase 21). | N replicas are a deployment of that lease. See `docs/production.md`. Compose stays at 1. Phase 9 is not planned. |
@@ -648,8 +648,8 @@ The producer waits for the broker ack only. An outbox can still replace the dire
 | Now | End goal |
 |---|---|
 | Scanner reads history for shards this process holds and republishes the outstanding workflow task on the queue the matching row names, and a due `RUNNING` activity at the same attempt, and a due `WAITING` activity retry. The shard owner appends and indexes visibility. | More processes are a deployment of the Phase 21 lease, described in `docs/production.md`. Phase 22 does not set Compose `replicas` above 1. |
-| Inflight set is in-memory (one process) | Optional Phase 9 claims current-state rows. The clone uses one shard owner per execution history (Phase 21). |
-| `FAILED` is never retried, including error `TIMED_OUT` | Retry policy on `FAILED` can be turned on once backoff/`next_attempt_at` are used for that path. A distinct `TIMED_OUT` status waits until a phase branches on it. |
+| Inflight set is in-memory (one process) | Phase 9 is not planned. One shard owner per execution history is Phase 21, and it has shipped. |
+| Instance `FAILED` is not retried. A `RetryPolicy` on the schedule command retries the activity before that close. | A distinct `TIMED_OUT` instance status is still not used. |
 
 ### Time, failure, and side effects
 

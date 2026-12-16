@@ -360,6 +360,8 @@ class SystemIntegrationTest {
                 "--server.port=0",
                 "--workflow.recovery.interval-ms=" + (fastRecovery ? "200" : "600000"),
                 "--workflow.timeout.interval-ms=600000",
+                "--spring.kafka.consumer.group-id=system-test-activity-results",
+                "--workflow.dispatch.workflow-task-results-group=system-test-workflow-results",
                 KafkaWorkers.bootstrapArg(kafka)
         );
         String port = engine.getEnvironment().getProperty("local.server.port");

@@ -28,8 +28,10 @@ public enum HistoryEventType {
     WORKFLOW_ADMITTED,
 
     /**
-     * A workflow task was scheduled with the given attempt. The event id is the
-     * workflow task's identity until Phase 15 adds task tokens.
+     * A workflow task was scheduled with the given attempt. History still
+     * identifies the task by this event id and the attempt. Phase 15 also
+     * binds a random task token to that attempt; the token is matching state,
+     * not a field of this event.
      */
     WORKFLOW_TASK_SCHEDULED,
 

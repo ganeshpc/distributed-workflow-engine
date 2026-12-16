@@ -2,6 +2,8 @@ package com.workflowengine.persistence;
 
 import org.springframework.data.jpa.repository.EntityGraph;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 
 import com.workflowengine.api.WorkflowStatus;
 
@@ -37,6 +39,17 @@ public interface WorkflowInstanceRepository extends JpaRepository<WorkflowInstan
      */
     @EntityGraph(attributePaths = "steps")
     Optional<WorkflowInstanceEntity> findByIdempotencyKey(String idempotencyKey);
+
+    /**
+     * Shard stored at admission. Not recomputed from the id: a child or a
+     * continue-as-new run keeps its parent's shard, which may disagree with
+     * {@code floorMod(id.hashCode(), shardCount)}.
+     *
+     * @param id execution id
+     * @return empty when the id has not been admitted
+     */
+    @Query("select i.shardId from WorkflowInstanceEntity i where i.id = :id")
+    Optional<Integer> findShardIdById(@Param("id") UUID id);
 
     /**
      * Phase 2 leftover scan. Uses {@code idx_workflow_instance_status}.

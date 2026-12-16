@@ -16,7 +16,8 @@
  * {@link com.workflowengine.application.CancelWorkflowService} (cooperative,
  * 202 the first time and 200 when a cancel is already pending) and
  * {@link com.workflowengine.application.TerminateWorkflowService} (closes
- * immediately). Controllers in {@code com.workflowengine.web} must not talk
- * to the executor directly.
+ * immediately). A signal, cancel, or terminate for a shard this process does
+ * not hold is rejected and appends nothing. Controllers in
+ * {@code com.workflowengine.web} must not talk to the executor directly.
  */
 package com.workflowengine.application;

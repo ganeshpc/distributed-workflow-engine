@@ -16,9 +16,12 @@ import java.util.UUID;
  * results, workflow-task completions, timers, and signals for the execution
  * append nothing. A closed execution is rejected. An unknown id is rejected.
  *
- * <p>Runs on the HTTP request thread. Holds no per-request state. With Phase
- * 21 shard ownership, this append belongs on the owning server, the same
- * rule as a signal. This process does not enforce that yet.
+ * <p>Runs on the HTTP request thread. Holds no per-request state. Phase 21:
+ * the append fences the stored shard once, the same rule as a signal. A
+ * running child shares that shard and is not written in this transaction.
+ * A process that does not hold the shard appends nothing and throws
+ * {@link com.workflowengine.shard.ShardNotOwnedException} (HTTP 503). It does
+ * not acquire the shard.
  */
 @Service
 @RequiredArgsConstructor
@@ -31,7 +34,8 @@ public class TerminateWorkflowService {
      *
      * @param workflowId execution id
      * @throws WorkflowNotFoundException when the id is unknown
-     * @throws WorkflowClosedException when the execution is already terminal
+     * @throws WorkflowClosedException when the execution is already terminal and this process holds the shard
+     * @throws com.workflowengine.shard.ShardNotOwnedException when this process does not hold the shard; nothing is appended
      */
     public void terminate(UUID workflowId) {
         executor.terminate(workflowId);

@@ -19,5 +19,9 @@
  * does not overwrite a newer one. Indexer failures are logged with
  * {@code workflowId} and retried; they never roll back workflow execution.
  * The idempotency key and input/output payloads are not stored or returned.
+ *
+ * <p>Phase 21 stores the execution's shard on the task. The indexer drains
+ * only shards this process holds, after the append transaction has fenced
+ * that shard. A second server leaves those rows for the owner.
  */
 package com.workflowengine.visibility;

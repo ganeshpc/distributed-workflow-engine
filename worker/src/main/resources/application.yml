@@ -28,10 +28,15 @@ spring:
 
 workflow:
   worker:
+    sticky-queue: sticky-worker-1
+    consume-sticky: true
+    sticky-cache-size: 1000
     consumer-group: workflow-worker-tasks
     workflow-task-consumer-group: workflow-worker-workflow-tasks
+    workflow-task-queues: order-workflows
+    activity-task-queues: order-activities
   dispatch:
-    tasks-topic: activity.tasks
+    activity-task-topic-prefix: activity.tasks.
     results-topic: activity.results
-    workflow-tasks-topic: workflow.tasks
+    workflow-task-topic-prefix: workflow.tasks.
     workflow-task-results-topic: workflow.task.results

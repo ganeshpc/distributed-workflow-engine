@@ -25,10 +25,14 @@
  * Any other exception fails the workflow task ({@code WORKER_FAILURE}) and
  * does not close the execution. The workflow thread is one of a bounded pool
  * ({@link com.workflowengine.sdk.WorkflowRuntime#MAX_WORKFLOW_THREADS}) and is
- * released when the task returns. There is no sticky cache in this phase;
- * Phase 15 may keep a hot thread across tasks.
+ * released when the task returns. This package does not cache a parked
+ * thread. The worker's sticky cache stores history only and passes the
+ * cached prefix plus the new events into each task; replay still starts
+ * from the first event of that list, so a version marker in either part
+ * is visible.
  * {@link com.workflowengine.sdk.Workflow#getVersion} records a version marker
  * when the call extends history and returns the recorded version on replay.
+ * A marker does not park the workflow thread.
  * History written before the call returns {@link com.workflowengine.sdk.Workflow#DEFAULT_VERSION}
  * and emits no command, so later commands stay aligned with history. A version
  * outside the call's range fails the workflow task with {@code UNSUPPORTED_VERSION}

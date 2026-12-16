@@ -8,10 +8,12 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
  *
  * <p>Depends on {@code engine-api} and {@code workflow-sdk}, never on
  * {@code engine}. Since Phase 14 it has two jobs on two listeners. It consumes
- * {@code workflow.tasks}, replays each task's history through the ORDER
- * workflow function on a workflow-sdk thread, and publishes the commands on
- * {@code workflow.task.results}; that is where the next step is decided. It
- * consumes {@code activity.tasks}, runs the stub, and publishes
+ * {@code workflow.tasks.<queue>} (and its sticky queue), replays each task's
+ * history through the ORDER workflow function on a workflow-sdk thread, and
+ * publishes the commands and the task token on {@code workflow.task.results};
+ * that is where the next step is decided. A sticky task carries only the new
+ * events; the listener appends them to the cached prefix before replay. It
+ * consumes {@code activity.tasks.<queue>}, runs the stub, and publishes
  * {@code activity.results}; its own database stores finished attempts so a
  * redelivery does not run the stub again. Scan stays in this package so an
  * engine test classpath cannot pick these beans up inside the engine context.

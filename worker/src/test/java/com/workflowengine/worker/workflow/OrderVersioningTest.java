@@ -7,6 +7,7 @@ import com.workflowengine.api.workflow.WorkflowTask;
 import com.workflowengine.sdk.NonDeterministicWorkflowException;
 import com.workflowengine.sdk.UnsupportedWorkflowVersion;
 import com.workflowengine.sdk.WorkflowReplayer;
+import com.workflowengine.worker.WorkerTaskQueues;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -20,7 +21,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * ORDER replay across a version marker. The recorded v1 history has no marker.
  * {@link VersionedOrderWorkflow} keeps that branch. A new execution records the
- * marker and notifies before it ships.
+ * marker and notifies before it ships. A sticky task carries only the new
+ * events; the listener prepends the cached prefix so the marker is still visible.
  */
 class OrderVersioningTest {
 
@@ -90,6 +92,79 @@ class OrderVersioningTest {
         assertThat(UnsupportedWorkflowVersion.REASON).isEqualTo("UNSUPPORTED_VERSION");
     }
 
+    /**
+     * The first sticky delivery after a marker is recorded carries the marker in
+     * the new events. The cache still holds only the history from before it.
+     */
+    @Test
+    void stickyPartialTaskKeepsAMarkerThatArrivesInTheNewEvents() {
+        OrderChange.deploy(VersionedOrderWorkflow.class);
+        History history = new History().admitted().workflowTask()
+                .completedTask().marker(1).scheduled("CREATE_ORDER").completed("CREATE_ORDER").workflowTask();
+        WorkflowTask partial = history.partialAfter(2);
+        assertThat(partial.partialHistory()).isTrue();
+        assertThat(partial.history()).anyMatch(event -> event.eventType() == HistoryEventType.MARKER_RECORDED);
+
+        List<WorkflowCommand> commands = replaySticky(history, 2, partial);
+        assertThat(commands).extracting(this::label).startsWith(
+                "MARKER:" + OrderChange.CHANGE_ID + ":1",
+                "CREATE_ORDER", "RESERVE_INVENTORY");
+    }
+
+    /**
+     * A later sticky delivery does not repeat the marker. Replay must still see
+     * it in the cached prefix and stay on the recorded branch.
+     */
+    @Test
+    void stickyPartialTaskReplaysMarkerFromTheCachedPrefix() {
+        OrderChange.deploy(VersionedOrderWorkflow.class);
+        History history = new History().admitted().workflowTask()
+                .completedTask().marker(1).scheduled("CREATE_ORDER").completed("CREATE_ORDER").workflowTask()
+                .completedTask().scheduled("RESERVE_INVENTORY").completed("RESERVE_INVENTORY").workflowTask();
+        long cachedThrough = history.through(Long.MAX_VALUE).stream()
+                .filter(event -> event.eventType() == HistoryEventType.WORKFLOW_TASK_SCHEDULED)
+                .skip(1)
+                .findFirst()
+                .orElseThrow()
+                .eventId();
+        WorkflowTask partial = history.partialAfter(cachedThrough);
+        assertThat(partial.history()).noneMatch(event -> event.eventType() == HistoryEventType.MARKER_RECORDED);
+
+        List<WorkflowCommand> commands = replaySticky(history, cachedThrough, partial);
+        assertThat(commands).extracting(this::label).startsWith(
+                "MARKER:" + OrderChange.CHANGE_ID + ":1",
+                "CREATE_ORDER", "RESERVE_INVENTORY", "PROCESS_PAYMENT");
+        assertThat(commands).extracting(this::label).doesNotContain("SEND_NOTIFICATION");
+    }
+
+    /**
+     * Expands a sticky task the way {@link WorkflowTaskListener} does, then decides it.
+     *
+     * @param history full history the engine has recorded
+     * @param cachedThrough last event id the worker cached before this delivery
+     * @param partial sticky task whose history is only the new events
+     * @return the commands the SDK produced from the expanded history
+     */
+    private List<WorkflowCommand> replaySticky(History history, long cachedThrough, WorkflowTask partial) {
+        StickyHistoryCache cache = new StickyHistoryCache(10);
+        cache.put(history.id(), history.through(cachedThrough));
+        // A cache hit does not publish, so the template is unused.
+        WorkflowTaskListener listener = new WorkflowTaskListener(
+                List.of(new OrderWorkflowDecider()),
+                null,
+                cache,
+                new WorkerTaskQueues("workflow.tasks.", "activity.tasks.",
+                        "order-workflows", "order-activities", "sticky-worker-1", true),
+                "workflow.task.results");
+        WorkflowTask full = listener.prepare(partial);
+        assertThat(full).isNotNull();
+        assertThat(full.partialHistory()).isFalse();
+        assertThat(full.history()).anyMatch(event -> event.eventType() == HistoryEventType.MARKER_RECORDED
+                && OrderChange.CHANGE_ID.equals(event.activityName())
+                && Integer.valueOf(1).equals(event.attempt()));
+        return listener.decide(full).commands();
+    }
+
     private String label(WorkflowCommand command) {
         return switch (command.type()) {
             case SCHEDULE_ACTIVITY -> command.scheduleActivity().activityName();
@@ -140,6 +215,20 @@ class OrderVersioningTest {
 
         private WorkflowTask task() {
             return new WorkflowTask(workflowId, "ORDER", 1, lastTask, 1, "{}", events);
+        }
+
+        private UUID id() {
+            return workflowId;
+        }
+
+        private List<HistoryEvent> through(long eventId) {
+            return events.stream().filter(event -> event.eventId() <= eventId).toList();
+        }
+
+        private WorkflowTask partialAfter(long seenEventId) {
+            List<HistoryEvent> slice = events.stream().filter(event -> event.eventId() > seenEventId).toList();
+            return new WorkflowTask(workflowId, "ORDER", 1, lastTask, 1, "{}",
+                    slice, "token", "sticky-worker-1", true);
         }
 
         private History add(HistoryEventType type, String activity, Long scheduled, Integer attempt,

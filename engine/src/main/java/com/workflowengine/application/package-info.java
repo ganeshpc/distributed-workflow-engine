@@ -8,7 +8,11 @@
  * on another thread. HTTP may return the admit snapshot without waiting.
  *
  * <p>This package talks to repositories, the history, and
- * {@link com.workflowengine.runtime.WorkflowDispatcher}. Controllers in
- * {@code com.workflowengine.web} must not.
+ * {@link com.workflowengine.runtime.WorkflowDispatcher}. Phase 17 adds
+ * {@link com.workflowengine.application.SignalWorkflowService} and
+ * {@link com.workflowengine.application.QueryWorkflowService}. A signal is
+ * appended under the instance lock. A query reads history and waits for a
+ * worker; it does not append. Controllers in {@code com.workflowengine.web}
+ * must not talk to the executor directly.
  */
 package com.workflowengine.application;

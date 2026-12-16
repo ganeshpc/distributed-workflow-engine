@@ -127,6 +127,11 @@ public class WorkflowHistory {
         row.setError(event.error());
         row.setDetail(event.detail());
         row.setTimeoutMs(event.timeoutMillis());
+        row.setEventName(event.eventName());
+        row.setFireAt(event.fireAt());
+        row.setParentWorkflowId(event.parentWorkflowId());
+        row.setRelatedWorkflowId(event.relatedWorkflowId());
+        row.setWorkflowType(event.workflowType());
         if (step != null) {
             row.setStepName(step.getName());
             row.setStepPosition(step.getPosition());
@@ -199,7 +204,8 @@ public class WorkflowHistory {
     /**
      * Copies the replayable fields of one row into the worker-facing record.
      * Projection statuses, {@code detail}, and the appending server's
-     * {@code owner_id} are not copied.
+     * {@code owner_id} are not copied. A marker's change id is copied from
+     * {@code step_name} and its version from {@code attempt}.
      *
      * @param row stored event
      * @return replay event
@@ -209,15 +215,21 @@ public class WorkflowHistory {
                 || row.getEventType() == HistoryEventType.ACTIVITY_COMPLETED
                 || row.getEventType() == HistoryEventType.ACTIVITY_FAILED
                 || row.getEventType() == HistoryEventType.ACTIVITY_TIMED_OUT;
+        boolean marker = row.getEventType() == HistoryEventType.MARKER_RECORDED;
         return new HistoryEvent(
                 row.getEventId(),
                 row.getEventType(),
-                activity ? row.getStepName() : null,
+                activity || marker ? row.getStepName() : null,
                 row.getScheduledEventId(),
                 row.getAttempt(),
                 row.getPayloadJson(),
                 row.getError(),
-                row.getTimeoutMs()
+                row.getTimeoutMs(),
+                row.getEventName(),
+                row.getFireAt() == null ? null : row.getFireAt().toEpochMilli(),
+                row.getParentWorkflowId(),
+                row.getRelatedWorkflowId(),
+                row.getWorkflowType()
         );
     }
 }

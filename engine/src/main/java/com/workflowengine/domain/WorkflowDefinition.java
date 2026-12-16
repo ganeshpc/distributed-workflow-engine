@@ -38,9 +38,33 @@ public interface WorkflowDefinition {
     /**
      * Returns the forward activities in projection order. Index is {@code position}.
      *
-     * @return non-empty immutable list
+     * <p>Empty when the workflow schedules no activities (a timer and signal
+     * workflow, or a child-only probe). ORDER returns five names.
+     *
+     * @return immutable list, empty when the type schedules no activities; never null
      */
     List<StepDefinition> steps();
+
+    /**
+     * Workflow task queue a new execution of this type is started on.
+     *
+     * <p>Phase 15. Stored on the instance at admission. Workflow tasks are
+     * published to the Kafka topic for this queue unless stickiness routes
+     * one to a worker's own queue.
+     *
+     * @return queue name accepted by {@code TaskQueueNames}
+     */
+    String workflowTaskQueue();
+
+    /**
+     * Activity task queue activities of this type are scheduled on.
+     *
+     * <p>Phase 15. Distinct from {@link #workflowTaskQueue()} so a workflow
+     * task and an activity task are not the same delivery.
+     *
+     * @return queue name accepted by {@code TaskQueueNames}
+     */
+    String activityTaskQueue();
 
     /**
      * Whether {@code activityName} is the compensator of some forward activity.

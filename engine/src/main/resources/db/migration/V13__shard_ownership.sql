@@ -1,8 +1,11 @@
 -- Phase 21: shard ownership. One history server holds each shard.
 --
--- shard_id is Math.floorMod(workflowId.hashCode(), shard count) in Java and is
--- stored so an execution never moves. Changing the shard count for a database
--- that already has executions is not supported.
+-- shard_id is stored at admission and never changes. An HTTP start stores
+-- Math.floorMod(workflowId.hashCode(), shard count). A child or a
+-- continue-as-new run copies its parent's shard_id and may disagree with the
+-- hash of its own id, so one lease fences the parent event and the new run.
+-- Changing the shard count for a database that already has executions is not
+-- supported.
 --
 -- shard_lease.epoch is the fencing token. It increases when a server acquires,
 -- steals, or releases the shard. An append transaction locks that row and

@@ -8,7 +8,8 @@
 --
 -- The list can lag history. GET /api/v1/workflows/{id} does not read these
 -- tables. Idempotency keys and input/output payloads are not stored here.
--- task_queue stays null until Phase 15 records a queue.
+-- task_queue is copied from the instance (Phase 15). parent_workflow_id is
+-- set when the run is a child. CONTINUED_AS_NEW is a terminal status.
 
 CREATE TABLE visibility_task (
     id              UUID         PRIMARY KEY,
@@ -19,11 +20,13 @@ CREATE TABLE visibility_task (
     start_time      TIMESTAMPTZ  NOT NULL,
     close_time      TIMESTAMPTZ,
     task_queue      VARCHAR(255),
+    parent_workflow_id UUID,
     not_before      TIMESTAMPTZ  NOT NULL DEFAULT now(),
     CONSTRAINT uq_visibility_task_workflow_event UNIQUE (workflow_id, event_id),
     CONSTRAINT chk_visibility_task_event_id CHECK (event_id >= 1),
     CONSTRAINT chk_visibility_task_status CHECK (status IN (
-        'PENDING', 'RUNNING', 'COMPLETED', 'FAILED', 'COMPENSATING', 'COMPENSATED'))
+        'PENDING', 'RUNNING', 'COMPLETED', 'FAILED', 'COMPENSATING', 'COMPENSATED',
+        'CONTINUED_AS_NEW'))
 );
 
 CREATE INDEX idx_visibility_task_due ON visibility_task (not_before, id);
@@ -35,10 +38,12 @@ CREATE TABLE workflow_visibility (
     start_time      TIMESTAMPTZ  NOT NULL,
     close_time      TIMESTAMPTZ,
     task_queue      VARCHAR(255),
+    parent_workflow_id UUID,
     last_event_id   BIGINT       NOT NULL,
     CONSTRAINT chk_workflow_visibility_event_id CHECK (last_event_id >= 1),
     CONSTRAINT chk_workflow_visibility_status CHECK (status IN (
-        'PENDING', 'RUNNING', 'COMPLETED', 'FAILED', 'COMPENSATING', 'COMPENSATED'))
+        'PENDING', 'RUNNING', 'COMPLETED', 'FAILED', 'COMPENSATING', 'COMPENSATED',
+        'CONTINUED_AS_NEW'))
 );
 
 CREATE INDEX idx_workflow_visibility_start

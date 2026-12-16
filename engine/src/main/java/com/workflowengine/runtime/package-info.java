@@ -21,6 +21,7 @@
  * com.workflowengine.runtime.TimeoutPoller} times out a due activity attempt
  * ({@code TIMED_OUT}) and a due workflow task (rescheduled with the next
  * attempt). {@code FAILED}, {@code COMPLETED}, and {@code COMPENSATED} stay
- * terminal.
+ * terminal. Phase 21: those writes run only for a shard
+ * {@link com.workflowengine.shard.ShardOwnership} currently holds.
  */
 package com.workflowengine.runtime;

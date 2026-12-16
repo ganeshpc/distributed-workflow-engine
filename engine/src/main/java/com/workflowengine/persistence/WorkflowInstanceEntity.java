@@ -93,6 +93,14 @@ public class WorkflowInstanceEntity {
     private String idempotencyKey;
 
     /**
+     * Shard this execution lives on, {@code floorMod(id.hashCode(), shardCount)},
+     * stored at admission and never updated. Phase 21. Only the server that
+     * holds this shard's lease may append history.
+     */
+    @Column(name = "shard_id", nullable = false)
+    private int shardId;
+
+    /**
      * Optimistic lock. The only incrementer. Do not also write
      * {@code version = version + 1} in SQL.
      */

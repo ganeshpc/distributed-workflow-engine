@@ -19,6 +19,10 @@ import java.util.UUID;
  *
  * <p>Runs on the HTTP request thread. Holds no per-request state. The
  * executor publishes a workflow task after commit when it scheduled one.
+ * Phase 21: a process that does not hold the execution's stored shard appends
+ * nothing and throws {@link com.workflowengine.shard.ShardNotOwnedException}
+ * (HTTP 503). It does not acquire the shard. The shard is fenced before the
+ * closed check, the same rule as a signal.
  */
 @Service
 @RequiredArgsConstructor
@@ -32,7 +36,8 @@ public class CancelWorkflowService {
      * @param workflowId execution id
      * @return true when this call appended {@code WORKFLOW_CANCEL_REQUESTED}
      * @throws WorkflowNotFoundException when the id is unknown
-     * @throws WorkflowClosedException when the execution is terminal
+     * @throws WorkflowClosedException when the execution is terminal and this process holds the shard
+     * @throws com.workflowengine.shard.ShardNotOwnedException when this process does not hold the shard; nothing is appended
      */
     public boolean cancel(UUID workflowId) {
         return executor.cancel(workflowId);

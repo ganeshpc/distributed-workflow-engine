@@ -25,7 +25,8 @@ import java.util.UUID;
  * <p>Runs on the HTTP request thread. A missing worker answer becomes
  * {@link QueryTimeoutException}. An unknown id becomes
  * {@link WorkflowNotFoundException}, including an unknown query name reported
- * by the worker.
+ * by the worker. Phase 21: a query does not take a shard lease and may run
+ * on any server. It still appends nothing.
  */
 @Service
 @RequiredArgsConstructor

@@ -27,6 +27,11 @@ import java.util.UUID;
  * updated, would flush that dirty row once per event and increment
  * {@code @Version} more than once.
  *
+ * <p>The snapshot copies {@code shard_id} from the instance. Callers fence
+ * that shard before {@code append} or {@code persist}. This insert runs in
+ * {@code beforeCommit} of the same transaction, so a rejected fence rolls
+ * the task back with the history and two servers do not each enqueue it.
+ *
  * <p>Spring singleton. The pending snapshot lives on the thread-bound
  * transaction, not on this instance. No task is written if the transaction
  * rolls back. A failure to insert rolls the append back with it, so a committed
@@ -64,6 +69,7 @@ public class VisibilityTaskWriter {
         PendingTask task = new PendingTask(
                 UUID.randomUUID(),
                 instance.getId(),
+                instance.getShardId(),
                 instance.getLastEventId(),
                 instance.getType(),
                 instance.getStatus(),
@@ -102,6 +108,7 @@ public class VisibilityTaskWriter {
             VisibilityTaskEntity row = new VisibilityTaskEntity();
             row.setId(task.id());
             row.setWorkflowId(task.workflowId());
+            row.setShardId(task.shardId());
             row.setEventId(task.eventId());
             row.setWorkflowType(task.type());
             row.setStatus(task.status());
@@ -206,6 +213,7 @@ public class VisibilityTaskWriter {
      *
      * @param id task id
      * @param workflowId execution id
+     * @param shardId execution shard, copied after the fence
      * @param eventId last event id in this transaction
      * @param type workflow type
      * @param status status after the latest event
@@ -217,6 +225,7 @@ public class VisibilityTaskWriter {
     private record PendingTask(
             UUID id,
             UUID workflowId,
+            int shardId,
             long eventId,
             String type,
             WorkflowStatus status,

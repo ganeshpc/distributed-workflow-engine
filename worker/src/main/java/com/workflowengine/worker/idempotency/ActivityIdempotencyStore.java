@@ -90,6 +90,7 @@ public class ActivityIdempotencyStore {
                 entity.setSuccess(result.success());
                 entity.setOutputJson(result.outputJson());
                 entity.setError(result.error());
+                entity.setErrorType(result.errorType());
                 entity.setTaskToken(taskToken);
                 completions.saveAndFlush(entity);
                 return toCompletion(entity);
@@ -117,7 +118,8 @@ public class ActivityIdempotencyStore {
                 entity.isSuccess(),
                 entity.getOutputJson(),
                 entity.getError(),
-                entity.getTaskToken()
+                entity.getTaskToken(),
+                entity.getErrorType()
         );
     }
 }

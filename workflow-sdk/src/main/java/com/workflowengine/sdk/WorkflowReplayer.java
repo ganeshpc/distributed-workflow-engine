@@ -108,6 +108,7 @@ public final class WorkflowReplayer {
                         WorkflowCommand.startTimer(event.eventName(), event.timeoutMillis()));
                 case WORKFLOW_COMPLETED -> commands.add(WorkflowCommand.completeWorkflow(event.payloadJson()));
                 case WORKFLOW_FAILED -> commands.add(WorkflowCommand.failWorkflow(event.error()));
+                case WORKFLOW_CANCELED -> commands.add(WorkflowCommand.cancel());
                 default -> {
                 }
             }
@@ -140,6 +141,9 @@ public final class WorkflowReplayer {
         }
         if (command.type() == WorkflowCommandType.COMPLETE_WORKFLOW) {
             return "COMPLETE_WORKFLOW(" + command.completeWorkflow().resultJson() + ")";
+        }
+        if (command.type() == WorkflowCommandType.CANCEL_WORKFLOW) {
+            return "CANCEL_WORKFLOW";
         }
         return "FAIL_WORKFLOW(" + command.failWorkflow().error() + ")";
     }

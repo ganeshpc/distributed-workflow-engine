@@ -29,7 +29,10 @@
  * token and may carry only the new events when it is delivered to a sticky
  * queue. Phase 17 adds {@code START_TIMER} the same way, plus
  * {@link com.workflowengine.api.workflow.QueryTask}, which is not a history
- * event. Continue-as-new and child workflows (Phase 19) follow the same
- * command shape. A signal is an external history event, not a command.
+ * event. Phase 23 adds {@code CANCEL_WORKFLOW} and an optional
+ * {@link com.workflowengine.api.workflow.RetryPolicy} on
+ * {@code SCHEDULE_ACTIVITY}. Continue-as-new and child workflows (Phase 19)
+ * follow the same command shape. A signal, a cancel request, and a terminate
+ * are external history events, not commands. A heartbeat is not a history event.
  */
 package com.workflowengine.api.workflow;

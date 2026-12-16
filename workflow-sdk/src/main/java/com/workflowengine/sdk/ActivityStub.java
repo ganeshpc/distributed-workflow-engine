@@ -24,11 +24,11 @@ import java.lang.reflect.Proxy;
 final class ActivityStub implements InvocationHandler {
 
     private final Class<?> activityInterface;
-    private final long timeoutMillis;
+    private final ActivityOptions options;
 
-    private ActivityStub(Class<?> activityInterface, long timeoutMillis) {
+    private ActivityStub(Class<?> activityInterface, ActivityOptions options) {
         this.activityInterface = activityInterface;
-        this.timeoutMillis = timeoutMillis;
+        this.options = options;
     }
 
     /**
@@ -51,7 +51,7 @@ final class ActivityStub implements InvocationHandler {
         if (options == null) {
             throw new IllegalArgumentException("activity options are required");
         }
-        ActivityStub handler = new ActivityStub(activityInterface, options.startToCloseTimeout().toMillis());
+        ActivityStub handler = new ActivityStub(activityInterface, options);
         return (T) Proxy.newProxyInstance(activityInterface.getClassLoader(), new Class<?>[] {activityInterface}, handler);
     }
 
@@ -73,7 +73,10 @@ final class ActivityStub implements InvocationHandler {
             throw new IllegalStateException("activity stub called outside workflow replay");
         }
         String name = activityName(method);
-        session.addCommand(WorkflowCommand.scheduleActivity(name, timeoutMillis));
+        session.observeCancellation();
+        Long heartbeat = options.heartbeatTimeout() == null ? null : options.heartbeatTimeout().toMillis();
+        session.addCommand(WorkflowCommand.scheduleActivity(
+                name, options.startToCloseTimeout().toMillis(), heartbeat, options.retryPolicy()));
         HistoryView.ActivityOutcome outcome = session.awaitActivity();
         if (!outcome.succeeded()) {
             throw new ActivityFailure(name, outcome.error());

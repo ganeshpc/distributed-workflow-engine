@@ -2,6 +2,7 @@ package com.workflowengine.worker;
 
 import com.workflowengine.api.activity.ActivityCompletion;
 import com.workflowengine.api.activity.ActivityContext;
+import com.workflowengine.api.activity.ActivityHeartbeats;
 import com.workflowengine.api.activity.ActivityResult;
 import com.workflowengine.api.activity.ActivityTask;
 import com.workflowengine.worker.idempotency.ActivityIdempotencyStore;
@@ -40,6 +41,7 @@ public class TaskListener {
     private final WorkerActivityInvoker invoker;
     private final ActivityIdempotencyStore completions;
     private final KafkaTemplate<String, ActivityCompletion> kafka;
+    private final ActivityHeartbeatClient heartbeats;
     private final String resultsTopic;
 
     /**
@@ -48,17 +50,20 @@ public class TaskListener {
      * @param invoker local activity lookup; not called when the attempt is already stored
      * @param completions worker record of finished attempts
      * @param kafka result producer; the value is the {@link ActivityCompletion} record
+     * @param heartbeats sends progress to the engine while {@code execute} runs
      * @param resultsTopic {@code activity.results}
      */
     public TaskListener(
             WorkerActivityInvoker invoker,
             ActivityIdempotencyStore completions,
             KafkaTemplate<String, ActivityCompletion> kafka,
+            ActivityHeartbeatClient heartbeats,
             @Value("${workflow.dispatch.results-topic:activity.results}") String resultsTopic
     ) {
         this.invoker = invoker;
         this.completions = completions;
         this.kafka = kafka;
+        this.heartbeats = heartbeats;
         this.resultsTopic = resultsTopic;
     }
 
@@ -85,7 +90,13 @@ public class TaskListener {
                     task.taskQueue(), stored.success());
             return;
         }
-        ActivityResult result = invoker.invoke(context);
+        ActivityHeartbeats.bind(details -> heartbeats.beat(task.taskToken(), details));
+        ActivityResult result;
+        try {
+            result = invoker.invoke(context);
+        } finally {
+            ActivityHeartbeats.clear();
+        }
         ActivityCompletion completion = completions.record(context, result, task.taskToken());
         publish(context, completion);
         log.info("result published workflowId={} type={} step={} attempt={} queue={} success={}",

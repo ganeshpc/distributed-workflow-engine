@@ -26,6 +26,14 @@ public interface TaskAttemptRepository extends JpaRepository<TaskAttemptEntity, 
     List<TaskAttemptEntity> findByWorkflowInstanceIdAndKind(UUID workflowInstanceId, TaskKind kind);
 
     /**
+     * Every outstanding attempt for one execution, of either kind.
+     *
+     * @param workflowInstanceId execution id
+     * @return matching rows; empty when none are outstanding
+     */
+    List<TaskAttemptEntity> findByWorkflowInstanceId(UUID workflowInstanceId);
+
+    /**
      * Loads the row for one attempt identity.
      *
      * @param workflowInstanceId execution id

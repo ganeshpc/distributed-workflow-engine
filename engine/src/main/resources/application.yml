@@ -48,6 +48,9 @@ workflow:
     query-topic-prefix: workflow.queries.
     query-results-topic: workflow.query.results
     query-results-group: workflow-engine-query-results
+    heartbeat-topic: activity.heartbeats
+    heartbeat-results-topic: activity.heartbeat.results
+    heartbeat-group: workflow-engine-heartbeats
     republish-after-ms: 30000
   matching:
     sticky-schedule-to-start-ms: 5000

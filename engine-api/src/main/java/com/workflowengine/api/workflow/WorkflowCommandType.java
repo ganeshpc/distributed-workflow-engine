@@ -35,5 +35,13 @@ public enum WorkflowCommandType {
      * The engine assigns the fire time. A timer id may be started at most once
      * per execution.
      */
-    START_TIMER
+    START_TIMER,
+
+    /**
+     * Close the execution as canceled. Recorded as
+     * {@link HistoryEventType#WORKFLOW_CANCELED}. Must be the last command.
+     * Phase 23. The workflow sends this after it has observed
+     * {@link HistoryEventType#WORKFLOW_CANCEL_REQUESTED}.
+     */
+    CANCEL_WORKFLOW
 }

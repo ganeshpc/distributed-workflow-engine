@@ -4,9 +4,9 @@
 |---|---|
 | **Author** | Engineering |
 | **Date** | 2026-09-13 |
-| **Status** | Draft. Phases 1–3, 5–7, and 13–17 are implemented. Phase 4 was skipped. Phases 8 and 9 are not planned. Phase 23 (cancellation, termination, heartbeats, and activity retry policy) was added after the original roadmap. The product aim is a production-ready Temporal clone. Phase 13 is the history log. Phase 14 makes history the source of truth. Phase 15 matches tasks onto named queues, with opaque task tokens and sticky workflow workers. Phase 16 replays the ORDER saga as a Java workflow function on that path: a sticky task is the cached history plus the new events. Phase 17 adds durable timers, signals, and queries on that path. Kafka remains the carrier. The next clone phase is Phase 18 (version markers). Phases 10 and 12 are withdrawn. Where an early section still says Phase 1 is the next slice, [Incremental Roadmap](#incremental-roadmap) is the status to follow. |
+| **Status** | Draft. Phases 1–3, 5–7, 13–17, and 23 are implemented. Phase 4 was skipped. Phases 8 and 9 are not planned. Phase 23 is cancellation, termination, heartbeats, and per-activity retry. The product aim is a production-ready Temporal clone. Phase 13 is the history log. Phase 14 makes history the source of truth. Phase 15 matches tasks onto named queues, with opaque task tokens and sticky workflow workers. Phase 16 replays the ORDER saga as a Java workflow function on that path: a sticky task is the cached history plus the new events. Phase 17 adds durable timers, signals, and queries on that path. Kafka remains the carrier. Phases 18–22 are not in this branch. The next clone phase after those is still Phase 18 (version markers) in roadmap order. Phases 10 and 12 are withdrawn. Where an early section still says Phase 1 is the next slice, [Incremental Roadmap](#incremental-roadmap) is the status to follow. |
 | **Type** | Architecture + incremental implementation plan |
-| **Code in this revision** | Phases 1–3, 5–7, and 13–17. History is the source of truth. The worker replays a Java workflow function and returns commands. Matching puts workflow tasks and activity tasks on separate named queues, binds each outstanding attempt to an opaque token, and can keep a hot execution on one worker by sending only the new events. The SDK replays the cached full history plus those events. A timer is a history event fired from a Postgres row. A signal is a history event from HTTP. A query replays history on a worker and appends nothing. |
+| **Code in this revision** | Phases 1–3, 5–7, 13–17, and 23. History is the source of truth. The worker replays a Java workflow function and returns commands. Matching puts workflow tasks and activity tasks on separate named queues, binds each outstanding attempt to an opaque token, and can keep a hot execution on one worker by sending only the new events. The SDK replays the cached full history plus those events. A timer is a history event fired from a Postgres row. A signal is a history event from HTTP. A query replays history on a worker and appends nothing. Cancel is cooperative and ends `CANCELED`. Terminate closes the execution immediately as `TERMINATED`. Heartbeats and activity retries are matching state; history records only the final activity outcome. |
 
 Honesty labels used throughout:
 
@@ -653,7 +653,7 @@ public enum WorkflowStatus { PENDING, RUNNING, COMPLETED, FAILED }
 public enum StepStatus     { PENDING, RUNNING, COMPLETED, FAILED }
 ```
 
-Do not add `CANCELED` / `TIMED_OUT` until a phase implements the transition.
+Do not add `TIMED_OUT` as a status. Phase 23 adds instance `CANCELED` (one L) and `TERMINATED`.
 
 ### Order definition (**Phase 1**)
 
@@ -1359,9 +1359,9 @@ The function calls an activity stub (`Workflow.newActivityStub`). The stub appen
 - The command matches the recorded command event at that index and the activity's result is in history: the thread resumes. Success returns the output JSON. `ACTIVITY_FAILED` and `ACTIVITY_TIMED_OUT` throw `ActivityFailure` with the recorded error (a blank error becomes `ACTIVITY_FAILED:<name>`).
 - The command is past the recorded commands, the result is not in history yet, or the command disagrees with the recorded event: the thread is stopped. The task returns every command issued from the first line, including the one that stopped it.
 
-Sticky delivery does not keep a parked workflow thread. `WorkflowTaskListener` stores a normal task's full history in `StickyHistoryCache`. A sticky task (`partialHistory`) carries only the new events. The listener appends them when the first new event id is the cached last id plus one, then calls `WorkflowRuntime.decide` with that full list (the cached prefix plus the new events). The SDK replays `OrderWorkflowImpl` from the first event of the list it is given, the same way it replays a normal task. A cache miss sets `cacheMiss` on the completion and does not decide; the engine republishes the same attempt on the normal queue with full history and appends nothing. A decision's completion echoes the task token and names this worker's sticky queue. The session and the thread-local are dropped when the task returns, and the thread goes back to the pool. A function that spins and ignores interrupt can hold one of the 8 threads until it returns; that is the bound. Phase 17 adds timers, signals, and queries that park the same way. Versioning, child workflows, and cancellation are not implemented. Activity arguments are not sent on the command in this phase; the activity still receives the workflow input from the task, and step input stays null.
+Sticky delivery does not keep a parked workflow thread. `WorkflowTaskListener` stores a normal task's full history in `StickyHistoryCache`. A sticky task (`partialHistory`) carries only the new events. The listener appends them when the first new event id is the cached last id plus one, then calls `WorkflowRuntime.decide` with that full list (the cached prefix plus the new events). The SDK replays `OrderWorkflowImpl` from the first event of the list it is given, the same way it replays a normal task. A cache miss sets `cacheMiss` on the completion and does not decide; the engine republishes the same attempt on the normal queue with full history and appends nothing. A decision's completion echoes the task token and names this worker's sticky queue. The session and the thread-local are dropped when the task returns, and the thread goes back to the pool. A function that spins and ignores interrupt can hold one of the 8 threads until it returns; that is the bound. Phase 17 adds timers, signals, and queries that park the same way. Phase 23 adds cancellation. Versioning and child workflows are not implemented. Activity arguments are not sent on the command in this phase; the activity still receives the workflow input from the task, and step input stays null.
 
-A normal return appends `COMPLETE_WORKFLOW` with the returned string (or null for `void`). `WorkflowFailure`, and an `ActivityFailure` the function does not catch, append `FAIL_WORKFLOW`. Any other exception is a worker failure: the completion's `failure` is set, the command list is empty, and the engine records `WORKFLOW_TASK_FAILED` with `WORKER_FAILURE` and a retry. The execution is not closed.
+A normal return appends `COMPLETE_WORKFLOW` with the returned string (or null for `void`). `WorkflowFailure`, and an `ActivityFailure` the function does not catch, append `FAIL_WORKFLOW`. Since Phase 23, `CanceledFailure` appends `CANCEL_WORKFLOW`. Any other exception is a worker failure: the completion's `failure` is set, the command list is empty, and the engine records `WORKFLOW_TASK_FAILED` with `WORKER_FAILURE` and a retry. The execution is not closed.
 
 **Determinism**
 
@@ -1430,15 +1430,40 @@ Depends on Phase 15 and Phase 21.
 - More than one replica of a shard owner, with the ownership rule from Phase 21.
 - CI. Real side effects go through the Phase 6 activity completion row.
 
-### Phase 23 — Cancellation, termination, heartbeats, and activity retry policy (**Planned**)
+### Phase 23 — Cancellation, termination, heartbeats, and activity retry policy (**implemented**, PR-26)
 
-Depends on Phase 14, Phase 16, and Phase 17. This phase was added after the original roadmap. Without it the clone cannot stop a running execution or notice a hung long-running activity before its whole deadline passes.
+Depends on Phase 14, Phase 16, and Phase 17. ORDER's `@Version` counts stay 11 / 3 / 11 because `OrderWorkflowImpl` still schedules activities with no retry policy and no heartbeat timeout. Schema is Flyway `V15__cancel_heartbeat_retry.sql`. Heartbeats and intermediate retries are matching state. They are not history events.
 
-- `POST /api/v1/workflows/{id}/cancel` appends `WORKFLOW_CANCEL_REQUESTED` and schedules a workflow task. Workflow code sees the request, can run cleanup such as compensation, and then completes as canceled. The instance status is `CANCELED` (one L).
-- `POST /api/v1/workflows/{id}/terminate` appends `WORKFLOW_TERMINATED` and closes the execution at once. Workflow code does not run. The instance status is `TERMINATED`. Activity results that arrive after that are discarded.
-- An activity can heartbeat with progress details. A schedule-activity command can set a heartbeat timeout. A missed heartbeat fails that attempt with `HEARTBEAT_TIMEOUT`. The heartbeat response tells the activity that cancellation was requested.
-- A schedule-activity command carries its own retry policy: initial interval, backoff coefficient, maximum interval, maximum attempts, and non-retryable error types. The server schedules retries from that policy and records only the final outcome in history.
-- Canceling or terminating a closed execution returns `409`.
+**Cancel**
+
+`POST /api/v1/workflows/{id}/cancel` takes no body. The first request on an open execution appends `WORKFLOW_CANCEL_REQUESTED`, sets `workflow_instance.cancel_requested`, and schedules a workflow task when none is outstanding. That response is **202**. A second request while the execution is still open and the flag is already set appends nothing and is **200**. A closed execution (`COMPLETED`, `FAILED`, `COMPENSATED`, `CANCELED`, `TERMINATED`) is **409**. An unknown id is **404**.
+
+The SDK throws `CanceledFailure` at the next activity call, `Workflow.sleep`, or `Workflow.await` when that event is before the next command. Commands already recorded before the event are replayed unchanged. `Workflow.runDetached` is the cleanup scope: activity calls inside it do not throw. `OrderWorkflowImpl` catches `CanceledFailure`, compensates completed activities inside that scope, and rethrows. The SDK records `CANCEL_WORKFLOW`, which becomes `WORKFLOW_CANCELED` and instance status `CANCELED` (one L). A normal return while a cancel is still visible at the end of the function also records `CANCEL_WORKFLOW`. An in-flight activity is not aborted by the cancel request. Its heartbeat reply reports `cancelRequested: true`. When it finishes, the next decision observes the cancel.
+
+**Terminate**
+
+`POST /api/v1/workflows/{id}/terminate` appends `WORKFLOW_TERMINATED` and sets status `TERMINATED` in that transaction. Workflow code does not run. The same transaction deletes outstanding task tokens, `activity_retry` rows, and `workflow_timer` rows, and the projection marks `RUNNING` steps `FAILED` with error `TERMINATED`. Success is **202**. Closed is **409**. Unknown is **404**. Once `WORKFLOW_TERMINATED` is committed, a later activity result, workflow-task completion, timer fire, or signal appends nothing. The instance row lock is what makes terminate win the race.
+
+**Heartbeat**
+
+An activity calls `ActivityHeartbeats.heartbeat(detailsJson)` on the worker thread. The worker publishes `ActivityHeartbeat` on `activity.heartbeats`, keyed by the activity task token, and waits up to `workflow.heartbeat.timeout-ms` (default 5000) for `activity.heartbeat.results`. The engine stores `last_heartbeat_at` and the details on `activity_retry` and moves `workflow_step.heartbeat_deadline_at`. It does not append history and does not change `@Version`. Details are not logged. The reply's `cancelRequested` is true when `cancel_requested` is set or the execution is already closed.
+
+A schedule command may set `heartbeatTimeoutMillis`. The deadline is the engine clock plus that timeout, from schedule time until the first heartbeat and from each heartbeat after that. There is no `ACTIVITY_STARTED` event, so time spent in Kafka counts. `TimeoutPoller` treats a due `heartbeat_deadline_at` as a failed attempt with error `HEARTBEAT_TIMEOUT`. A null timeout means no heartbeat deadline. The last details are copied onto the next attempt's `ActivityContext.heartbeatDetails`.
+
+**Retry**
+
+`ScheduleActivityAttributes` carries an optional `RetryPolicy`: `initialIntervalMillis`, `backoffCoefficient` (at least 1), `maximumIntervalMillis`, `maximumAttempts`, and `nonRetryableErrorTypes`. Null means one attempt, which is ORDER. `maximumAttempts` of 0 means no cap. The policy is stored on `activity_retry` when `ACTIVITY_SCHEDULED` is appended. It is not part of the non-determinism comparison.
+
+A retryable failure does not append history. The row becomes `WAITING`, the current token is consumed, and `next_attempt_at` is the engine clock plus the backoff. After attempt 1 the delay is the initial interval. After each later failure the delay is the previous delay times the coefficient, capped at the maximum. `TimeoutPoller` and the recovery `run` publish the next attempt when that instant is due, with a new token and the next attempt number. A restart publishes a row that is still waiting. The same row cannot be published twice: promotion sets the phase back to `IN_FLIGHT` in that transaction. `@Version` does not change, because nothing was appended.
+
+The attempt cap and a listed error type stop the schedule. The error type is `ActivityResult.errorType`, or the error text when the type is null. The final outcome is one `ACTIVITY_COMPLETED`, `ACTIVITY_FAILED`, or `ACTIVITY_TIMED_OUT`, and that event's `attempt` is the attempt that produced it. `HEARTBEAT_TIMEOUT` and `TIMED_OUT` are retryable unless listed. Start-to-close still wins as `TIMED_OUT` when the heartbeat deadline is not the one that is due.
+
+`workflow_step.attempt`, `deadline_at`, `next_attempt_at`, and `heartbeat_deadline_at` move with the retry without a history event. They are matching state until the final event. A `WAITING` row is not republished as the same attempt. An `IN_FLIGHT` row whose `next_attempt_at` is due is still republished at the same attempt and token, which is the Phase 5 rule.
+
+**Later merge, not implemented here**
+
+- Phase 21: cancel and terminate append only on the server that owns the execution's shard, the same rule as signals.
+- Phase 20: list and search must show `CANCELED` and `TERMINATED`. `GET` by id already returns them from the projection.
 
 ### Still not the clone
 
@@ -1470,7 +1495,7 @@ Choreography fails the product intent: no single place to ask "where is order 10
 
 ### 3. Use Temporal / Cadence / Conductor instead of building one
 
-This repository is the production system. The aim is a production-ready Temporal clone, not a recommendation to adopt Temporal instead, and not a learning project. Phase 7 is the current-state core. It is not yet that clone. History, replay, matching, the Java SDK, timers, signals, and queries are in the code. The remaining product work is version markers, child workflows, visibility, shard ownership, the production platform, and cancellation.
+This repository is the production system. The aim is a production-ready Temporal clone, not a recommendation to adopt Temporal instead, and not a learning project. Phase 7 is the current-state core. It is not yet that clone. History, replay, matching, the Java SDK, timers, signals, queries, cancellation, termination, heartbeats, and per-activity retry are in the code. The remaining product work is version markers, child workflows, visibility, shard ownership, and the production platform.
 
 ### 4. One deployable vs many microservices on day 1
 
@@ -1861,12 +1886,13 @@ gRPC-if-Kafka-is-slow is not this PR. Task queues and task tokens are PR-18.
 - **Depends on:** PR-18 and PR-24
 - **Description:** Real side effects still go through the Phase 6 activity completion row.
 
-### PR-26 — Cancellation, termination, and heartbeats (**Phase 23**)
+### PR-26 — Cancellation, termination, and heartbeats (**Phase 23**, **implemented**)
 
+- **Status:** **implemented**
 - **Title:** Cancel, terminate, heartbeat, and per-activity retry
-- **Files/components:** cancel and terminate endpoints; `CANCELED` and `TERMINATED` statuses; heartbeat API in the SDK and worker; retry policy on the schedule-activity command
+- **Files/components:** `POST /cancel` and `POST /terminate`; `CANCELED` and `TERMINATED`; `V15__cancel_heartbeat_retry.sql`; `activity_retry`; heartbeat topics; `RetryPolicy` on `SCHEDULE_ACTIVITY`; SDK `CanceledFailure`
 - **Depends on:** PR-19 and PR-20
-- **Description:** Closes the gap between the original roadmap and Temporal's lifecycle controls.
+- **Description:** Cooperative cancel, immediate terminate, heartbeats that are not history, and a durable per-activity retry that records only the final outcome. See [Phase 23](#phase-23--cancellation-termination-heartbeats-and-activity-retry-policy-implemented-pr-26).
 
 ---
 

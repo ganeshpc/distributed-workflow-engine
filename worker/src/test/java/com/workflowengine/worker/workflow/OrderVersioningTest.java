@@ -171,6 +171,8 @@ class OrderVersioningTest {
             case RECORD_MARKER -> "MARKER:" + command.recordMarker().changeId() + ":" + command.recordMarker().version();
             case COMPLETE_WORKFLOW -> "COMPLETE";
             case FAIL_WORKFLOW -> "FAIL";
+            case START_CHILD_WORKFLOW -> "CHILD:" + command.startChild().workflowType();
+            case CONTINUE_AS_NEW -> "CONTINUE";
         };
     }
 

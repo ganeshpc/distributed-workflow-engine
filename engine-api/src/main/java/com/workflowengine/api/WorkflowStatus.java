@@ -9,6 +9,7 @@ package com.workflowengine.api;
  * or {@code TIMED_OUT} until a phase implements that transition. Spelling is
  * {@code CANCELED} (one L) when that value appears. Phase 7 adds
  * {@code COMPENSATING} and {@code COMPENSATED} for a linear reverse walk.
+ * Phase 19 adds {@code CONTINUED_AS_NEW} when a run closes by continue-as-new.
  *
  * <p>The enum is immutable and safe to share across threads. Persistence maps
  * it as {@code STRING}.
@@ -41,5 +42,12 @@ public enum WorkflowStatus {
      * set this status. Terminal. Instance {@code output_json} stays null.
      * {@code error} remains the forward failure that started the walk.
      */
-    COMPENSATED
+    COMPENSATED,
+
+    /**
+     * This run closed with continue-as-new. Terminal. A new run of the same
+     * lineage carries the input the workflow passed. Not retried. {@code GET}
+     * of this id returns this run; it does not follow the chain.
+     */
+    CONTINUED_AS_NEW
 }

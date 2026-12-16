@@ -29,7 +29,16 @@ public final class WorkflowTaskBlockHook {
 
     /** Arms the gate: the next decision blocks until {@link #release}. */
     public static void install() {
-        GATE.set(new Gate(new CountDownLatch(1), new CountDownLatch(1)));
+        install(null);
+    }
+
+    /**
+     * Arms the gate for one workflow type. Other types decide immediately.
+     *
+     * @param workflowType type to block, or null to block every type
+     */
+    public static void install(String workflowType) {
+        GATE.set(new Gate(new CountDownLatch(1), new CountDownLatch(1), workflowType));
     }
 
     /**
@@ -57,7 +66,7 @@ public final class WorkflowTaskBlockHook {
     }
 
     /**
-     * Number of decisions that entered {@link #honor} since the last {@link #clear}.
+     * Number of decisions that entered {@link #honor(String)} since the last {@link #clear}.
      *
      * @return decision count
      */
@@ -67,12 +76,17 @@ public final class WorkflowTaskBlockHook {
 
     /**
      * Called by the listener before deciding: counts, signals entered, then
-     * waits for {@link #release} when a gate is armed.
+     * waits for {@link #release} when a gate is armed for this type.
+     *
+     * @param workflowType the task's workflow type; a typed gate ignores other types
      */
-    public static void honor() {
+    public static void honor(String workflowType) {
         DECISIONS.incrementAndGet();
         Gate gate = GATE.get();
         if (gate == null) {
+            return;
+        }
+        if (gate.workflowType != null && !gate.workflowType.equals(workflowType)) {
             return;
         }
         gate.entered.countDown();
@@ -102,9 +116,10 @@ public final class WorkflowTaskBlockHook {
     /**
      * Pair of latches: {@code entered} for the test thread, {@code release} for the listener.
      *
-     * @param entered counted down when a decision reaches the gate
+     * @param entered counted down when a matching decision reaches the gate
      * @param release counted down by {@link #release()}
+     * @param workflowType type that blocks, or null for every type
      */
-    private record Gate(CountDownLatch entered, CountDownLatch release) {
+    private record Gate(CountDownLatch entered, CountDownLatch release, String workflowType) {
     }
 }

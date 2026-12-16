@@ -44,7 +44,11 @@ final class WorkflowResponses {
                 snapshot.error(),
                 snapshot.createdAt(),
                 snapshot.updatedAt(),
-                steps
+                steps,
+                snapshot.parentWorkflowId(),
+                snapshot.lineageId(),
+                snapshot.continuedFromWorkflowId(),
+                snapshot.continuedWorkflowId()
         );
     }
 
@@ -63,7 +67,8 @@ final class WorkflowResponses {
                         hit.status(),
                         hit.startTime(),
                         hit.closeTime(),
-                        hit.taskQueue()))
+                        hit.taskQueue(),
+                        hit.parentWorkflowId()))
                 .toList();
         return new WorkflowListResponse(items, page.nextPageToken());
     }

@@ -106,7 +106,8 @@ class VisibilityIndexerTest {
         assertThat(queued.get(0).getEventId()).isEqualTo(2);
         assertThat(queued.get(0).getStatus()).isEqualTo(WorkflowStatus.PENDING);
         assertThat(queued.get(0).getCloseTime()).isNull();
-        assertThat(queued.get(0).getTaskQueue()).isNull();
+        assertThat(queued.get(0).getTaskQueue()).isEqualTo("order-workflows");
+        assertThat(queued.get(0).getParentWorkflowId()).isNull();
 
         indexer.drain();
 
@@ -116,6 +117,8 @@ class VisibilityIndexerTest {
         assertThat(row.getLastEventId()).isEqualTo(2);
         assertThat(row.getWorkflowType()).isEqualTo("ORDER");
         assertThat(row.getCloseTime()).isNull();
+        assertThat(row.getTaskQueue()).isEqualTo("order-workflows");
+        assertThat(row.getParentWorkflowId()).isNull();
         assertThat(row.getStartTime()).isEqualTo(instances.findById(workflowId).orElseThrow().getCreatedAt());
         assertThat(instances.findById(workflowId).orElseThrow().getVersion()).isZero();
     }
@@ -203,6 +206,36 @@ class VisibilityIndexerTest {
         long indexed = List.of(first, second, third).stream().filter(visibility::existsById).count();
         assertThat(remaining).isEqualTo(1);
         assertThat(indexed).isEqualTo(2);
+    }
+
+    @Test
+    void continuedAsNewCloseAndChildParentAreIndexed() {
+        Instant start = Instant.parse("2026-04-01T00:00:00Z");
+        Instant close = Instant.parse("2026-04-01T01:00:00Z");
+        UUID parentId = UUID.randomUUID();
+        UUID childId = UUID.randomUUID();
+
+        VisibilityTaskEntity child = queued(childId, 2, WorkflowStatus.RUNNING, start, null);
+        child.setParentWorkflowId(parentId);
+        child.setTaskQueue("order-workflows");
+        tasks.saveAndFlush(child);
+        indexer.apply(child.getId());
+
+        WorkflowVisibilityEntity indexedChild = visibility.findById(childId).orElseThrow();
+        assertThat(indexedChild.getStatus()).isEqualTo(WorkflowStatus.RUNNING);
+        assertThat(indexedChild.getParentWorkflowId()).isEqualTo(parentId);
+        assertThat(indexedChild.getCloseTime()).isNull();
+        assertThat(indexedChild.getTaskQueue()).isEqualTo("order-workflows");
+
+        VisibilityTaskEntity closed = queued(parentId, 4, WorkflowStatus.CONTINUED_AS_NEW, start, close);
+        closed.setTaskQueue("order-workflows");
+        tasks.saveAndFlush(closed);
+        indexer.apply(closed.getId());
+
+        WorkflowVisibilityEntity indexedParent = visibility.findById(parentId).orElseThrow();
+        assertThat(indexedParent.getStatus()).isEqualTo(WorkflowStatus.CONTINUED_AS_NEW);
+        assertThat(indexedParent.getCloseTime()).isEqualTo(close);
+        assertThat(indexedParent.getParentWorkflowId()).isNull();
     }
 
     @Test

@@ -13,6 +13,7 @@
 
   <modules>
     <module>engine-api</module>
+    <module>workflow-sdk</module>
     <module>worker</module>
     <module>engine</module>
   </modules>
@@ -37,6 +38,11 @@
       <dependency>
         <groupId>com.workflowengine</groupId>
         <artifactId>engine-api</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.workflowengine</groupId>
+        <artifactId>workflow-sdk</artifactId>
         <version>${project.version}</version>
       </dependency>
 

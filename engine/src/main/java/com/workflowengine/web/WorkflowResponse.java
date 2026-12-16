@@ -24,6 +24,11 @@ import java.util.UUID;
  * @param createdAt database time
  * @param updatedAt database time
  * @param steps ordered by position
+ * @param parentWorkflowId run that started this one, or null
+ * @param lineageId first run of this continue-as-new chain
+ * @param continuedFromWorkflowId previous run, or null
+ * @param continuedWorkflowId next run when this one continued-as-new, or null.
+ * {@code GET} returns this run only and does not follow the chain
  */
 public record WorkflowResponse(
         UUID id,
@@ -38,6 +43,10 @@ public record WorkflowResponse(
         String error,
         Instant createdAt,
         Instant updatedAt,
-        List<StepResponse> steps
+        List<StepResponse> steps,
+        UUID parentWorkflowId,
+        UUID lineageId,
+        UUID continuedFromWorkflowId,
+        UUID continuedWorkflowId
 ) {
 }

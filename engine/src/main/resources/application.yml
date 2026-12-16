@@ -45,12 +45,17 @@ workflow:
     enabled: true
     interval-ms: 2000
   dispatch:
-    tasks-topic: activity.tasks
+    activity-task-topic-prefix: activity.tasks.
     results-topic: activity.results
-    workflow-tasks-topic: workflow.tasks
+    workflow-task-topic-prefix: workflow.tasks.
     workflow-task-results-topic: workflow.task.results
     workflow-task-results-group: workflow-engine-workflow-tasks-${workflow.shard.owner-id}
+    query-topic-prefix: workflow.queries.
+    query-results-topic: workflow.query.results
+    query-results-group: workflow-engine-query-results-${workflow.shard.owner-id}
     republish-after-ms: 30000
+  matching:
+    sticky-schedule-to-start-ms: 5000
   workflow-task:
     timeout-ms: 10000
     retry-initial-backoff-ms: 1000
@@ -59,6 +64,12 @@ workflow:
     enabled: true
     interval-ms: 1000
     batch-size: 100
+  timer:
+    enabled: true
+    interval-ms: 1000
+    batch-size: 100
+  query:
+    timeout-ms: 3000
 
 springdoc:
   paths-to-match: /api/**

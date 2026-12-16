@@ -74,7 +74,9 @@ public class VisibilityTaskWriter {
                 instance.getType(),
                 instance.getStatus(),
                 instance.getCreatedAt(),
-                closed ? databaseNow : null);
+                closed ? databaseNow : null,
+                instance.getTaskQueue(),
+                instance.getParentWorkflowId());
         List<PendingTask> pending = pendingTasks();
         pending.removeIf(existing -> existing.workflowId().equals(task.workflowId()));
         pending.add(task);
@@ -112,7 +114,8 @@ public class VisibilityTaskWriter {
             row.setStatus(task.status());
             row.setStartTime(start);
             row.setCloseTime(closed ? close : null);
-            row.setTaskQueue(null);
+            row.setTaskQueue(task.taskQueue());
+            row.setParentWorkflowId(task.parentWorkflowId());
             row.setNotBefore(Instant.EPOCH);
             entityManager.persist(row);
         }
@@ -169,7 +172,8 @@ public class VisibilityTaskWriter {
     private static boolean terminal(WorkflowStatus status) {
         return status == WorkflowStatus.COMPLETED
                 || status == WorkflowStatus.FAILED
-                || status == WorkflowStatus.COMPENSATED;
+                || status == WorkflowStatus.COMPENSATED
+                || status == WorkflowStatus.CONTINUED_AS_NEW;
     }
 
     private static Instant toInstant(Object value) {
@@ -213,6 +217,8 @@ public class VisibilityTaskWriter {
      * @param status status after the latest event
      * @param startTime {@code created_at}, or null until {@code beforeCommit} reloads it
      * @param closeTime transaction time when {@code status} is terminal; otherwise null
+     * @param taskQueue workflow task queue copied from the instance, or null
+     * @param parentWorkflowId parent run when this execution is a child; otherwise null
      */
     private record PendingTask(
             UUID id,
@@ -222,7 +228,9 @@ public class VisibilityTaskWriter {
             String type,
             WorkflowStatus status,
             Instant startTime,
-            Instant closeTime
+            Instant closeTime,
+            String taskQueue,
+            UUID parentWorkflowId
     ) {
     }
 }

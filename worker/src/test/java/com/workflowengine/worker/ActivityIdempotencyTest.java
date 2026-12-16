@@ -1,6 +1,7 @@
 package com.workflowengine.worker;
 
 import com.workflowengine.api.activity.ActivityContext;
+import com.workflowengine.api.activity.ActivityTask;
 import org.springframework.kafka.support.serializer.JacksonJsonSerializer;
 import com.workflowengine.worker.activity.CreateOrderActivity;
 import com.workflowengine.worker.activity.StubInvocationCounters;
@@ -76,16 +77,16 @@ class ActivityIdempotencyTest {
 
     @Test
     void secondDeliveryPublishesTheStoredResultWithoutExecuting() throws Exception {
-        ActivityContext task = task();
+        ActivityTask task = task();
         try (KafkaConsumer<String, String> results = resultsConsumer();
-             KafkaProducer<String, ActivityContext> tasks = taskProducer()) {
+             KafkaProducer<String, ActivityTask> tasks = taskProducer()) {
             results.subscribe(List.of("activity.results"));
-            tasks.send(new ProducerRecord<>("activity.tasks", task.workflowId().toString(), task))
+            tasks.send(new ProducerRecord<>("activity.tasks.order-activities", task.context().workflowId().toString(), task))
                     .get();
             String first = awaitResult(results);
             assertThat(CreateOrderActivity.invocationCount()).isEqualTo(1);
 
-            tasks.send(new ProducerRecord<>("activity.tasks", task.workflowId().toString(), task))
+            tasks.send(new ProducerRecord<>("activity.tasks.order-activities", task.context().workflowId().toString(), task))
                     .get();
             String second = awaitResult(results);
             assertThat(CreateOrderActivity.invocationCount()).isEqualTo(1);
@@ -95,11 +96,11 @@ class ActivityIdempotencyTest {
 
     @Test
     void restartedWorkerReplaysTheStoredResult() throws Exception {
-        ActivityContext task = task();
+        ActivityTask task = task();
         try (KafkaConsumer<String, String> results = resultsConsumer();
-             KafkaProducer<String, ActivityContext> tasks = taskProducer()) {
+             KafkaProducer<String, ActivityTask> tasks = taskProducer()) {
             results.subscribe(List.of("activity.results"));
-            tasks.send(new ProducerRecord<>("activity.tasks", task.workflowId().toString(), task))
+            tasks.send(new ProducerRecord<>("activity.tasks.order-activities", task.context().workflowId().toString(), task))
                     .get();
             String first = awaitResult(results);
             assertThat(CreateOrderActivity.invocationCount()).isEqualTo(1);
@@ -107,7 +108,7 @@ class ActivityIdempotencyTest {
             worker.close();
             worker = startWorker();
 
-            tasks.send(new ProducerRecord<>("activity.tasks", task.workflowId().toString(), task))
+            tasks.send(new ProducerRecord<>("activity.tasks.order-activities", task.context().workflowId().toString(), task))
                     .get();
             String second = awaitResult(results);
             assertThat(CreateOrderActivity.invocationCount()).isEqualTo(1);
@@ -127,8 +128,8 @@ class ActivityIdempotencyTest {
                 );
     }
 
-    private ActivityContext task() {
-        return new ActivityContext(
+    private ActivityTask task() {
+        return new ActivityTask(UUID.randomUUID().toString(), "order-activities", new ActivityContext(
                 UUID.randomUUID(),
                 "ORDER",
                 1,
@@ -136,10 +137,10 @@ class ActivityIdempotencyTest {
                 1,
                 "{\"customerId\":\"cust-9\"}",
                 null
-        );
+        ));
     }
 
-    private KafkaProducer<String, ActivityContext> taskProducer() {
+    private KafkaProducer<String, ActivityTask> taskProducer() {
         Properties properties = new Properties();
         properties.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, kafka.getBootstrapServers());
         properties.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class);

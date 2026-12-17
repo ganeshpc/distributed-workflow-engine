@@ -889,3 +889,7 @@ Manual leftover checks (SQL plant + restart) are described in the Phase 2 PR dis
 | 23 | Done | Cancellation, termination, activity heartbeats, per-activity retry policy. A running child is abandoned. `CANCELED` and `TERMINATED` are listed with a close time. The SDK still runs on the Phase 15 sticky path. |
 
 Do not set Compose `replicas` above 1. Phase 21 is the ownership rule. Phase 22 documents how to run more than one process and leaves the laptop file at one.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

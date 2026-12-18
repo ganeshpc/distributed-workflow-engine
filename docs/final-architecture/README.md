@@ -28,6 +28,8 @@ Spelling in this guide is US English. The status value `CANCELED` is spelled wit
 8. [08-decisions.md](08-decisions.md) — the decisions and the refusals, and why each one was made.
 9. [09-interview-qa.md](09-interview-qa.md) — questions an interviewer can ask, with answers grounded in the earlier chapters.
 
+For a longer bank of 509 questions (Spring Boot and Java internals, PostgreSQL, Kafka, patterns, deployment, testing, and scaling), see [`../question-bank/`](../question-bank/README.md).
+
 The class-by-class path from `POST /api/v1/workflows` is also drawn in `engine/code-flow.md`. Use that file when you are already in the engine sources and want the next method. Use this guide when you want the whole system.
 
 ## Chapters
